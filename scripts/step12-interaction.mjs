@@ -3,8 +3,8 @@
 //
 // Nine checks, one per failure the page audit found:
 //   1. 今日 open → drawer opens ON 今日 (the tab does not jump to 结构树)
-//   2. a 今日 row carries all five hover actions (↑ ↓ 开新会话 记一笔 移出)
-//   3. 开新会话 on a today row opens the delegate dialog
+//   2. a 今日 row carries all five hover actions (↑ ↓ 交给 Agent 记一笔 移出)
+//   3. 交给 Agent on a today row opens the add-executor dialog on 新建会话
 //   4. 记一笔 on a today row opens an inline log input (no drawer trip)
 //   5. 打回 without a reason is refused client-side; with one it returns 200
 //   6. the session bar rows are real buttons and 有回执 → 看结果 opens the receipt
@@ -153,24 +153,25 @@ try {
 
   // -- 2: a today row's actions -------------------------------------------
   // The ✓ and the 安排 segment are always painted; the secondary actions
-  // (开新会话 / 记一笔 / ↑↓ / 移出) live in the hover/focus strip.
+  // (交给 Agent / 记一笔 / ↑↓ / 移出) live in the hover/focus strip.
   const acts = await page.evaluate(() => {
     const row = document.querySelector('.gg-day-row');
     if (!row) return [];
     return [...row.querySelectorAll('.gg-day-acts button')].map((node) => node.getAttribute('data-act') ?? node.textContent.trim());
   });
   const wanted = ['day-push', 'day-delegate', 'day-log', 'day-up', 'day-remove'];
-  check(wanted.every((word) => acts.includes(word)), '2 a today row carries ✓ / 开新会话 / 记一笔 / ↑ / 移出', JSON.stringify(acts));
+  check(wanted.every((word) => acts.includes(word)), '2 a today row carries ✓ / 交给 Agent / 记一笔 / ↑ / 移出', JSON.stringify(acts));
   const days = await page.evaluate(() => [...document.querySelectorAll('.gg-day-row [data-testid="gg-day-schedule"] button')].map((node) => node.textContent));
   check('2b the row plans 今天 / 明天 / 后天 / 大后天', JSON.stringify(days) === JSON.stringify(['今天', '明天', '后天', '大后天']), JSON.stringify(days));
 
-  // -- 3: 开新会话 opens the delegate dialog -------------------------------
+  // -- 3: 交给 Agent opens the add-executor dialog on 新建会话 ---------------
   await page.evaluate(() => {
-    const button = [...document.querySelectorAll('.gg-day-row .gg-day-acts button')].find((node) => node.textContent?.includes('开新会话'));
+    const button = [...document.querySelectorAll('.gg-day-row .gg-day-acts button')].find((node) => node.textContent?.includes('交给 Agent'));
     button?.click();
   });
   await page.waitForTimeout(1200);
-  check((await page.locator('[role="dialog"][aria-label="委托"]').count()) === 1, '3 开新会话 opens the delegate dialog');
+  check((await page.locator('[role="dialog"][aria-label="添加执行者"]').count()) === 1, '3 交给 Agent opens the add-executor dialog');
+  check((await page.getByTestId('gg-add-mode-new').getAttribute('aria-pressed')) === 'true', '3b the dialog opens on 新建会话');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(500);
   // The Esc above went to the page (the dialog unmounts on its own): close the
@@ -373,17 +374,21 @@ try {
     row?.click();
   }, `叶 ${stamp}`);
   await page.waitForTimeout(800);
-  await page.evaluate(() => [...document.querySelectorAll('.gg-side button')].find((node) => node.textContent.includes('挂一个会话'))?.click());
+  await page.evaluate(() => [...document.querySelectorAll('.gg-side button')].find((node) => node.textContent.includes('添加执行者'))?.click());
   await page.waitForTimeout(1500);
-  const wsPicker = page.locator('[data-testid="gg-attach-workspace"]');
+  const wsPicker = page.getByTestId('gg-session-workspace');
   check(await wsPicker.count() === 1, '12a the picker offers a workspace selector');
   check((await wsPicker.inputValue().catch(() => '?')) === '', '12b workspace defaults to 全部工作区');
-  const pickerRows = await page.locator('[data-testid="gg-attach-session"] option').allTextContents().catch(() => []);
-  const pickerBody = pickerRows.slice(1);
-  check(pickerBody.length > 0, '12c sessions are listed', String(pickerBody.length));
+  const pickerRows = await page.getByTestId('gg-session-row').allInnerTexts().catch(() => []);
+  check(pickerRows.length > 0, '12c sessions are listed', String(pickerRows.length));
+  const pickerBody = pickerRows.map((text) => text.replace(/\s+/g, ' ').trim());
   check(!pickerBody.some((text) => text.includes('未命名会话')), '12d no 未命名会话 rows', JSON.stringify(pickerBody.slice(0, 2)));
-  check(pickerBody.every((text) => /· (在跑|空闲) · /.test(text) && /(刚刚|分钟前|小时前|昨天|天前)/.test(text)),
+  check(pickerBody.every((text) => /(在跑|空闲)/.test(text) && /(不在工作区|工作区|gg-workspace)/.test(text) && /(刚刚|分钟前|小时前|昨天|天前)/.test(text)),
     '12e rows show state, workspace and relative time', JSON.stringify(pickerBody.slice(0, 2)));
+  // The search box is the new hard requirement: a substring narrows the list.
+  await page.getByTestId('gg-session-search').fill('联调');
+  await page.waitForTimeout(400);
+  check(/个匹配/.test(await page.getByTestId('gg-session-count').innerText()), '12f search reports the match count');
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
 

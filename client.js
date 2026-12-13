@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     /** Why a row is offered in the candidate block (HANDOFF §5.1: every candidate says why). */
     const CAND_WHY = { carry: '昨天没做完', unlocked: '刚解锁', stale: '3 天没推' };
     const EVENT_LABEL = {
-      created: '建立', status: '状态', close: '关闭', attach: '挂载', detach: '摘下', delegate: '委托',
+      created: '建立', status: '状态', close: '关闭', attach: '执行者', detach: '执行者', delegate: '新建会话',
       log: '记一笔', answer: '回答', accept: '接受', reject: '打回', receipt: '回执', park: '暂停',
       unpark: '恢复', focus_add: '加入今天', note: '备注',
     };
@@ -394,7 +394,7 @@ window.__ModuleLoader__.load({
     .gg-acts{display:flex;gap:2px;margin-left:auto;align-items:center;flex:none;opacity:.45;transition:opacity .15s}
     .gg-day-row:hover .gg-acts,.gg-day-row:focus-within .gg-acts,.gg-row:hover .gg-acts,.gg-row:focus-within .gg-acts,.gg-acts:focus-within,.gg-acts:hover{opacity:1}
     .gg-day-acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center;order:5;flex:1 0 100%;margin-top:8px;padding-top:8px;border-top:1px solid var(--dsw-alias-border-l1)}
-    /* Secondary actions (开新会话 / 记一笔 / ↑↓ / 移出) sit quietly until the row is
+    /* Secondary actions (交给 Agent / 记一笔 / ↑↓ / 移出) sit quietly until the row is
        touched; they stay Tab-reachable and appear on keyboard focus too. */
     .gg-more{display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;opacity:0;transition:opacity .15s}
     .gg-day-row:hover .gg-more,.gg-day-row:focus-within .gg-more,.gg-day-acts:hover .gg-more{opacity:1}
@@ -537,6 +537,30 @@ window.__ModuleLoader__.load({
     .gg-modal .gg-scroll{overflow:auto;min-height:0}
     .gg-field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12px;color:var(--dsw-alias-label-secondary)}
     .gg-footer{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l2)}
+    /* ---- 添加执行者 ------------------------------------------------------ */
+    .gg-modal.add-executor{width:660px}
+    .gg-add-kinds,.gg-add-modes{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
+    .gg-add-kinds .gg-btn:not(.primary),.gg-add-modes .gg-btn:not(.primary){background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2)}
+    .gg-picker-top{display:flex;gap:8px;margin-bottom:8px;min-width:0;align-items:center}
+    .gg-picker-search{flex:1;min-width:0}
+    .gg-picker-ws{width:190px;flex:none}
+    .gg-picker-count{font-size:11px;color:var(--dsw-alias-label-tertiary);margin:0 2px 6px}
+    .gg-pin-note{font-size:11px;color:var(--dsw-alias-label-tertiary);margin:0 2px 4px}
+    .gg-session-list{max-height:280px;overflow:auto;padding:4px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);display:flex;flex-direction:column;gap:2px;margin-bottom:8px}
+    .gg-session-row{display:flex;align-items:center;gap:8px;width:100%;min-height:38px;padding:5px 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;text-align:left;cursor:pointer;min-width:0}
+    .gg-session-row:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l1)}
+    .gg-session-row.sel,.gg-session-row[aria-selected="true"]{background:var(--dsw-alias-bg-multi-select);box-shadow:inset 2px 0 0 var(--dsw-alias-state-business-primary);color:var(--dsw-alias-label-primary)}
+    .gg-session-row:disabled{opacity:.6;cursor:default}
+    .gg-session-row .gg-tag{flex:none}
+    .gg-sr-main{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .gg-sr-name{font-size:12px;font-weight:500;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-sr-meta{font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-sr-time{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+    .gg-session-empty{display:flex;flex-direction:column;align-items:center;gap:8px;padding:18px 10px;border-radius:10px;border:1px dashed var(--dsw-alias-border-l3);color:var(--dsw-alias-label-tertiary);font-size:12px;text-align:center;margin-bottom:8px}
+    .gg-blank-toggle{margin-bottom:8px;align-self:flex-start}
+    .gg-check{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--dsw-alias-label-secondary);margin:8px 0 10px;cursor:pointer}
+    .gg-check input{accent-color:var(--dsw-alias-state-business-primary)}
+    .gg-pack-loading{padding:10px 12px;border-radius:10px;background:var(--dsw-alias-bg-layer-2);margin-bottom:10px;font-size:12px}
     .gg-timeline{list-style:none;margin:0;padding:0}
     .gg-timeline li{padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);display:flex;gap:10px;font-size:12px}
     .gg-timeline li:last-child{border-bottom:0}
@@ -827,8 +851,10 @@ window.__ModuleLoader__.load({
         const mine = executors.filter((executor) => executor.taskId === task.id);
         const blocked = row.blocked ?? isBlocked(links, tasks, task.id);
         const logging = logFor === task.id;
-        const running = mine.some((executor) => executor.state === 'running');
-        const waiting = mine.some((executor) => executor.state === 'waiting');
+        // A human never contributes to 在跑 / 等你: those describe a session.
+        const sessionsHere = mine.filter((executor) => executor.kind !== 'human');
+        const running = sessionsHere.some((executor) => executor.state === 'running');
+        const waiting = sessionsHere.some((executor) => executor.state === 'waiting');
         const className = `gg-day-row ${index === 0 ? 'first' : ''} ${row.pushed ? 'pushed' : ''}`
           + ` ${blocked ? 'locked' : ''} ${task.id === selected ? 'sel' : ''}`
           + ` ${task.id === movedId ? 'moved' : ''}`;
@@ -858,14 +884,21 @@ window.__ModuleLoader__.load({
               onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
             })),
           mine.length
-            ? h('div', { className: 'gg-chips' }, mine.map((executor) => h('button', {
-              key: executor.id, type: 'button', className: 'gg-chip',
-              title: `${executor.label} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`,
-              onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
-            },
-            h('span', { className: `gg-dot ${executor.state === 'running' ? 'doing' : executor.state === 'waiting' ? 'todo' : 'done'}` }),
-            h(Icon, { name: 'message', small: true }),
-            `${executor.label || '会话'} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`)))
+            ? h('div', { className: 'gg-chips' }, mine.map((executor) => executor.kind === 'human'
+              ? h('button', {
+                key: executor.id, type: 'button', className: 'gg-chip', 'data-testid': 'gg-day-human',
+                title: `${executor.label} · 人${executor.note ? ` · ${executor.note}` : ''}`,
+                // A human has no session to open: the chip opens the task instead.
+                onClick: (event) => { event.stopPropagation(); onOpen(task.id); },
+              }, h('span', { 'aria-hidden': 'true' }, '👤'), executor.label || '人')
+              : h('button', {
+                key: executor.id, type: 'button', className: 'gg-chip',
+                title: `${executor.label} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`,
+                onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
+              },
+              h('span', { className: `gg-dot ${executor.state === 'running' ? 'doing' : executor.state === 'waiting' ? 'todo' : 'done'}` }),
+              h(Icon, { name: 'message', small: true }),
+              `${executor.label || '会话'} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`)))
             : null,
           logging ? h(DayLogForm, { task, onCancel: onCancelLog, onSaved: onSavedLog, onSubmit: (entry) => onLog(task.id, entry) }) : null),
           h('div', { className: 'gg-day-side' },
@@ -876,7 +909,7 @@ window.__ModuleLoader__.load({
           // The primary actions are always visible: the ✓ (§7 push mark) and the
           // 安排 segment (give this same task another execution day — a task may be
           // planned for several days, so this row stays where it is). The rest
-          // (开新会话 / 记一笔 / ↑↓ / 移出) show on hover or keyboard focus, and every
+          // (交给 Agent / 记一笔 / ↑↓ / 移出) show on hover or keyboard focus, and every
           // control is reachable by Tab.
           h('div', { className: 'gg-day-acts' },
             h('button', {
@@ -903,7 +936,7 @@ window.__ModuleLoader__.load({
             })),
             h('span', { className: 'gg-more' },
               h(Btn, { icon: 'play', variant: 'primary', 'data-act': 'day-delegate',
-                onClick: (event) => { event.stopPropagation(); onDelegate(task); } }, '开新会话'),
+                onClick: (event) => { event.stopPropagation(); onDelegate(task); } }, '交给 Agent'),
               h(Btn, { icon: 'note', 'data-act': 'day-log',
                 onClick: (event) => { event.stopPropagation(); onLog(task.id); } }, '记一笔')),
             h('span', { style: { flex: 1 } }),
@@ -1244,7 +1277,7 @@ window.__ModuleLoader__.load({
       h('span', { className: 'gg-name', style: { flex: 1, minWidth: 0 } }, item.title),
       isBlocked(links, tasks, item.id) && !current ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
       h('span', { className: 'gg-num' }, item.status === 'done' ? '已完成' : STATUS_LABEL[item.status]),
-      h('span', { className: 'gg-num' }, `${executors.filter((executor) => executor.taskId === item.id).length} 会话`));
+      h('span', { className: 'gg-num' }, `${executors.filter((executor) => executor.taskId === item.id && executor.kind !== 'human').length} 会话`));
       const todayRank = (id) => todayIds.indexOf(id);
       return h('div', { className: 'gg-deps-layout' },
         // Left: every task that can be worked on. A list, not a row of chips: the
@@ -1303,14 +1336,21 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gg-card' }, h('h3', null, '相关'),
             relates.length ? relates.map((item) => h('div', { key: item.id, className: 'gg-kv', style: { cursor: 'pointer' }, onClick: () => onOpen(item.id) },
               h(Icon, { name: 'link', small: true }), h('span', null, item.title))) : h('span', { className: 'gg-dim' }, '没有相关任务')),
-          h('div', { className: 'gg-card' }, h('h3', null, '这条链上的会话'),
+          h('div', { className: 'gg-card' }, h('h3', null, '这条链上的执行者'),
             (() => {
               const chain = new Set([task.id, ...upstream.map((item) => item.id), ...downstream.map((item) => item.id)]);
               const mine = executors.filter((executor) => chain.has(executor.taskId));
               return mine.length ? mine.map((executor) => h('div', { key: executor.id, className: 'gg-kv' },
-                h('span', { className: 'gg-dot', style: { background: executor.state === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
-                h('b', { className: 'gg-exec-label' }, executor.label), h('span', { className: 'gg-dim' }, EXEC_STATE_LABEL[executor.state] ?? executor.state)))
-                : h('span', { className: 'gg-dim' }, '这条链上还没有会话');
+                executor.kind === 'human'
+                  ? h(React.Fragment, null,
+                    h('span', { 'aria-hidden': 'true' }, '👤'),
+                    h('b', { className: 'gg-exec-label' }, executor.label),
+                    h('span', { className: 'gg-dim' }, '人'))
+                  : h(React.Fragment, null,
+                    h('span', { className: 'gg-dot', style: { background: executor.state === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
+                    h('b', { className: 'gg-exec-label' }, executor.label),
+                    h('span', { className: 'gg-dim' }, EXEC_STATE_LABEL[executor.state] ?? executor.state))))
+                : h('span', { className: 'gg-dim' }, '这条链上还没有执行者');
             })())),
       );
     }
@@ -1468,8 +1508,8 @@ window.__ModuleLoader__.load({
      * receipt can be judged without leaving the day's order (HANDOFF §3.6).
      */
     function TaskDrawer({
-      graph, tasks, task, links, executors, events, receiptEvents, onClose, onLog, onAttach,
-      onOpenSession, onDetach, onDelegate, onOpenTask, onPark, onUnpark, onToggleStatus,
+      graph, tasks, task, links, executors, events, receiptEvents, onClose, onLog, onAddExecutor,
+      onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onAddNext, inNext, onMoveTask,
     }) {
       if (!task) {
@@ -1560,23 +1600,32 @@ window.__ModuleLoader__.load({
           h('span', { style: { flex: 1 } })),
         h('div', { style: { display: 'flex', gap: 6, margin: '0 0 12px' } },
           h(Btn, { icon: 'route', variant: 'ghost', onClick: () => onMoveTask(task) }, '移到…')),
-        h('div', { className: 'gg-card' },
+        h('div', { className: 'gg-card', 'data-testid': 'gg-executors' },
           h('h3', null, `执行者 ${mine.length}`),
-          mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有会话挂在这件事上')
-            : mine.map((executor) => h('div', { key: executor.id, className: 'gg-exec-row' },
-              h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
-              h('div', { className: 'gg-exec-meta' },
-                h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
-                h('span', { className: 'gg-exec-sub' }, `${EXEC_STATE_LABEL[executor.state] ?? executor.state}${executor.kind === 'human' ? ' · 人' : ''}`)),
-              executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
-              h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
-                executor.sessionId && !executor.orphaned
-                  ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
-                  : null,
-                h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '摘下')))),
+          mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有执行者：可以加一个人，或交给一个会话')
+            : mine.map((executor) => executor.kind === 'human'
+              // A human is only a name on the task: no status, no session, no 打开.
+              ? h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-human' },
+                h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, '👤'),
+                h('div', { className: 'gg-exec-meta' },
+                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || '人'),
+                  h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')),
+                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))
+              : h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-session' },
+                h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
+                h('div', { className: 'gg-exec-meta' },
+                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
+                  h('span', { className: 'gg-exec-sub' }, EXEC_STATE_LABEL[executor.state] ?? executor.state)),
+                executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
+                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+                  executor.sessionId && !executor.orphaned
+                    ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
+                    : null,
+                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 4, flexWrap: 'wrap' } },
-            h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => onAttach(task) }, '＋ 挂一个会话'),
-            h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => onDelegate(task) }, '委托'))),
+            h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-add-executor',
+              onClick: () => onAddExecutor(task) }, '＋ 添加执行者'))),
         h(LogForm, { task, onLog }),
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2)' }, 'data-testid': 'gg-timeline' },
           h('h3', { style: { margin: '0 0 6px', fontSize: 12, fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' } }, '时间线'),
@@ -1637,13 +1686,13 @@ window.__ModuleLoader__.load({
           h('h2', { className: 'gg-h2' }, '会话'),
           total ? h('span', { className: 'gg-count', style: { fontSize: 10 } }, String(total)) : null,
           h('span', { style: { flex: 1 } }),
-          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话挂到任务上',
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话，添加为任务的执行者',
             onClick: onWatching }, '＋ 加入会话')),
         total === 0
           ? h('div', { className: 'gg-bar-cal' },
-            h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示挂在任务上的会话'),
+            h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
             h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
-            h('div', { className: 'gg-dim' }, '在任务上点「开新会话」，或从侧栏的会话菜单「加入任务…」挂一个。'))
+            h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。'))
           : null,
         groups.map((group) => (bar.groups[group]?.length ? h('section', { key: group, className: 'gg-group' },
           h('h4', null, `${GROUP_LABEL[group]} · ${bar.groups[group].length}`),
@@ -1669,59 +1718,6 @@ window.__ModuleLoader__.load({
               onClick: (event) => { event.stopPropagation(); run(); },
             }, action === 'look' ? '看结果' : action === 'answer' ? '回答' : '打开'));
           })) : null)),
-      );
-    }
-
-    /**
-     * 委托弹窗: the editable context pack, then create (or reuse) a session.
-     *
-     * HANDOFF §3.7: "选择 新建会话 / 复用已有". Reuse mounts the chosen session on
-     * the task and sends the pack into it — it never creates another session.
-     */
-    function DelegateModal({ task, pack, sessions, onCancel, onSubmit }) {
-      const [text, setText] = React.useState(pack?.pack ?? '');
-      const [label, setLabel] = React.useState(`委托：${task.title}`.slice(0, 40));
-      const [mode, setMode] = React.useState('new');
-      const [reuseId, setReuseId] = React.useState('');
-      React.useEffect(() => { setText(pack?.pack ?? ''); }, [pack]);
-      const reuseOptions = (sessions ?? []).filter((session) => !session.attachedHere);
-      const submit = () => onSubmit({
-        pack: text,
-        label,
-        ...(mode === 'reuse' ? { sessionId: reuseId, reuse: true } : {}),
-      });
-      const canSubmit = Boolean(text.trim()) && (mode === 'new' || Boolean(reuseId));
-      // The backdrop is not a cancel button: a click that misses the dialog is
-      // often a miss, and cancelling there loses what was already typed.
-      return h('div', { className: 'gg-modal-mask', role: 'presentation' },
-        h('form', {
-          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '委托',
-          onSubmit: (event) => { event.preventDefault(); if (canSubmit) submit(); },
-          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
-        },
-        h('h2', null, `委托「${task.title}」`),
-        h('div', { className: 'gg-tip' }, h('span', null, '给的是一个探针的 brief：要验证什么、不要碰什么、带什么回来。')),
-        h('div', { style: { display: 'flex', gap: 4, marginBottom: 10 } },
-          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'new' ? 'primary' : ''}`, 'aria-pressed': mode === 'new' ? 'true' : 'false',
-            onClick: () => setMode('new') }, '新建会话'),
-          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'reuse' ? 'primary' : ''}`, 'aria-pressed': mode === 'reuse' ? 'true' : 'false',
-            onClick: () => setMode('reuse') }, '复用已有')),
-        mode === 'reuse'
-          ? h('label', { className: 'gg-field' }, '复用的会话（上下文包会发进它）',
-            h('select', { className: 'gg-input', value: reuseId, 'data-testid': 'gg-reuse-session',
-              onChange: (event) => setReuseId(event.target.value) },
-            h('option', { value: '' }, '选择一个会话…'),
-            reuseOptions.map((session) => h('option', { key: session.sessionId, value: session.sessionId },
-              `${session.title || '未命名会话'}${session.running ? ' · 在跑' : ''}`))))
-          : null,
-        h('label', { className: 'gg-field' }, '挂载名（这个会话在这件事上干什么）',
-          h('input', { className: 'gg-input', value: label, onChange: (event) => setLabel(event.target.value) })),
-        h('label', { className: 'gg-field', style: { flex: 1, minHeight: 0 } }, '上下文包（可改）',
-          h('textarea', { className: 'gg-input', style: { minHeight: 260, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 12 }, value: text, onChange: (event) => setText(event.target.value) })),
-        h('div', { className: 'gg-footer' },
-          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
-          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !canSubmit },
-            mode === 'reuse' ? '发进这个会话' : '新建会话并开始'))),
       );
     }
 
@@ -1791,7 +1787,7 @@ window.__ModuleLoader__.load({
           onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
         },
         h('h2', null, `${executor?.label || '这个会话'} 在等你`),
-        h('div', { className: 'gg-tip' }, h('span', null, `它挂在「${task?.title ?? '一个任务'}」上`)),
+        h('div', { className: 'gg-tip' }, h('span', null, `它是「${task?.title ?? '一个任务'}」的执行者`)),
         h('label', { className: 'gg-field' }, '回一句',
           h('textarea', { className: 'gg-input', autoFocus: true, value: text, 'aria-label': '回答内容',
             placeholder: '比如：在预发跑，测试环境数据不全', onChange: (event) => setText(event.target.value) })),
@@ -1862,19 +1858,6 @@ window.__ModuleLoader__.load({
       );
     }
 
-    /**
-     * 加入会话: pick a workspace session and mount it on the task.
-     *
-     * Two ways in: from the task drawer it starts empty; from a session row menu it
-     * arrives with `initialSessionId` and the task already chosen (or a picker).
-     * A session counts as taken only when it is already on THIS task, so the menu
-     * path preselects the task and explains a repeat instead of failing late.
-     * @param {object} props - see the destructuring below; `attachedTasks` maps a
-     *   session id to the task ids this page mounted it on, `pickerTaskId` is the
-     *   task the session list was loaded for, and `duplicate` is set when the
-     *   backend refused this exact (session, task) pair.
-     * @returns {any} the dialog.
-     */
     /** Short relative time for picker rows: 3 分钟前 / 2 小时前 / 昨天 / 3 天前. */
     function fmtAge(at) {
       if (!at) return '';
@@ -1887,114 +1870,342 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * 挂一个会话 / 加入任务. The picker is workspace-first, like a file browser:
+     * 添加执行者: the one dialog behind every entry (task drawer, today row,
+     * session bar, session menu).
      *
-     * - a workspace filter at the top, defaulting to 全部工作区;
-     * - sessions listed newest-activity first, with a human label (DSH's
-     *   displayTitle), the workspace and the relative time. Subagent sessions are
-     *   already filtered out by the host — they are tool calls, not executors.
-     * - empty (never prompted) sessions can be hidden, since they carry no title.
+     * First choose 人类 or Agent. An Agent either mounts an existing session —
+     * searchable by title / workspace / path, with attached rows kept visible and
+     * disabled — or creates a new session from the editable context pack. Every
+     * branch writes the same `executors` row; only 新建会话 creates a session.
+     * Switching kind or mode never clears what was already typed.
      */
-    function AttachModal({
-      task, sessions, workspaces = [], initialSessionId = '', tasks, attachedTasks, pickerTaskId, workspaceFilter = '',
-      duplicate, onPickTask, onWorkspaceFilter, onCancel, onSubmit,
+    function AddExecutorModal({
+      task, tasks = [], todayRows = [], sessions = [], workspaces = [], workspaceFilter = '',
+      initialKind = 'agent', initialMode = 'existing', initialSessionId = '',
+      pack = null, packLoading = false, packError = null, sessionsLoading = false, sessionsError = null,
+      pickerTaskId = null, busy = false, pickTask = false, allowHuman = true,
+      onPickTask, onWorkspaceFilter, onNeedSessions, onNeedPack, onCancel, onSubmit,
     }) {
-      // A dialog opened from the drawer has no session yet: preselect the first
-      // pickable one, so 挂上 is a real choice instead of a disabled button.
-      const firstSession = sessions.find((session) => !session.attachedHere)?.sessionId ?? '';
-      const [sessionId, setSessionId] = React.useState(initialSessionId || firstSession);
-      const [label, setLabel] = React.useState('');
+      const [kind, setKind] = React.useState(allowHuman ? initialKind : 'agent');
+      const [mode, setMode] = React.useState(initialMode);
+      const [humanName, setHumanName] = React.useState('');
+      const [humanNote, setHumanNote] = React.useState('');
+      const [search, setSearch] = React.useState('');
+      const [sessionId, setSessionId] = React.useState(initialSessionId);
+      const [sessionLabel, setSessionLabel] = React.useState('');
       const [hideBlank, setHideBlank] = React.useState(true);
-      const fromMenu = Boolean(initialSessionId);
-      /**
-       * "Already on THIS task" = the page mounted it here in this visit
-       * (`duplicate`), or the picker says so while it is loaded FOR THIS TASK. A
-       * picker left over from another task only proves the session is mounted
-       * somewhere — that must not block, since one session may serve several tasks.
-       */
-      const mountedHere = Boolean(sessionId) && (attachedTasks[sessionId]?.has(task.id) ?? false);
-      const pickerSaysHere = pickerTaskId === task.id
-        && sessions.some((session) => session.sessionId === sessionId && session.attachedHere);
-      const takenHere = Boolean(sessionId) && (duplicate || mountedHere);
-      const repeatHint = !duplicate && !mountedHere && pickerSaysHere;
-      const chosen = sessions.find((session) => session.sessionId === sessionId);
-      // Same rule as the backend: only "already on THIS task" is a repeat, so a
-      // session mounted elsewhere stays offered; one the picker has not listed yet
-      // (a request that arrived before the list) gets a row of its own.
-      const free = sessions.filter((session) => !session.attachedHere || session.sessionId === sessionId);
-      const filter = workspaceFilter;
-      const inWorkspace = (session) => !filter || session.workspaceId === filter;
-      const visible = free.filter((session) => inWorkspace(session) || session.sessionId === sessionId);
-      const shown = hideBlank && visible.length > 1
-        ? visible.filter((session) => !session.blank || session.sessionId === sessionId)
-        : visible;
-      const blankCount = visible.filter((session) => session.blank).length;
+      const [label, setLabel] = React.useState(`交给：${task.title}`.slice(0, 40));
+      const [labelTouched, setLabelTouched] = React.useState(false);
+      const [reusePack, setReusePack] = React.useState(false);
+      const [packText, setPackText] = React.useState(pack?.pack ?? '');
+      const [packEdited, setPackEdited] = React.useState(false);
+      const [submitting, setSubmitting] = React.useState(false);
+      const [submitError, setSubmitError] = React.useState(null);
+      const taskRef = React.useRef(task.id);
+      const humanRef = React.useRef(null);
+      const searchRef = React.useRef(null);
+
+      // The task picker can move the dialog to another task: keep a fresh default
+      // mount name, unless the user already typed one.
+      React.useEffect(() => {
+        if (taskRef.current === task.id) return;
+        taskRef.current = task.id;
+        if (!labelTouched) setLabel(`交给：${task.title}`.slice(0, 40));
+        // A different task has a different brief: drop the previous draft rather
+        // than letting it ride along (the new pack arrives through `pack`).
+        setPackEdited(false);
+        setPackText('');
+      }, [task.id, task.title, labelTouched]);
+
+      // The pack is generated per task/entry and only the new-session branch (or
+      // 把上下文包发进这个会话) needs it. The picker list likewise loads lazily.
+      const needsRef = React.useRef({ onNeedPack, onNeedSessions });
+      needsRef.current = { onNeedPack, onNeedSessions };
+      React.useEffect(() => {
+        if (kind !== 'agent') return;
+        if (mode === 'new' || (mode === 'existing' && reusePack)) needsRef.current.onNeedPack?.();
+        if (mode === 'existing') needsRef.current.onNeedSessions?.();
+      }, [kind, mode, reusePack, task.id]);
+
+      React.useEffect(() => {
+        if (pack?.pack !== undefined && !packEdited) setPackText(pack.pack);
+      }, [pack, packEdited]);
+
+      // Switching branch mounts a fresh field: put the cursor where the user acts.
+      React.useEffect(() => {
+        if (kind === 'human') humanRef.current?.focus();
+        else if (mode === 'existing') searchRef.current?.focus();
+      }, [kind, mode]);
+
+      // Esc belongs to the dialog, not to whichever control opened it. A click
+      // on 交给 Agent can leave focus on the row behind the mask, so a form-level
+      // handler alone would miss the key.
+      React.useEffect(() => {
+        const onKey = (event) => {
+          if (event.key !== 'Escape') return;
+          event.preventDefault();
+          onCancel();
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, [onCancel]);
+
+      // Preselect the first addable session (or the one the menu carried), once
+      // the list for THIS task has arrived. A later search never clears it.
+      React.useEffect(() => {
+        if (sessionId || !sessions.length || pickerTaskId !== task.id) return;
+        const next = initialSessionId || sessions.find((session) => !session.attachedHere)?.sessionId;
+        if (next) setSessionId(next);
+      }, [sessions, initialSessionId, sessionId, pickerTaskId, task.id]);
+
+      const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
       const nameOf = (session) => session?.title || session?.displayTitle || '';
+      const haystackOf = (session) => [
+        session?.title, session?.displayTitle, session?.workspace, session?.workspacePath, session?.sessionId,
+      ].filter(Boolean).join(' ').toLowerCase();
+      const matches = (session) => terms.every((term) => haystackOf(session).includes(term));
+      const scoped = sessions.filter((session) => !workspaceFilter || session.workspaceId === workspaceFilter);
+      // A blank session has no title to match; it joins the list only when the
+      // search is empty and 隐藏空会话 is off.
+      const searched = terms.length ? scoped.filter((session) => !session.blank && matches(session)) : scoped;
+      const blankCount = scoped.filter((session) => session.blank).length;
+      const shown = hideBlank ? searched.filter((session) => !session.blank || session.sessionId === sessionId) : searched;
+      const chosen = sessions.find((session) => session.sessionId === sessionId);
+      // Attached flags are only true for the task the picker was loaded for.
+      const here = (session) => pickerTaskId === task.id && Boolean(session?.attachedHere);
+      const selectedHere = Boolean(chosen) && here(chosen);
+      const chosenShown = shown.some((session) => session.sessionId === sessionId);
+      const selectedRows = chosen && !chosenShown ? [chosen] : [];
       const workspaceTitleOf = (id) => workspaces.find((item) => item.id === id)?.title ?? '';
-      const pickable = pickableTasks(tasks);
+      // The task list: today's order first, then the other open tasks. Today's
+      // first row is the default the page opened with.
+      const todayIds = todayRows.map((row) => row.taskId);
+      const taskChoices = [...tasks]
+        .filter((candidate) => candidate.status !== 'done' && candidate.status !== 'dropped')
+        .sort((left, right) => {
+          const leftRank = todayIds.indexOf(left.id);
+          const rightRank = todayIds.indexOf(right.id);
+          const a = leftRank < 0 ? Number.MAX_SAFE_INTEGER : leftRank;
+          const b = rightRank < 0 ? Number.MAX_SAFE_INTEGER : rightRank;
+          return a - b || (left.updatedAt < right.updatedAt ? 1 : -1);
+        });
+
+      const canSubmit = kind === 'human'
+        ? Boolean(humanName.trim())
+        : mode === 'existing'
+          ? Boolean(sessionId) && !selectedHere && (!reusePack || Boolean(packText.trim()))
+          : Boolean(packText.trim()) && !packLoading;
+      const disabled = busy || submitting || !canSubmit;
+      const errorText = submitError || packError || (kind === 'agent' && mode === 'existing' ? sessionsError : null);
+
+      const moveSelection = (step) => {
+        const options = shown.filter((session) => !here(session));
+        if (!options.length) return;
+        const at = options.findIndex((session) => session.sessionId === sessionId);
+        const next = step > 0
+          ? Math.min(options.length - 1, at < 0 ? 0 : at + 1)
+          : Math.max(0, at < 0 ? options.length - 1 : at - 1);
+        setSessionId(options[next].sessionId);
+      };
+
+      const submit = async () => {
+        if (disabled) return;
+        setSubmitting(true);
+        setSubmitError(null);
+        try {
+          if (kind === 'human') {
+            await onSubmit({ kind: 'human', label: humanName.trim(), note: humanNote.trim() });
+          } else if (mode === 'existing') {
+            await onSubmit({
+              kind: 'session', mode: 'existing', sessionId, label: sessionLabel.trim(),
+              ...(reusePack ? { pack: packText } : {}),
+            });
+          } else {
+            await onSubmit({ kind: 'session', mode: 'new', label: label.trim(), pack: packText });
+          }
+        } catch (error) {
+          // A failed write leaves the dialog and everything typed in it alone.
+          setSubmitError(error?.message || '添加失败');
+          setSubmitting(false);
+        }
+      };
+
+      const packField = (minHeight) => h('label', { className: 'gg-field' }, '上下文包（可改）',
+        h('textarea', {
+          className: 'gg-input', 'data-testid': 'gg-pack', value: packText,
+          style: { minHeight, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 12 },
+          onChange: (event) => { setPackText(event.target.value); setPackEdited(true); },
+        }));
+
+      const sessionRow = (session) => {
+        const attached = here(session);
+        const selected = session.sessionId === sessionId;
+        return h('button', {
+          key: session.sessionId, type: 'button', role: 'option',
+          className: `gg-session-row${selected ? ' sel' : ''}`, 'data-testid': 'gg-session-row',
+          'data-session-id': session.sessionId, 'aria-selected': selected ? 'true' : 'false', disabled: attached,
+          title: nameOf(session) || session.sessionId,
+          onClick: () => setSessionId(session.sessionId),
+        },
+        h('span', { className: 'gg-sr-main' },
+          h('span', { className: 'gg-sr-name' }, nameOf(session) || '（无标题会话）'),
+          h('span', { className: 'gg-sr-meta' },
+            `${session.running ? '在跑' : '空闲'} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'}`)),
+        attached ? h('span', { className: 'gg-tag' }, '已在这件事上') : null,
+        h('span', { className: 'gg-sr-time' }, fmtAge(session.updatedAt)));
+      };
+
       // The backdrop is not a cancel button: a click that misses the dialog is
       // often a miss, and cancelling there loses what was already typed.
       return h('div', { className: 'gg-modal-mask', role: 'presentation' },
         h('form', {
-          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '挂一个会话',
-          'data-testid': 'gg-attach-modal',
-          onSubmit: (event) => { event.preventDefault(); if (sessionId && !takenHere) onSubmit(sessionId, label); },
-          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+          className: 'gg-modal add-executor', role: 'dialog', 'aria-modal': true, 'aria-label': '添加执行者',
+          'data-testid': 'gg-add-executor-modal',
+          onSubmit: (event) => { event.preventDefault(); void submit(); },
+          onKeyDown: (event) => {
+            if (event.key === 'Escape') { onCancel(); return; }
+            if (kind !== 'agent' || mode !== 'existing') return;
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+            const tag = (event.target?.tagName ?? '').toLowerCase();
+            const typing = tag === 'textarea' || tag === 'select'
+              || (tag === 'input' && event.target?.getAttribute?.('data-testid') !== 'gg-session-search');
+            if (typing) return;
+            event.preventDefault();
+            moveSelection(event.key === 'ArrowDown' ? 1 : -1);
+          },
         },
-        h('h2', null, fromMenu ? '加入任务' : `给「${task.title}」挂一个会话`),
-        fromMenu ? h('div', { className: 'gg-tip', 'data-testid': 'gg-attach-where' },
-          h('span', null, '这个会话'),
-          h('b', { 'data-testid': 'gg-attach-session-name' }, nameOf(chosen) || initialSessionId.slice(0, 12)),
-          h('span', null, '它会挂到：'),
-          h('b', { 'data-testid': 'gg-attach-target' }, task.title)) : null,
-        takenHere ? h('div', { className: 'gg-tip warn', role: 'alert', 'data-testid': 'gg-attach-dup' },
-          h('span', null, `「${task.title}」上已经有这个会话了，不用再挂一次。`),
-          h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: onCancel }, '知道'))
-          : repeatHint ? h('div', { className: 'gg-tip', 'data-testid': 'gg-attach-possible-dup' },
-            h('span', null, `「${task.title}」上可能已经挂过这个会话；再挂一次会被拒绝。`)) : null,
-        // 先选工作区，再选会话。
-        h('label', { className: 'gg-field' }, '工作区',
-          h('select', {
-            // Controlled by the page's filter only: the page remembers the pick and
-            // re-renders this dialog with it. Local choice would lag one render
-            // behind a programmatic `selectOption` and snap the box back to 全部.
-            className: 'gg-input', 'data-testid': 'gg-attach-workspace', value: workspaceFilter,
-            onChange: (event) => onWorkspaceFilter?.(event.target.value),
-          },
-            h('option', { value: '' }, `全部工作区（${sessions.length} 个会话）`),
-            workspaces.map((item) => h('option', { key: item.id, value: item.id },
-              `${item.title}（${sessions.filter((session) => session.workspaceId === item.id).length}）`)))),
-        h('label', { className: 'gg-field' }, `会话（最近活动在前${filter ? ` · ${workspaceTitleOf(filter)}` : ''}）`,
-          shown.length > 0
-            ? h('select', {
-              className: 'gg-input', value: sessionId, autoFocus: !fromMenu, 'data-testid': 'gg-attach-session', size: 9,
-              style: { height: 'auto' },
-              onChange: (event) => setSessionId(event.target.value),
-            },
-              h('option', { value: '' }, '选择…'),
-              shown.map((session) => h('option', { key: session.sessionId, value: session.sessionId },
-                `${nameOf(session) || '（无标题会话）'} · ${session.running ? '在跑' : '空闲'} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'} · ${fmtAge(session.updatedAt)}`)))
-            : h('p', { className: 'gg-dim', style: { margin: 0 } },
-              free.length ? '这个工作区里没有可挂的会话。' : '工作区里的会话都已经挂在这件事上了。')),
-        blankCount > 0 ? h('label', { className: 'gg-dim', style: { display: 'flex', gap: 6, fontSize: 12, alignItems: 'center' } },
-          h('input', { type: 'checkbox', checked: hideBlank, 'data-testid': 'gg-hide-blank', onChange: (event) => setHideBlank(event.target.checked) }),
-          `隐藏没说过话的空会话（${blankCount} 个）`) : null,
-        onPickTask && pickable.length ? h('label', { className: 'gg-field' }, '挂到哪个任务',
-          h('select', {
-            className: 'gg-input', value: task.id, 'data-testid': 'gg-attach-task',
-            onChange: (event) => onPickTask(event.target.value),
-          },
-            pickable.map((candidate) => h('option', { key: candidate.id, value: candidate.id }, candidate.title)))) : null,
-        h('label', { className: 'gg-field' }, '它在这件事上做什么（可空，默认会话名）',
-          h('input', { className: 'gg-input', value: label, placeholder: nameOf(chosen), onChange: (event) => setLabel(event.target.value) })),
-        h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
-          '只加一条挂载记录：不新建会话、不改会话标题、不打断正在跑的会话。子任务会话不在这个列表里。'),
-        h('div', { className: 'gg-footer' },
-          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+        h('h2', null, `给「${task.title}」添加执行者`),
+        h('div', { className: 'gg-scroll' },
+        allowHuman ? h('div', { className: 'gg-add-kinds', role: 'group', 'aria-label': '执行者类型' },
           h('button', {
-            type: 'submit', className: 'gg-btn primary', 'data-testid': 'gg-attach-submit',
-            disabled: !sessionId || takenHere,
-          }, '挂上'))),
+            type: 'button', className: `gg-btn tiny ${kind === 'human' ? 'primary' : ''}`,
+            'aria-pressed': kind === 'human' ? 'true' : 'false', 'data-testid': 'gg-add-kind-human',
+            onClick: () => setKind('human'),
+          }, '人类'),
+          h('button', {
+            type: 'button', className: `gg-btn tiny ${kind === 'agent' ? 'primary' : ''}`,
+            'aria-pressed': kind === 'agent' ? 'true' : 'false', 'data-testid': 'gg-add-kind-agent',
+            onClick: () => setKind('agent'),
+          }, 'Agent')) : null,
+        kind === 'human'
+          ? h('div', null,
+            h('label', { className: 'gg-field' }, '名字（必填）',
+              h('input', {
+                className: 'gg-input', 'data-testid': 'gg-human-name', autoFocus: true, maxLength: 40, ref: humanRef,
+                value: humanName, placeholder: '谁负责这件事', onChange: (event) => setHumanName(event.target.value),
+              })),
+            h('label', { className: 'gg-field' }, '备注（可空）',
+              h('input', {
+                className: 'gg-input', 'data-testid': 'gg-human-note', value: humanNote,
+                placeholder: '比如：负责联调', onChange: (event) => setHumanNote(event.target.value),
+              })),
+            h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
+              '人类只是这件事上的一条名字记录：不创建会话、不发消息、不做多人协作。'))
+          : h('div', null,
+            h('div', { className: 'gg-add-modes', role: 'group', 'aria-label': '添加方式' },
+              h('button', {
+                type: 'button', className: `gg-btn tiny ${mode === 'existing' ? 'primary' : ''}`,
+                'aria-pressed': mode === 'existing' ? 'true' : 'false', 'data-testid': 'gg-add-mode-existing',
+                onClick: () => { setMode('existing'); onNeedSessions?.(); },
+              }, '选择已有会话'),
+              h('button', {
+                type: 'button', className: `gg-btn tiny ${mode === 'new' ? 'primary' : ''}`,
+                'aria-pressed': mode === 'new' ? 'true' : 'false', 'data-testid': 'gg-add-mode-new',
+                // Start the pack now, not a render later: the first paint of this
+                // branch must already show 正在生成上下文包… instead of an empty box.
+                onClick: () => { setMode('new'); onNeedPack?.(); },
+              }, '新建会话')),
+            pickTask && taskChoices.length ? h('label', { className: 'gg-field' }, '添加到哪个任务（今天的排最前）',
+              h('select', {
+                className: 'gg-input', value: task.id, 'data-testid': 'gg-add-task',
+                onChange: (event) => onPickTask?.(event.target.value),
+              }, taskChoices.map((candidate) => h('option', { key: candidate.id, value: candidate.id },
+                `${todayIds.includes(candidate.id) ? '★ ' : ''}${candidate.title}`)))) : null,
+            mode === 'existing'
+              ? h('div', null,
+                h('div', { className: 'gg-picker-top' },
+                  h('input', {
+                    className: 'gg-input gg-picker-search', type: 'search', 'data-testid': 'gg-session-search',
+                    autoFocus: true, ref: searchRef, value: search, placeholder: '搜会话：标题 / 工作区 / 路径',
+                    'aria-label': '搜会话', onChange: (event) => setSearch(event.target.value),
+                  }),
+                  h('select', {
+                    className: 'gg-input gg-picker-ws', 'data-testid': 'gg-session-workspace',
+                    value: workspaceFilter, 'aria-label': '工作区',
+                    onChange: (event) => onWorkspaceFilter?.(event.target.value),
+                  },
+                  h('option', { value: '' }, `全部工作区（${sessions.length} 个会话）`),
+                  workspaces.map((item) => h('option', { key: item.id, value: item.id },
+                    `${item.title}（${sessions.filter((session) => session.workspaceId === item.id).length}）`)))),
+                h('div', { className: 'gg-picker-count', 'data-testid': 'gg-session-count' },
+                  `${shown.length} 个匹配${workspaceFilter ? ` · ${workspaceTitleOf(workspaceFilter)}` : ''}`),
+                sessionsLoading && pickerTaskId !== task.id
+                  ? h('div', { className: 'gg-session-empty' }, h('span', null, '正在读取会话…'))
+                  : h('div', null,
+                    selectedRows.length
+                      ? h('div', { className: 'gg-pin-note' }, '已选，但不在当前筛选结果里')
+                      : null,
+                    shown.length || selectedRows.length
+                      ? h('div', { className: 'gg-session-list', role: 'listbox', 'aria-label': '会话', 'data-testid': 'gg-session-list' },
+                        // A selected row that a search/filter hid stays pinned, so a
+                        // keystroke never silently drops the choice.
+                        selectedRows.map(sessionRow),
+                        shown.map(sessionRow))
+                      : null,
+                    // A pinned selection does not hide the reason the search found
+                    // nothing: the list and the explanation are separate facts.
+                    shown.length === 0 ? h('div', { className: 'gg-session-empty' },
+                      h('span', null, '没有匹配的会话'),
+                      workspaceFilter
+                        ? h('button', {
+                          type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-search-all-workspaces',
+                          onClick: () => onWorkspaceFilter?.(''),
+                        }, '在全部工作区里搜') : null) : null),
+                !terms.length && blankCount > 0 ? h('button', {
+                  type: 'button', className: 'gg-btn tiny ghost gg-blank-toggle', 'data-testid': 'gg-session-blank',
+                  onClick: () => setHideBlank((value) => !value),
+                }, hideBlank ? `已隐藏 ${blankCount} 个空会话` : `正在显示 ${blankCount} 个空会话`) : null,
+                h('label', { className: 'gg-field' }, '它在这件事上做什么（可空，默认会话名）',
+                  h('input', {
+                    className: 'gg-input', 'data-testid': 'gg-executor-label', value: sessionLabel,
+                    placeholder: nameOf(chosen) || '默认会话名',
+                    onChange: (event) => setSessionLabel(event.target.value),
+                  })),
+                h('label', { className: 'gg-check' },
+                  h('input', {
+                    type: 'checkbox', 'data-testid': 'gg-reuse-pack', checked: reusePack,
+                    onChange: (event) => { setReusePack(event.target.checked); if (event.target.checked) onNeedPack?.(); },
+                  }),
+                  '把上下文包发进这个会话'),
+                reusePack
+                  ? (packLoading && !packText
+                    ? h('div', { className: 'gg-dim gg-pack-loading' }, '正在生成上下文包…')
+                    : packField(200))
+                  : null,
+                h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
+                  '只加一条执行者记录：不新建会话、不改会话标题、不打断正在跑的会话。'))
+              : h('div', null,
+                h('label', { className: 'gg-field' }, '挂载名（这个会话在这件事上干什么）',
+                  h('input', {
+                    className: 'gg-input', 'data-testid': 'gg-executor-label', value: label, maxLength: 40,
+                    onChange: (event) => { setLabel(event.target.value); setLabelTouched(true); },
+                  })),
+                packLoading && !packText
+                  ? h('div', { className: 'gg-dim gg-pack-loading' }, '正在生成上下文包…')
+                  : packField(260),
+                h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
+                  '新会话会收到这份上下文包；提交后它出现在会话栏的「在跑」。'))),
+        errorText ? h('div', { className: 'gg-tip warn', role: 'alert', 'data-testid': 'gg-add-error' }, h('span', null, errorText)) : null),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', disabled: submitting, onClick: onCancel }, '取消'),
+          h('button', {
+            type: 'submit', className: 'gg-btn primary', 'data-testid': 'gg-executor-submit', disabled,
+            'aria-busy': busy || submitting ? 'true' : undefined,
+          }, submitting
+            ? '添加中…'
+            : kind === 'human' ? '添加'
+              : mode === 'existing' ? (reusePack ? '添加并发送' : '添加')
+                : '新建会话并添加'))),
       );
     }
 
@@ -2028,40 +2239,6 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-footer' },
           h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
           h('button', { type: 'submit', className: 'gg-btn primary' }, '移过去'))),
-      );
-    }
-
-    /** 加入会话 dialog reuse: the attach flow from the session bar. */
-    function WatchingModal({ sessions, todayRows, tasks, onCancel, onSubmit }) {
-      const [sessionId, setSessionId] = React.useState('');
-      const [taskId, setTaskId] = React.useState(todayRows[0]?.taskId ?? '');
-      const ordered = [...tasks].sort((left, right) => {
-        const leftRank = todayRows.findIndex((row) => row.taskId === left.id);
-        const rightRank = todayRows.findIndex((row) => row.taskId === right.id);
-        const a = leftRank < 0 ? Number.MAX_SAFE_INTEGER : leftRank;
-        const b = rightRank < 0 ? Number.MAX_SAFE_INTEGER : rightRank;
-        return a - b;
-      });
-      // The backdrop is not a cancel button: a click that misses the dialog is
-      // often a miss, and cancelling there loses what was already typed.
-      return h('div', { className: 'gg-modal-mask', role: 'presentation' },
-        h('form', {
-          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '从工作区加入会话',
-          onSubmit: (event) => { event.preventDefault(); if (sessionId && taskId) onSubmit(sessionId, taskId); },
-          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
-        },
-        h('h2', null, '从工作区加入会话'),
-        h('div', { style: { display: 'flex', gap: 12 } },
-          h('label', { className: 'gg-field', style: { flex: 1 } }, '还没归任务的会话',
-            h('select', { className: 'gg-input', size: 8, style: { height: 'auto' }, value: sessionId, autoFocus: true, onChange: (event) => setSessionId(event.target.value) },
-              sessions.filter((session) => !session.attachedHere).map((session) => h('option', { key: session.sessionId, value: session.sessionId }, session.title || session.sessionId.slice(0, 12))))),
-          h('label', { className: 'gg-field', style: { flex: 1 } }, '挂到哪个任务（今天的排最前）',
-            h('select', { className: 'gg-input', size: 8, style: { height: 'auto' }, value: taskId, onChange: (event) => setTaskId(event.target.value) },
-              ordered.filter((task) => task.status !== 'done' && task.status !== 'dropped').map((task) => h('option', { key: task.id, value: task.id },
-                `${todayRows.some((row) => row.taskId === task.id) ? '★ ' : ''}${task.title}`))))),
-        h('div', { className: 'gg-footer' },
-          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
-          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !sessionId || !taskId }, '加入'))),
       );
     }
 
@@ -2176,30 +2353,37 @@ window.__ModuleLoader__.load({
       const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
       const candidates = candidatesOf(inventory, links, { rows: todayRows, next: nextRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
-      /** sessionId → task ids this page mounted it on (see AttachModal). */
-      const [attachedTasks, setAttachedTasks] = React.useState({});
-      /** Task the session list was loaded for (null: any task, as on first load). */
+      /** Task the session picker list was loaded for (null: none yet). */
       const [pickerTaskId, setPickerTaskId] = React.useState(null);
+      /** The picker request is in flight / failed: the dialog says so while it waits. */
+      const [pickerLoading, setPickerLoading] = React.useState(false);
+      const [pickerError, setPickerError] = React.useState(null);
+      const pickerSeq = React.useRef(0);
+      /** Context packs by task + today's sentence; reopening is instant and cached. */
+      const packCache = React.useRef(new Map());
+      const packLoadingKeys = React.useRef(new Set());
 
-      /** Record one (session, task) mount, and forget the stale picker marks. */
-      const rememberMount = (taskId, sessionId) => {
-        setAttachedTasks((current) => ({ ...current, [sessionId]: new Set([...(current[sessionId] ?? []), taskId]) }));
-        setSessions((list) => list.map((session) => (session.attachedHere ? { ...session, attachedHere: false } : session)));
-        setPickerTaskId(null);
-      };
-
-      /** Load the session picker for one task, remembering which task it is for. */
+      /** Load the session picker for one task; `pickerTaskId` marks what it is for. */
       const loadPicker = React.useCallback(async (taskId) => {
-        setPickerTaskId(taskId ?? null);
+        const seq = pickerSeq.current + 1;
+        pickerSeq.current = seq;
+        setPickerLoading(true);
+        setPickerError(null);
         try {
           // The host answers `{ sessions, workspaces }`: subagent sessions are
           // already gone (they are tool calls, not executors), rows carry DSH's
           // own displayTitle, and the order is newest activity first.
           const data = await call(`/sessions${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ''}`);
+          if (seq !== pickerSeq.current) return;
           setSessions(Array.isArray(data?.sessions) ? data.sessions : (Array.isArray(data) ? data : []));
           if (Array.isArray(data?.workspaces)) setWorkspaces(data.workspaces);
+          setPickerTaskId(taskId ?? null);
         } catch (cause) {
+          if (seq !== pickerSeq.current) return;
+          setPickerError(cause.message);
           setError(cause.message);
+        } finally {
+          if (seq === pickerSeq.current) setPickerLoading(false);
         }
       }, []);
 
@@ -2483,34 +2667,140 @@ window.__ModuleLoader__.load({
       }, [loadBar]);
 
 
+      /** Today's sentence for one task (what the pack's 你这一轮要做的 leads with). */
+      const intentOf = (taskId) => todayRows.find((row) => row.taskId === taskId)?.intent ?? '';
+
+      /** Open the one 添加执行者 dialog, on the branch the entry point asked for. */
+      const openAddExecutor = (task, options = {}) => {
+        if (!task) {
+          setError('这张图还没有可添加执行者的未完成任务：先加一个任务，再从会话菜单「加入任务…」。');
+          return;
+        }
+        const mode = options.mode === 'new' ? 'new' : 'existing';
+        const cached = packCache.current.get(`${task.id}:${intentOf(task.id)}`) ?? null;
+        setPickerError(null);
+        setModal({
+          kind: 'add', task, mode,
+          initialSessionId: options.initialSessionId ?? '',
+          allowHuman: options.allowHuman !== false,
+          pickTask: options.pickTask === true,
+          pack: cached,
+          packLoading: false,
+          packError: null,
+        });
+        if (options.initialSessionId) setSelected(task.id);
+        if (mode === 'existing' && pickerTaskId !== task.id) void loadPicker(task.id);
+        if (mode === 'new' && !cached) void ensurePack(task);
+      };
+
+      /** Load (or reuse) the context pack for the dialog's current task. */
+      const ensurePack = async (task) => {
+        if (!task) return;
+        const key = `${task.id}:${intentOf(task.id)}`;
+        const patch = (fields) => setModal((current) => (
+          current?.kind === 'add' && current.task.id === task.id ? { ...current, ...fields } : current
+        ));
+        const cached = packCache.current.get(key);
+        if (cached) { patch({ pack: cached, packLoading: false, packError: null }); return; }
+        if (packLoadingKeys.current.has(key)) return;
+        packLoadingKeys.current.add(key);
+        patch({ packLoading: true, packError: null });
+        try {
+          const data = await call(`/delegate/${task.id}?intent=${encodeURIComponent(intentOf(task.id))}`);
+          packCache.current.set(key, data);
+          patch({ pack: data, packLoading: false });
+        } catch (cause) {
+          patch({ packLoading: false, packError: cause.message });
+        } finally {
+          packLoadingKeys.current.delete(key);
+        }
+      };
+
+      /** Move the dialog to another task (the session bar / menu task picker). */
+      const changeAddTask = (taskId) => {
+        const task = inventory.find((candidate) => candidate.id === taskId);
+        if (!task) return;
+        setSelected(task.id);
+        setModal((current) => {
+          if (current?.kind !== 'add') return current;
+          const cached = packCache.current.get(`${task.id}:${intentOf(task.id)}`) ?? null;
+          return { ...current, task, pack: cached, packLoading: false, packError: null };
+        });
+        if (pickerTaskId !== task.id) void loadPicker(task.id);
+      };
+
+      /** ＋ 交给 Agent on a today row: the same dialog, already on 新建会话. */
+      const openNewSession = (task) => openAddExecutor(task, { mode: 'new' });
+
+      /** ＋ 加入会话 on the bar: Agent / existing, today's first open task first. */
+      const openSessionBarAdd = () => {
+        let target = null;
+        for (const row of todayRows) {
+          const task = inventory.find((candidate) => candidate.id === row.taskId);
+          if (task && task.status !== 'done' && task.status !== 'dropped' && !parkedAncestor(inventory, task.id)) {
+            target = task;
+            break;
+          }
+        }
+        target = target ?? attachTarget();
+        if (!target) {
+          setError('这张图还没有可添加执行者的未完成任务：先加一个任务，再从侧栏菜单「加入任务…」添加。');
+          return;
+        }
+        openAddExecutor(target, { mode: 'existing', allowHuman: false, pickTask: true });
+      };
+
       /**
-       * Mount one session on a task. A refusal is answered where the user is
-       * looking: a repeat reopens the same dialog, which marks it and disables 挂上.
-       * @param {{id: string, title: string}} task - target task.
-       * @param {string} sessionId - session to mount.
-       * @param {string} label - optional label; empty means "use the session title".
-       * @returns {Promise<void>} resolves once the page has reacted.
+       * One submit for every branch: the same `executors` row, plus a session
+       * (and one prompt) only for 新建会话. Throws to the dialog on failure, so
+       * everything already typed stays on screen.
        */
-      const submitAttach = async (task, sessionId, label) => {
+      const submitAdd = async (task, payload) => {
         setBusy(true);
         try {
-          await call('/executors', 'POST', { taskId: task.id, sessionId, label });
-          setToast(`已挂到「${task.title}」。`);
-          rememberMount(task.id, sessionId);
+          if (payload.kind === 'human') {
+            await call('/executors', 'POST', { taskId: task.id, kind: 'human', label: payload.label, note: payload.note });
+            setModal(null);
+            setToast(`已添加「${payload.label}」`);
+            setSelected(task.id);
+            await refresh();
+            setError(null);
+            return;
+          }
+          if (payload.mode === 'new') {
+            await call(`/delegate/${task.id}`, 'POST', { pack: payload.pack, label: payload.label });
+            setModal(null);
+            setToast('已新建会话并添加');
+            await refresh();
+            setError(null);
+            return;
+          }
+          await call('/executors', 'POST', { taskId: task.id, sessionId: payload.sessionId, label: payload.label });
+          // Remember the mount on the loaded picker, so reopening this task's
+          // dialog shows the row as 「已在这件事上」 without a reload.
+          setSessions((list) => list.map((session) => (
+            session.sessionId === payload.sessionId ? { ...session, attachedHere: true } : session
+          )));
+          let sendFailed = false;
+          if (payload.pack) {
+            try {
+              const sent = await call('/delegate/send', 'POST', { taskId: task.id, sessionId: payload.sessionId, pack: payload.pack });
+              if (sent?.ok === false) sendFailed = true;
+            } catch {
+              // The mount already landed: keep it and say the pack did not go out.
+              sendFailed = true;
+            }
+          }
+          setModal(null);
+          setToast(sendFailed ? '已添加；上下文包没发出去' : payload.pack ? '已添加并发出上下文包' : '已添加');
           setSelected(task.id);
           await refresh();
           setError(null);
         } catch (cause) {
-          if (cause?.code !== 'duplicate') {
-            setError(cause.message || '挂载失败');
-            return;
-          }
-          // The backend refused a repeat: reopen the dialog on the same task with
-          // the same session and `duplicate`, so it says why and keeps 挂上 disabled.
-          const title = sessions.find((session) => session.sessionId === sessionId)?.title ?? '';
-          setModal({ kind: 'attach', task, initialSessionId: sessionId, title, duplicate: true });
-          setSelected(task.id);
-          setToast(cause.message || '这个会话已经挂在这件事上了。');
+          // A duplicate is usually a stale picker: refresh its attached marks and
+          // let the dialog show the server's reason.
+          if (cause?.code === 'duplicate') void loadPicker(task.id);
+          throw cause;
         } finally {
           setBusy(false);
         }
@@ -2575,17 +2865,17 @@ window.__ModuleLoader__.load({
        */
       const armAttach = React.useCallback((request) => {
         const target = attachTarget();
-
-
         if (!target) {
-          setError('这张图还没有可挂的未完成任务：先加一个任务，再从会话菜单「加入任务…」。');
+          setError('这张图还没有可添加执行者的未完成任务：先加一个任务，再从会话菜单「加入任务…」。');
           return;
         }
         setSelected(target.id);
-        setModal({ kind: 'attach', task: target, initialSessionId: request.sessionId, title: request.title });
-        // Only reload when the picker really is for another task: a reload clears
-        // the "attachedHere" marks of the task it was loaded for.
-        if (pickerTaskId !== target.id) void loadPicker(target.id);
+        openAddExecutor(target, {
+          mode: 'existing',
+          initialSessionId: request.sessionId,
+          allowHuman: false,
+          pickTask: true,
+        });
       }, [view, todayRows, inventory, selectedTask, pickerTaskId, loadPicker]);
 
       React.useEffect(() => {
@@ -2597,48 +2887,6 @@ window.__ModuleLoader__.load({
         const request = takeAttachRequest(() => stateRef.current.loadedGraphId === stateRef.current.graphId);
         if (request) armAttach(request);
       }, [attachRequest, graphId, armAttach]);
-
-      /**
-       * 委托 one task: load the pack (with today's sentence when it has one), then
-       * open the dialog. From a today row this is 开新会话.
-       * @param {any} task - the task to delegate.
-       * @returns {Promise<void>} resolves once the dialog is up or the error shown.
-       */
-      const startDelegate = async (task) => {
-        const row = todayRows.find((item) => item.taskId === task.id);
-        try {
-          const pack = await call(`/delegate/${task.id}?intent=${encodeURIComponent(row?.intent ?? '')}`);
-          // The dialog's 复用 list is the session list, which the page no longer
-          // reads on every refresh: load it here (scoped to this task) instead.
-          if (sessions.length === 0 || pickerTaskId !== task.id) void loadPicker(task.id);
-          setModal({ kind: 'delegate', task, pack });
-        } catch (cause) {
-          setError(cause.message);
-        }
-      };
-
-      /** Submit the delegate dialog: a brand-new session, or a reused one. */
-      const submitDelegate = async (task, body) => {
-        if (body.reuse) {
-          // 复用: mount the existing session, then put the pack into it. Nothing
-          // here creates, renames or copies a session.
-          setBusy(true);
-          try {
-            await call('/executors', 'POST', { taskId: task.id, sessionId: body.sessionId, label: body.label, state: 'running' });
-            const sent = await call('/delegate/send', 'POST', { taskId: task.id, sessionId: body.sessionId, pack: body.pack });
-            rememberMount(task.id, body.sessionId);
-            setToast(sent?.ok === false ? '已挂上；这条会话没能收到上下文包' : '已把上下文包发进这个会话');
-            await refresh();
-            setError(null);
-          } catch (cause) {
-            setError(cause.message);
-          } finally {
-            setBusy(false);
-          }
-          return;
-        }
-        await run(() => call(`/delegate/${task.id}`, 'POST', body), '已开新会话并投递上下文包');
-      };
 
       /**
        * 记一笔 from a today row: open the row's inline input, or submit the line.
@@ -2976,6 +3224,10 @@ window.__ModuleLoader__.load({
         tree: tasks.filter((task) => task.parentId === null && task.status !== 'done' && task.status !== 'dropped').length,
       };
       const sortedGraphs = [...graphs].sort((left, right) => right.updatedAt - left.updatedAt);
+      /** The 添加执行者 dialog's live task (the stored modal object is a snapshot). */
+      const addTask = modal?.kind === 'add'
+        ? (inventory.find((candidate) => candidate.id === modal.task.id) ?? modal.task)
+        : null;
 
 return h('div', { className: 'gg-page' },
         h('header', { className: 'gg-bar' },
@@ -3099,7 +3351,7 @@ return h('div', { className: 'gg-page' },
                 onScheduleNext: scheduleNextRow,
                 movedId,
                 onOpenSession: openSession,
-                onDelegate: (task) => void startDelegate(task),
+                onDelegate: openNewSession,
                 onLog: (taskId, entry) => void dayLog(taskId, entry),
                 onPick: (taskId) => addToToday(taskId),
                 logFor: logging,
@@ -3181,11 +3433,7 @@ return h('div', { className: 'gg-page' },
               onOpen: openSession,
               onOpenTask: openTask,
               onPeek: (taskId, executorId) => void answerSession(taskId, executorId),
-              onWatching: () => {
-                setModal({ kind: 'watching' });
-                // The dialog lists sessions; the page no longer preloads them.
-                if (sessions.length === 0) void loadPicker(null);
-              },
+              onWatching: openSessionBarAdd,
             }) : null,
             selectedTask ? h(TaskDrawer, {
               graph, tasks: inventory, task: selectedTask, links, executors,
@@ -3193,10 +3441,14 @@ return h('div', { className: 'gg-page' },
               receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
               onClose: () => setSelected(null),
               onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
-              onAttach: (task) => { setModal({ kind: 'attach', task }); void loadPicker(task.id); },
+              onAddExecutor: (task) => openAddExecutor(task, { mode: 'existing' }),
               onOpenSession: openSession,
-              onDetach: (executor) => void run(() => call(`/executors/${executor.id}`, 'DELETE'), '已摘下'),
-              onDelegate: (task) => void startDelegate(task),
+              onDetach: (executor) => {
+                // Reload the picker after a session left this task, so reopening
+                // the dialog does not keep it marked 「已在这件事上」.
+                void run(() => call(`/executors/${executor.id}`, 'DELETE'), '已移除')
+                  .then(() => { if (executor.sessionId) void loadPicker(selectedTask.id); });
+              },
               onOpenTask: openTask,
               onPark: (task) => setModal({ kind: 'park', task }),
               onUnpark: (taskId) => run(() => call(`/tasks/${taskId}/unpark`, 'POST', {}), '已恢复'),
@@ -3221,7 +3473,7 @@ return h('div', { className: 'gg-page' },
               onMoveTask: (task) => setModal({ kind: 'move', task }),
             }) : null),
           // The footer is a hints strip, not a second action bar: while the drawer is
-          // open it already carries 加入今天 / 开新会话 / 加上游 / 移到… / 挂会话.
+          // open it already carries 加入今天 / 交给 Agent / 加上游 / 移到… / 添加执行者.
           // It sits on the shell (not inside the scrolling body) so it stays put.
           h('footer', { className: 'gg-foot' },
             h(Icon, { name: selectedTask ? 'spark' : 'graph', small: true }),
@@ -3288,45 +3540,34 @@ return h('div', { className: 'gg-page' },
           onCancel: () => setModal(null),
           onSubmit: (parentId) => { const task = modal.task; setModal(null); void run(() => call(`/tasks/${task.id}/move`, 'POST', { parentId }), '已移动'); },
         }) : null,
-        modal?.kind === 'attach' ? h(AttachModal, {
-          // The stored task is a snapshot: follow the live row while it exists, and
-          // keep the requested task even if it has since left the open-task set.
-          task: inventory.find((candidate) => candidate.id === modal.task.id) ?? modal.task,
+        modal?.kind === 'add' && addTask ? h(AddExecutorModal, {
+          // Follow the live row while it exists; keep the requested task even if
+          // it has since left the open-task set.
+          task: addTask,
+          tasks: inventory,
+          todayRows,
           sessions,
           workspaces,
-          // The workspace filter is page state: it is what the user picked last time,
-          // so reopening the dialog keeps it instead of resetting to 全部.
+          // The workspace filter is page state: reopening keeps the last pick.
           workspaceFilter,
           onWorkspaceFilter: setWorkspaceFilter,
+          initialKind: 'agent',
+          initialMode: modal.mode ?? 'existing',
           initialSessionId: modal.initialSessionId ?? '',
-          // The session row menu chose the session: offer the task, keep the
-          // session, and reload the picker so "already here" is judged per task.
-          onPickTask: modal.initialSessionId
-            ? (taskId) => {
-              const task = inventory.find((candidate) => candidate.id === taskId);
-              if (!task) return;
-              setModal({ ...modal, task });
-              setSelected(task.id);
-              void loadPicker(task.id);
-            }
-            // From the task drawer the task is fixed: the picker only chooses the session.
-            : null,
-          tasks: inventory,
-          attachedTasks,
+          pack: modal.pack ?? null,
+          packLoading: modal.packLoading === true,
+          packError: modal.packError ?? null,
+          sessionsLoading: pickerLoading,
+          sessionsError: pickerError,
           pickerTaskId,
-          duplicate: modal.duplicate === true,
+          busy,
+          pickTask: modal.pickTask === true,
+          allowHuman: modal.allowHuman !== false,
+          onPickTask: changeAddTask,
+          onNeedSessions: () => { if (pickerTaskId !== addTask.id) void loadPicker(addTask.id); },
+          onNeedPack: () => void ensurePack(addTask),
           onCancel: () => setModal(null),
-          onSubmit: (sessionId, label) => { const task = modal.task; setModal(null); void submitAttach(task, sessionId, label); },
-        }) : null,
-        modal?.kind === 'watching' ? h(WatchingModal, {
-          sessions, todayRows, tasks: inventory,
-          onCancel: () => setModal(null),
-          onSubmit: (sessionId, taskId) => { setModal(null); void run(() => call('/executors', 'POST', { taskId, sessionId }), '已加入'); },
-        }) : null,
-        modal?.kind === 'delegate' ? h(DelegateModal, {
-          task: modal.task, pack: modal.pack, sessions,
-          onCancel: () => setModal(null),
-          onSubmit: (body) => { const task = modal.task; setModal(null); void submitDelegate(task, body); },
+          onSubmit: (payload) => submitAdd(addTask, payload),
         }) : null,
         // `dismissToast` is stable: a fresh arrow per render would re-arm the
         // toast's countdown, so the box never closes while the page re-renders.

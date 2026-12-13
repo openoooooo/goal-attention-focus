@@ -48,6 +48,9 @@ export class SessionBar {
   async list(filter = {}) {
     const rows = [];
     for (const [, executor] of this.service.executors.entries()) {
+      // A human is an executor of the task, not a conversation: the bar lists
+      // only sessions (the receipt rows below stay reachable for either kind).
+      if (executor.kind === 'human') continue;
       const task = this.service.tasks.get(executor.taskId);
       if (!task) continue;
       if (filter.graphId && task.graphId !== filter.graphId) continue;

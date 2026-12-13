@@ -47,8 +47,8 @@ dsh-goal-graph/
 | 浏览器 | `window.__ModuleLoader__.load({ id: '@local/goal-attention-focus', factory })`，返回 `{ inject: ['slots', 'uiWorkspace'], apply }` |
 | 侧栏 | `sidebar.panellist` 注册一条，id = 主面板 key = `goal-graph` |
 | 整页 | `main` keyed slot，key = `goal-graph`；四个视图：今日 / 结构树 / 依赖 / 收集箱。**今日**是工作台：中间有序列表 + 候选，右侧常驻会话栏，任务抽屉以浮层叠在右边（不切视图） |
-| UI 结构（2026-12-13 改版） | 顶栏＝品牌 + 视图 tab（计数徽标）+ 图切换器（下拉，含建图）+ `＋ 新建任务`；今日行动作 `开新会话 / 记一笔 / ↑ 上移 / ↓ 下移 / 移出当天` 常驻；快捷键 `n` / `1–4` / `/` / `Esc`。细节见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §10 |
-| 会话菜单 | `sidebar.workspaces.session.menu.item` 注册「加入任务…」，一键预选会话并打开挂载弹窗（见 §5.2） |
+| UI 结构（2026-12-13 改版） | 顶栏＝品牌 + 视图 tab（计数徽标）+ 图切换器（下拉，含建图）+ `＋ 新建任务`；今日行动作 `交给 Agent / 记一笔 / ↑ 上移 / ↓ 下移 / 移出当天` 常驻；快捷键 `n` / `1–4` / `/` / `Esc`。细节见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §10 |
+| 会话菜单 | `sidebar.workspaces.session.menu.item` 注册「加入任务…」，一键预选会话并打开「添加执行者」弹窗（见 §5.2） |
 | 会话读取 | `sessionController.list()` 摘要 + `sessionQuery.readTitle()` 标题（调用时取，不捕获） |
 | 数据 | `/goal-graph/api/*`（`auth: 'required'`，只对本人开放） |
 
@@ -95,16 +95,15 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 1. **会话列表**：走 `sessionController.list()` 拿摘要，标题经 `sessionQuery.readTitle()`
    从日志折叠（`SessionSummary`/`SessionHeader` 都不带标题）。注意服务要在**调用时**取，
    不能在 `apply` 里把占位实现捕获成快照。
-2. **会话菜单项「加入任务…」是一键的**：点一下就切到「主线」并打开挂载弹窗，会话已预选、
+2. **会话菜单项「加入任务…」是一键的**：点一下就切到「主线」并打开统一的「添加执行者」弹窗（Agent / 选择已有会话），会话已预选、
    目标任务是页面当场挑好的（今日：当前打开的任务，否则今日第一件；其它视图：抽屉任务，
    否则最近更新的未完成任务），用户只需确认。页面已经打开时同样生效（模块级
-   `attachStore` + `useSyncExternalStore`，不是靠重新挂载才读到）。重复挂载由后端拒绝，
-   弹窗会说明「已经有这个会话了」并禁用「挂上」。实现见 `docs/V0.1-PROGRESS.md` §2.6。
+   `attachStore` + `useSyncExternalStore`，不是靠重新挂载才读到）。已挂在本任务上的会话在列表里保留为禁用行「已在这件事上」，重复提交由后端拒绝。实现见 `docs/V0.1-PROGRESS.md` §2.6。
 3. **改父级 / 同级排序 / 拖拽已接界面**（step10 45 条）：行尾 ↑↓、底部「移到…」、HTML5 拖拽。
    面板记得当前图（localStorage `goal-graph.active`），刷新/重启回到同一张。
    **已知 host 缺陷**：`util.between()` 让 `afterTaskId`（↓）写出的键落在参考行上方，
    200 但顺序不变；`beforeTaskId`（拖到上边缘、改父级）正常。修法见 `docs/V0.1-PROGRESS.md` §2.5。
-4. **今日、会话栏、委托、回执**已按 HANDOFF §3 接上并在 8040 验证（`scripts/step12-interaction.mjs`，
+4. **今日、会话栏、执行者添加、回执**已按 HANDOFF §3 接上并在 8040 验证（`scripts/step12-interaction.mjs`，
    32 条）；交互细节与修过的缺陷见 `docs/V0.1-PROGRESS.md` §7。
 5. 浏览器里 `main` 面板目前只渲染「主线」自己的东西；不读会话正文、token、标题（标题只用于弹窗展示与默认 label）。
 6. **更早的数据直接删库**（没有任何迁移/版本逻辑）：清库是一条命令，删的是主线自己的四份存储文件，跑完重启实例即可：

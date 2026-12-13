@@ -99,23 +99,27 @@ try {
   await page.locator('.gg-row', { hasText: '联调' }).first().click();
   await page.waitForTimeout(500);
   if (target) {
-    await page.getByRole('button', { name: '＋ 挂一个会话' }).click();
+    await page.getByRole('button', { name: '＋ 添加执行者' }).click();
     // The picker needs its session read; on a slow first load that lands after 500ms.
-    await page.getByRole('dialog', { name: '挂一个会话' }).waitFor({ timeout: 15000 }).catch(() => {});
+    await page.getByRole('dialog', { name: '添加执行者' }).waitFor({ timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(1200);
-    const dialog = page.getByRole('dialog', { name: '挂一个会话' });
-    check('attach dialog opens', (await dialog.count()) === 1, JSON.stringify(await page.evaluate(() => [...document.querySelectorAll('[data-testid="gg-attach-session"] option')].length)));
-    // 挂一个会话 has two comboboxes (工作区 first, 会话 second): pick by test id.
-    const select = dialog.getByTestId('gg-attach-session');
-    // The session list fills when the picker's session read lands: wait for the row.
-    await select.locator(`option[value="${sessionId}"]`).first().waitFor({ timeout: 15000 }).catch(() => {});
-    // The <select> is controlled: if the option is not in the list, say so instead
-    // of spending 30 s inside Playwright's retry loop.
-    const visible = await select.evaluate((node, value) => [...node.options].some((option) => option.value === value), sessionId);
-    log(`attach picker: ${await select.evaluate((node) => node.options.length)} sessions, target visible=${visible}`);
-    if (visible) await select.selectOption(sessionId);
-    await dialog.getByRole('textbox').fill('跑联调');
-    await dialog.getByRole('button', { name: '挂上' }).click();
+    const dialog = page.getByRole('dialog', { name: '添加执行者' });
+    check('add-executor dialog opens', (await dialog.count()) === 1, JSON.stringify(await dialog.getByTestId('gg-session-row').count()));
+    // A blank session is hidden by default (and search never matches it), so
+    // reveal the blanks first, then find the target row by its id.
+    const blankToggle = dialog.getByTestId('gg-session-blank');
+    if (await blankToggle.count()) {
+      await blankToggle.click();
+      await page.waitForTimeout(400);
+    }
+    const row = dialog.locator(`[data-testid="gg-session-row"][data-session-id="${sessionId}"]`);
+    await row.first().waitFor({ timeout: 15000 }).catch(() => {});
+    // If the row is not in the list, say so instead of spending 30 s in a retry loop.
+    const visible = (await row.count()) > 0;
+    log(`add picker: rows=${await dialog.getByTestId('gg-session-row').count()}, target visible=${visible}`);
+    if (visible) await row.first().click();
+    await dialog.getByTestId('gg-executor-label').fill('跑联调');
+    await dialog.getByTestId('gg-executor-submit').click();
     await page.waitForTimeout(1500);
   } else {
     await api(page, '/executors', 'POST', { taskId: t1.id, sessionId, label: '跑联调' });

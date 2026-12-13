@@ -7,7 +7,10 @@
 // of its own, so the default target (A, today's first row) and "already here"
 // are true only for this run.
 import { open, goto, log, SHOTS, dismissMask } from './_pw.mjs';
-import { check, summary } from './_check.mjs';
+import { check as recordCheck, summary } from './_check.mjs';
+// This script speaks label-first (the shape every call below uses); the shared
+// helper is outcome-first. Adapt once so a false line can never print as PASS.
+const check = (label, ok, detail = '') => recordCheck(ok, label, detail);
 import { readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { zstdDecompressSync } from 'node:zlib';
@@ -152,6 +155,9 @@ try {
   const a = await mk('甲任务');
   const b = await mk('乙任务');
   const c = await mk('丙任务');
+  // Today is one global list: clear the leftovers of earlier runs, so the page's
+  // default target really is this run's first row (C/B/A at equal order).
+  for (const row of (await api(page, '/today')).body.data) await api(page, `/today/${row.taskId}`, 'DELETE');
   for (const task of [a, b, c]) await api(page, '/today', 'POST', { taskId: task.id });
 
   // 3. Land on 主线, on 今日 (the default view), on our graph, nothing opened.
@@ -180,7 +186,12 @@ try {
     (await page.locator('.gg-tabs [aria-selected="true"]').innerText().catch(() => '')) === '今日'
     && (await page.locator('.gg-row.sel').count()) === 0);
 
-  const dialog = page.getByRole('dialog', { name: '挂一个会话' });
+  const dialog = page.getByRole('dialog', { name: '添加执行者' });
+  /** The session the dialog currently selects, without the host's `session-` prefix. */
+  const selectedSession = async () => (((await page.locator('[data-testid="gg-session-row"][aria-selected="true"]').first()
+    .getAttribute('data-session-id').catch(() => '')) || '')).replace(/^session-/, '');
+  /** The currently picked task's label in the dialog's task selector. */
+  const pickedTask = async () => ((await page.getByTestId('gg-add-task').locator('option:checked').innerText().catch(() => '')) || '');
   /** The graph's tab still marks itself current — after a reload the tabs are painted again. */
   const stillOpen = async () => (await page.locator('.gg-page').count()) === 1
     && (await page.evaluate((label) => [...document.querySelectorAll('.gg-graph-tab')]
@@ -201,36 +212,39 @@ try {
     log('HINT the row did not render: see .shots/90-menu-item-missing.png');
   }
   await dialog.waitFor({ timeout: 8000 }).catch(() => {});
-  check('one click opens the attach dialog', (await dialog.count()) === 1);
+  check('one click opens the add-executor dialog', (await dialog.count()) === 1);
   check('the page switched to 主线 and kept the graph', await stillOpen());
-  // The dialog's session select lists the session on top (candidates are sorted
-  // newest first), while the request also names it in the "它会挂到" line.
-  const sessionValue = (await page.getByTestId('gg-attach-session').inputValue().catch(() => '')).replace(/^session-/, '');
+  // The dialog preselects the session the menu carried; its rows are buttons,
+  // and the selected one names itself in `data-session-id`.
+  await page.locator('[data-testid="gg-session-row"]').first().waitFor({ timeout: 15000 }).catch(() => {});
+  const sessionValue = await selectedSession();
   const picked = sessionValue || 'row';
   check('the session is preselected (not empty)', Boolean(sessionValue), `value ${sessionValue}`);
-  const taskValue = await page.getByTestId('gg-attach-task').inputValue().catch(() => '');
+  const taskValue = await page.getByTestId('gg-add-task').inputValue().catch(() => '');
   // Today is one global list (every graph's rows), so "first open task" is
   // checked the way the page computes it: the earliest row of OUR graph.
   const ours = (await api(page, '/today')).body.data
     .filter((row) => [a.id, b.id, c.id].includes(row.taskId))
     .sort((left, right) => left.order - right.order);
   const expected = ours[0]?.taskId ?? a.id;
+  const titleOfTask = new Map([[a.id, '甲任务'], [b.id, '乙任务'], [c.id, '丙任务']]);
+  const expectedTitle = titleOfTask.get(expected) ?? '甲任务';
   check('the default target is our graph\'s first open task in today', taskValue === expected,
     `${taskValue} vs ${expected} (rows ${JSON.stringify(ours.map((row) => [row.order, row.taskId === a.id ? 'A' : row.taskId === b.id ? 'B' : 'C']))})`);
-  const where = await page.getByTestId('gg-attach-where').innerText().catch(() => '');
-  check('the dialog says where it will go', where.includes('甲任务'), where.replace(/\n/g, ' '));
-  check('confirm is ready without touching the picker', !(await page.getByTestId('gg-attach-submit').isDisabled()),
+  const where = await pickedTask();
+  check('the dialog says where it will go', where.includes(expectedTitle), where.replace(/\n/g, ' '));
+  check('confirm is ready without touching the picker', !(await page.getByTestId('gg-executor-submit').isDisabled()),
     JSON.stringify(await page.evaluate(() => window.__ggAttachDebug)));
   await page.screenshot({ path: SHOT('91-oneclick-dialog.png') });
 
-  if (await page.getByTestId('gg-attach-submit').isDisabled()) await page.screenshot({ path: SHOT('91-confirm-disabled.png') });
-  else await page.getByTestId('gg-attach-submit').click({ timeout: 5000 }).catch(() => {});
+  if (await page.getByTestId('gg-executor-submit').isDisabled()) await page.screenshot({ path: SHOT('91-confirm-disabled.png') });
+  else await page.getByTestId('gg-executor-submit').click({ timeout: 5000 }).catch(() => {});
   await page.waitForTimeout(1800);
   const board = (await api(page, `/graphs/${graph.id}/board`)).body.data;
-  const mounted = board.executors.filter((row) => row.sessionId.replace(/^session-/, '') === picked);
-  check('confirm mounted the session', mounted.length === 1 && mounted[0].taskId === a.id, JSON.stringify(mounted.map((r) => r.taskId)));
+  const mounted = board.executors.filter((row) => row.sessionId?.replace(/^session-/, '') === picked);
+  check('confirm mounted the session', mounted.length === 1 && mounted[0].taskId === expected, JSON.stringify(mounted.map((r) => r.taskId)));
   check('dialog closed after the confirm', (await dialog.count()) === 0);
-  // Today is global: only OUR graph's 甲任务 row carries this mount.
+  // Today is global: only OUR graph's first open row carries this mount.
   const chip = await page.evaluate(([title, target]) => {
     const row = Array.from(document.querySelectorAll('.gg-day-row')).find((el) => {
       const main = el.querySelector('.gg-day-main');
@@ -238,7 +252,7 @@ try {
     });
     if (row) return row.textContent.replace(/\s+/g, ' ');
     return '';
-  }, ['甲任务', a.id]);
+  }, [expectedTitle, expected]);
   const label = mounted[0]?.label ?? '';
   // The chip carries the mount label (a title from the session log, clipped).
   // 今日 is one global list and our task sits far down it (painted rows only):
@@ -263,42 +277,41 @@ try {
   await clickAttachMenuItem(page, rowTitle);
   await dialog.waitFor({ timeout: 8000 }).catch(() => {});
   check('already-open page still opens the dialog', (await dialog.count()) === 1);
-  check('already-open page keeps the same session',
-    (await page.getByTestId('gg-attach-session').inputValue().catch(() => '')).replace(/^session-/, '') === picked);
-  const keptTask = await page.getByTestId('gg-attach-task').inputValue().catch(() => '');
+  await page.locator('[data-testid="gg-session-row"]').first().waitFor({ timeout: 15000 }).catch(() => {});
+  check('already-open page keeps the same session', (await selectedSession()) === picked);
+  const keptTask = await page.getByTestId('gg-add-task').inputValue().catch(() => '');
   check('the opened task is the default target', keptTask === b.id, `${keptTask} vs B ${b.id}`);
-  if (await page.getByTestId('gg-attach-submit').isDisabled()) await page.screenshot({ path: SHOT('92-confirm-disabled.png') });
-  else await page.getByTestId('gg-attach-submit').click({ timeout: 5000 }).catch(() => {});
+  if (await page.getByTestId('gg-executor-submit').isDisabled()) await page.screenshot({ path: SHOT('92-confirm-disabled.png') });
+  else await page.getByTestId('gg-executor-submit').click({ timeout: 5000 }).catch(() => {});
   await page.waitForTimeout(1800);
-  const second = (await api(page, `/graphs/${graph.id}/board`)).body.data.executors.filter((row) => row.sessionId.replace(/^session-/, '') === picked);
+  const second = (await api(page, `/graphs/${graph.id}/board`)).body.data.executors.filter((row) => row.sessionId?.replace(/^session-/, '') === picked);
   check('the second mount landed on the opened task', second.length === 2 && second.some((row) => row.taskId === b.id), JSON.stringify(second.map((r) => r.taskId)));
 
   // 6. A repeat is explained, not silently dropped: same session, a task that
-  //    already carries it (乙任务 is still the opened task).
+  //    already carries it (乙任务 is still the opened task). The attached row
+  //    stays visible, tagged and disabled, and the confirm cannot fire.
   await clickAttachMenuItem(page, rowTitle);
   await dialog.waitFor({ timeout: 8000 }).catch(() => {});
+  await page.locator('[data-testid="gg-session-row"]').first().waitFor({ timeout: 15000 }).catch(() => {});
   check('repeat: dialog preselected on the task that already has it',
-    (await page.getByTestId('gg-attach-task').inputValue().catch(() => '')) === b.id);
-  const dupNote = page.getByTestId('gg-attach-dup');
-  // Either notice satisfies the requirement: the strict one (this page saw the
-  // repeat) or the soft one (the picker claims it, the backend would refuse).
-  const softNote = page.getByTestId('gg-attach-possible-dup');
-  const said = (await dupNote.count()) ? (await dupNote.innerText()) : (await softNote.innerText().catch(() => ''));
-  check('repeat: the dialog says it is already mounted', Boolean(said.trim()),
+    (await page.getByTestId('gg-add-task').inputValue().catch(() => '')) === b.id);
+  const attachedRow = page.locator('[data-testid="gg-session-row"][disabled]').filter({ hasText: '已在这件事上' });
+  const said = (await attachedRow.count()) ? (await attachedRow.first().innerText()) : '';
+  check('repeat: the dialog says it is already mounted', said.includes('已在这件事上'),
     said.replace(/\n/g, ' ').slice(0, 60));
-  const strict = (await dupNote.count()) === 1;
-  check('repeat: the strict notice disables 挂上', !strict || await page.getByTestId('gg-attach-submit').isDisabled(), `strict=${strict}`);
+  check('repeat: the confirm is disabled', await page.getByTestId('gg-executor-submit').isDisabled());
   await page.screenshot({ path: SHOT('93-duplicate.png') });
-  if (strict) await page.getByTestId('gg-attach-dup').getByRole('button', { name: '知道' }).click();
-  else await dialog.getByRole('button', { name: '取消' }).click();
+  await dialog.getByRole('button', { name: '取消' }).click();
   await page.waitForTimeout(400);
   check('closing the dialog works', (await dialog.count()) === 0);
 
   // 7. The backend's answer is still what decides: bypass the modal guard.
-  const refused = await api(page, '/executors', 'POST', { taskId: a.id, sessionId: mounted[0]?.sessionId ?? real, label: '' });
+  //    乙任务 already carries this session from step 5.
+  const refused = await api(page, '/executors', 'POST', { taskId: b.id, sessionId: mounted[0]?.sessionId ?? real, label: '' });
   check('backend refuses a repeat with duplicate', refused.status === 400 && refused.body?.error === 'duplicate', JSON.stringify(refused.body).slice(0, 100));
 
-  // 8. The drawer path is unchanged: it still asks for the session.
+  // 8. The drawer path opens the same dialog and preselects the first addable
+  //    session (the old picker's default), instead of starting empty.
   await page.evaluate((label) => {
     const button = document.querySelector('.gg-graphs-btn');
     if (button && button.getAttribute('aria-expanded') !== 'true') button.click();
@@ -308,10 +321,10 @@ try {
   await page.waitForTimeout(900);
   await page.locator('.gg-row', { hasText: '丙任务' }).first().click();
   await page.waitForTimeout(700);
-  await page.locator('.gg-side').getByRole('button', { name: '＋ 挂一个会话' }).click();
-  await page.waitForTimeout(800);
+  await page.locator('.gg-side').getByRole('button', { name: '＋ 添加执行者' }).click();
+  await page.waitForTimeout(1200);
   check('drawer still opens the session picker', (await dialog.count()) === 1);
-  check('drawer path starts without a session', (await page.getByTestId('gg-attach-session').inputValue()) === '');
+  check('drawer path preselects the first addable session', Boolean(await selectedSession()));
   await dialog.getByRole('button', { name: '取消' }).click();
   await page.waitForTimeout(300);
 

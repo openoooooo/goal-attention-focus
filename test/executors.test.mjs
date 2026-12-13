@@ -117,3 +117,40 @@ test('a session under a workspace subdirectory belongs to that workspace', async
   // A row outside every workspace is labelled with a short path, not a bare uuid.
   assert.equal(outside.workspace, '/elsewhere');
 });
+
+test('a human mount is a local name on the task, never a session', async () => {
+  const { service, executors } = make({ listSessions: async () => { throw new Error('human attach must not read sessions'); } });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const human = await executors.attach(task.id, {
+    kind: 'human', label: ' 张三 ', note: '负责联调', state: 'running', sessionId: 's-ignored', personId: 'p1',
+  });
+  assert.equal(human.kind, 'human');
+  assert.equal(human.sessionId, null);
+  assert.equal(human.personId, null);
+  assert.equal(human.label, '张三');
+  assert.equal(human.note, '负责联调');
+  assert.equal(human.state, 'idle');
+  assert.equal(human.orphaned, false);
+  assert.equal(human.lastActiveAt, null);
+  // Never a delegate event: a human never creates a session.
+  const events = service.eventsOf(task.id);
+  assert.equal(events.some((event) => event.kind === 'delegate'), false);
+  assert.equal(events.find((event) => event.kind === 'attach').text, '添加「张三」');
+});
+
+test('a human without a name is refused and writes no row', async () => {
+  const { service, executors } = make();
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await assert.rejects(executors.attach(task.id, { kind: 'human', label: '   ' }), { code: 'invalid', message: '人要有名字' });
+  assert.deepEqual(executors.ofTask(task.id), []);
+});
+
+test('a session attach says 添加 in the timeline', async () => {
+  const { service, executors } = make();
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's-new' });
+  assert.equal(service.eventsOf(task.id).find((event) => event.kind === 'attach').text, '添加「真实会话 1」');
+});
