@@ -20,7 +20,7 @@ import { ParkService } from './host/park.mjs';
 import { registerTaskTools } from './host/tool-registrar.mjs';
 import { createApiHandler, API_PATH } from './host/routes.mjs';
 
-export const name = 'dsh-goal-graph';
+export const name = 'goal-attention-focus';
 
 /** Services the host half needs before it can do anything. */
 export const inject = ['storageDomain'];

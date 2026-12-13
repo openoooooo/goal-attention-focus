@@ -2,4 +2,4 @@
 # discovered from package.json `dsh.client` by @deepseek-ai/dsh-client-modules.
 - insert:
     - id: goal-graph
-      name: "@local/dsh-goal-graph"
+      name: "@local/goal-attention-focus"

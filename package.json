@@ -1,5 +1,5 @@
 {
-  "name": "@local/dsh-goal-graph",
+  "name": "@local/goal-attention-focus",
   "version": "0.1.0",
   "description": "Goal graph for DSH: graphs, task tree, dependencies and executors.",
   "type": "module",

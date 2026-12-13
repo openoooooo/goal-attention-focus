@@ -6,7 +6,7 @@
  * module system as "loaded without registering".
  */
 window.__ModuleLoader__.load({
-  id: '@local/dsh-goal-graph',
+  id: '@local/goal-attention-focus',
   factory(require) {
     /** @type {any} */
     let React;
