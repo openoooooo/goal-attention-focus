@@ -1,39 +1,33 @@
 ---
 name: update-plugin
-description: 把 main 的最新改动同步到 DSH 实际加载的插件目录（stable worktree）并打一个 tag。当用户说「更新插件」「同步到 stable」「发布」「出新版本」「打个 tag」「让它生效」「切到 stable」时使用。
+description: 把远端 main 的最新改动同步到 DSH 实际加载的插件目录（stable worktree）并打一个 tag。当用户说「更新插件」「同步到 stable」「发布」「出新版本」「打个 tag」「让它生效」「切到 stable」时使用。
 ---
 
 # 更新插件版本（stable）
 
-两处目录，各管一件事：
+DSH profile 的 `link:` 指向 `~/dsh_plugin/stable-goal-attention-focus`，**实际加载的就是这个目录**。
+它是一份独立检出，只跟远端 `origin/main` 对齐。
 
-| 目录 | 作用 |
-|---|---|
-| `~/dsh_plugin/goal-attention-focus` | 开发仓。改动合并进 `main`，CI 在 main 上跑 `npm test`。 |
-| `~/dsh_plugin/stable-goal-attention-focus` | DSH profile 的 `link:` 指向这里，**实际加载的就是它**。它只是 main 的一份检出。 |
+开发仓 `~/dsh_plugin/goal-attention-focus` **不参与发版**：它可能停在别的分支，也可能落后于远端，
+本地 main 是不是最新都无所谓。这个流程里**不要进开发仓做 pull / push / 切分支**。
 
-发版就是：让 stable 跟上 main，打个 tag。不审内容、不改 `package.json`、不跑额外验证。
+发版 = stable 拉远端 main + 打 tag。不审内容、不改 `package.json`、不跑额外验证。
 
 ## 步骤
 
 ```bash
-# 1. 开发仓：改动已经在 main 上（agent 的 PR 也在这里）
-cd ~/dsh_plugin/goal-attention-focus
-git pull --ff-only
-git push
-
-# 2. stable 目录拉最新 main（branch stable 跟踪 origin/main）
 cd ~/dsh_plugin/stable-goal-attention-focus
-git pull --ff-only
-git status --short                 # 空
+git pull --ff-only                # branch stable 跟踪 origin/main
+git status --short                # 空
 
-# 3. 打 tag
 git tag -a v0.1.6 -m "v0.1.6: <一句话>"
 git push origin v0.1.6
-git describe --tags                # v0.1.6
+git describe --tags               # v0.1.6
 ```
 
-版本号递增：修 bug / 小改用 `v0.1.x`，新功能用 `v0.2.0`。stable 分支不用推到远端。
+- 只认远端 `origin/main`，不看本地 main、不看开发仓（Superagent 的修改也是先合到远端 main）。
+- `git pull --ff-only` 失败说明 stable 里有本地改动或提交：停下来查清楚，不要 `reset --hard` 硬来。
+- 版本号递增：修 bug / 小改用 `v0.1.x`，新功能用 `v0.2.0`。stable 分支不用推到远端。
 
 ## 生效
 
@@ -51,6 +45,7 @@ ps -eo pid,args | grep "[d]sh web"     # 用原来的 DSH_HOME 和全部参数�
 
 ## 不要
 
+- 操作开发仓（pull / push / checkout / commit）
 - 在 stable 里改代码、commit、`git checkout main`
 - `git tag -f` 覆盖已推送的 tag：发错了就发新版本号
 - 用户没说要发，就不打 tag
