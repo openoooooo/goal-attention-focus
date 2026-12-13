@@ -35,6 +35,9 @@ description: 把讨论好的工作交给后台的 Superagent（GitHub 账号 ope
    只能读到 `main` 上的内容（以及 issue 正文）。**讨论产生的文档，要么先提交进仓库再在 issue 里引用
    路径，要么把关键内容直接贴进 issue。**
 3. **范围要收敛。** 明确说改哪些、**不改哪些**。范围模糊时它要么过度发挥，要么只观察不动手。
+4. **截图不要进仓库。** 让它把 UI 证据上传成 issue/PR 的 GitHub 附件
+   （`node scripts/gh-attach.mjs <png...>`），PR 正文/评论用 `user-attachments` URL；
+   不要提交 `docs/evidence/`，也不要嵌 `raw.githubusercontent.com` 的图片。
 
 ### 模板
 
@@ -56,6 +59,7 @@ gh issue create --repo openoooooo/goal-attention-focus \
 - 具体到文件、行号、字段名更好
 - 写清「不要动什么」比写清「要动什么」更能约束它
 - 如果要求它能自己合并，说明「按流程合并」即可
+- 证据截图要求上传到 issue/PR 附件，不 commit 到仓库
 
 ### 一次交多个
 

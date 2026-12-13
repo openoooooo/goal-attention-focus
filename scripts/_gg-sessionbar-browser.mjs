@@ -28,7 +28,9 @@ import { mkdirSync } from 'node:fs';
 import { open, goto, openPanel, log } from './_pw.mjs';
 
 const token = `T${Date.now() % 1_000_000}`;
-const SHOTS = process.env.GG_SHOTS || new URL('../docs/evidence/issue-10/', import.meta.url).pathname;
+// Screenshots are review evidence, not repository content: default outside the
+// checkout so a run can never add images to the tree.
+const SHOTS = process.env.GG_SHOTS || '/tmp/gg-shots/issue-10';
 mkdirSync(SHOTS, { recursive: true });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
