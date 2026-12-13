@@ -13,7 +13,9 @@ node_modules/
 # 第三方技能源码（mattpocock/skills 固定版本副本），由 .agents/skills 软链接引用
 .dsh/vendor/
 # 个人技能入口：指向 .dsh/vendor/ 的相对链接，各人按需自己装
-.agents/skills/
+.agents/skills/*
+# 例外：本仓库自有的技能要跟着仓库走，其他人 clone 下来就能用
+!.agents/skills/superagent-issue/
 
 # ---------- 编辑器 / 系统 ----------
 .DS_Store
