@@ -118,7 +118,7 @@ try {
 }
 
 log('--- restarting DSH ---');
-execSync("bash /home/zzz/dsh_plugin/dsh-goal-graph/scripts/restart-verification.sh", { stdio: "inherit" });
+execSync("bash /home/zzz/dsh_plugin/goal-attention-focus/scripts/restart-verification.sh", { stdio: "inherit" });
 
 const second = await open();
 try {

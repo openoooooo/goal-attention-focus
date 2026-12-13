@@ -12,7 +12,7 @@
 # Env: GG_TEST_HOME (root, default /home/zzz/dsh_env-ggtest), GG_PORT (today
 # instance, default 8050), GG_OLD_PORT (yesterday instance, default 8051).
 set -uo pipefail
-ROOT=/home/zzz/dsh_plugin/dsh-goal-graph
+ROOT=/home/zzz/dsh_plugin/goal-attention-focus
 TEST_HOME="${GG_TEST_HOME:-/home/zzz/dsh_env-ggtest}"
 TODAY_PORT="${GG_PORT:-8050}"
 OLD_PORT="${GG_OLD_PORT:-8051}"
@@ -45,7 +45,7 @@ make_profile() {
   local pkg
   pkg=$(sed "s/\"name\": \"dsh-profile-goalgraph-dev\"/\"name\": \"dsh-profile-$name\"/" "$TEMPLATE/package.json")
   printf '%s\n' "$pkg" > "$TEST_HOME/profiles/$name/package.json"
-  ln -sfn "$ROOT" "$TEST_HOME/profiles/$name/node_modules/@local/dsh-goal-graph"
+  ln -sfn "$ROOT" "$TEST_HOME/profiles/$name/node_modules/@local/goal-attention-focus"
 }
 
 stop_port() {
