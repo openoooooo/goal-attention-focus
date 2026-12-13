@@ -42,24 +42,42 @@ export function apply(ctx, config) {
   // when a profile has no session controller (the mount then reports it).
   let sessionController;
   let listSessions = async () => [];
+  // The same read for callers that must tell "no sessions" from "not readable":
+  // a failure returns null instead of an empty list, so the session bar can fall
+  // back to the persisted state (issue #10) rather than claim everything is idle.
+  let listLiveSessions = async () => null;
   let listWorkspaces = () => [];
   /** Session title reader; the session list itself carries no title. */
   let titlesOf = async () => new Map();
   ctx.inject(['sessionController'], (sessionCtx) => {
     sessionController = sessionCtx.sessionController;
+    /** One Host session-list read; throws when the controller fails. */
+    const readSessions = async () => {
+      const value = await sessionController.list({}, new AbortController().signal);
+      return value.items ?? [];
+    };
     listSessions = async () => {
       if (!sessionController) return [];
       try {
-        const value = await sessionController.list({}, new AbortController().signal);
-        return value.items ?? [];
+        return await readSessions();
       } catch (error) {
         ctx.logger?.warn?.(`[goal-graph] session list failed: ${String(error?.message ?? error)}`);
         return [];
       }
     };
+    listLiveSessions = async () => {
+      if (!sessionController) return null;
+      try {
+        return await readSessions();
+      } catch (error) {
+        ctx.logger?.warn?.(`[goal-graph] live session list failed: ${String(error?.message ?? error)}`);
+        return null;
+      }
+    };
     return () => {
       sessionController = undefined;
       listSessions = async () => [];
+      listLiveSessions = async () => null;
     };
   });
   // Titles live in the session log, never in the session list. `sessionQuery`
@@ -148,6 +166,7 @@ export function apply(ctx, config) {
       // capturing the current bindings would freeze the empty defaults.
       const executors = new ExecutorService(service, {
         listSessions: () => listSessions(),
+        listLiveSessions: () => listLiveSessions(),
         listWorkspaces: () => listWorkspaces(),
         titlesFor: (sessionIds) => titlesFor(sessionIds),
       });

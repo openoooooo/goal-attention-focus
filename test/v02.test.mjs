@@ -138,7 +138,7 @@ test('context pack names the task, its path, its upstream and the four receipt s
   }
 });
 
-test('delegation creates a session, sends the pack, mounts it running, and writes delegate + attach', async () => {
+test('delegation creates a session, sends the pack, mounts it, and writes delegate + attach', async () => {
   const { service, executors } = make();
   const { a } = await twoTasks(service);
   const calls = [];
@@ -151,7 +151,8 @@ test('delegation creates a session, sends the pack, mounts it running, and write
   assert.equal(result.sessionId, 'session-new');
   assert.deepEqual(calls.map(([name]) => name), ['create', 'prompt']);
   assert.match(calls[1][1].content[0].text, /# 任务：A/);
-  assert.equal(executors.ofTask(a.id)[0].state, 'running');
+  // Running is live state read from the session list; the mount stores no claim.
+  assert.equal(executors.ofTask(a.id)[0].state, 'idle');
   const kinds = service.eventsOf(a.id).map((event) => event.kind);
   assert.ok(kinds.includes('delegate') && kinds.includes('attach'));
   assert.equal(service.requireTask(a.id).touchDays, 1);

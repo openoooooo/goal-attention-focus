@@ -34,12 +34,16 @@ export class ExecutorService {
    * @param {() => Promise<any[]>} options.listSessions - session summaries from the Host.
    * @param {() => any[]} options.listWorkspaces - workspaces from the registry.
    * @param {(ids: string[]) => Promise<Map<string, string>>} options.titlesFor - session id → title.
+   * @param {(() => Promise<any[]|null>)} [options.listLiveSessions] - the same list,
+   *   read without swallowing a failure (`null`/throw = no live truth this time).
+   *   Defaults to `listSessions`, which keeps every writer in one place.
    */
-  constructor(service, { listSessions, listWorkspaces, titlesFor }) {
+  constructor(service, { listSessions, listWorkspaces, titlesFor, listLiveSessions }) {
     this.service = service;
     this.listSessions = listSessions;
     this.listWorkspaces = listWorkspaces;
     this.titlesFor = titlesFor ?? (async () => new Map());
+    this.listLiveSessions = listLiveSessions ?? listSessions;
   }
 
   get executors() { return this.service.executors; }
@@ -148,6 +152,26 @@ export class ExecutorService {
       text: `摘下「${current.label}」`,
     });
     return { deleted: true };
+  }
+
+  /**
+   * The Host session list indexed by id, for read-time status derivation.
+   *
+   * `running` is a fact of the Host's live session list, not of a mount record:
+   * a mounted session keeps reporting what it is doing right now without this
+   * plugin writing anything. A read failure returns `null` so callers can fall
+   * back to the persisted state instead of mistaking "unreadable" for "none
+   * running" (docs/REQUIREMENT-v4.md §7).
+   * @returns {Promise<Map<string, any>|null>} sessionId → list row; `null` when unreadable.
+   */
+  async liveSessions() {
+    try {
+      const sessions = await this.listLiveSessions();
+      if (!Array.isArray(sessions)) return null;
+      return new Map(sessions.map((session) => [session.sessionId, session]));
+    } catch {
+      return null;
+    }
   }
 
   /**

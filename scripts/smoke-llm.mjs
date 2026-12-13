@@ -64,7 +64,11 @@ class SmokeAdapter extends LlmAdapter {
     const text = '冒烟完成：这是一条用于验证的固定回复。';
     yield { type: 'block-start', index: 0, blockType: 'text' };
     yield { type: 'text-delta', index: 0, text };
-    yield { type: 'usage', usage: { input: 1, output: 1 } };
+    // Verification runs that must see a session while it is running set this:
+    // the turn stays open (and the session stays `running`) for that long.
+    const delay = Number(process.env.GG_SMOKE_DELAY_MS ?? 0);
+    if (Number.isFinite(delay) && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    yield { type: 'usage', usage: { inputTokens: 1, outputTokens: 1 } };
     yield { type: 'finish', reason: { kind: 'stop' } };
   }
 }
