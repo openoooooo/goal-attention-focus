@@ -141,26 +141,23 @@ try {
   const hit = listed.find((row) => row.sessionId === createdId || row.sessionId === `session-${createdId}`);
   check('the new session reaches the picker', Boolean(hit), JSON.stringify(listed.slice(0, 4).map((row) => [row.sessionId.slice(8, 16), row.title])));
 
-  await page.getByRole('button', { name: '＋ 挂一个会话' }).click();
+  await page.getByRole('button', { name: '＋ 添加执行者' }).click();
   await page.waitForTimeout(900);
-  const dialog = page.getByRole('dialog', { name: '挂一个会话' });
-  // The dialog is workspace-first now: the session list is its OWN select, named by
-  // testid, after the workspace filter. A fresh session with no title is hidden by
-  // the 「隐藏空会话」 default, so reveal it before looking for it.
-  const sessionPicker = dialog.locator('[data-testid="gg-attach-session"]');
-  const hideBlank = dialog.locator('[data-testid="gg-hide-blank"]');
-  if (await hideBlank.count() && await hideBlank.isChecked()) {
-    await hideBlank.uncheck();
+  const dialog = page.getByRole('dialog', { name: '添加执行者' });
+  // A fresh session with no title is hidden by the 「隐藏空会话」 default, so
+  // reveal it before looking for it. The list rows carry their session id.
+  const blankToggle = dialog.getByTestId('gg-session-blank');
+  if (await blankToggle.count()) {
+    await blankToggle.click();
     await page.waitForTimeout(400);
   }
-  const values = await sessionPicker.locator('option').evaluateAll((nodes) => nodes.map((n) => [n.value, n.textContent]));
-  const target = values.find(([value]) => value === createdId || value.replace(/^session-/, '') === createdId);
-  check('dialog offers the session', Boolean(target), JSON.stringify(values.slice(1, 3)).slice(0, 160));
-  if (target) {
+  const target = dialog.locator(`[data-testid="gg-session-row"][data-session-id="${hit?.sessionId ?? createdId}"]`);
+  check('dialog offers the session', (await target.count()) > 0, hit?.sessionId ?? createdId);
+  if (await target.count()) {
     const before = snapshot();
     const titleBefore = titleOf(createdId);
-    await sessionPicker.selectOption(target[0]);
-    await dialog.getByRole('button', { name: '挂上' }).click();
+    await target.first().click();
+    await dialog.getByTestId('gg-executor-submit').click();
     await page.waitForTimeout(1500);
     const panel = await page.locator('.gg-side').innerText();
     const row = (await api(page, `/graphs/${g.id}/board`)).body.data.executors

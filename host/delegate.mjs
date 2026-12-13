@@ -88,7 +88,7 @@ export class DelegateService {
     const task = this.service.requireTask(taskId);
     const controller = this.controller();
     if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
-      throw new Error('这个 profile 里没有会话服务，不能委托');
+      throw new Error('这个 profile 里没有会话服务，不能新建会话');
     }
     const pack = (typeof input.pack === 'string' && input.pack.trim())
       ? input.pack
@@ -108,7 +108,7 @@ export class DelegateService {
     }, signal);
     const executor = await this.executors.attach(taskId, {
       sessionId: created.sessionId,
-      label: input.label ?? `委托：${task.title}`.slice(0, 40),
+      label: input.label ?? `交给：${task.title}`.slice(0, 40),
       intent: input.intent ?? '',
       // No `state: 'running'` here: running is read from the Host session list
       // every time the bar is built, so this mount shows 在跑 only while the

@@ -79,29 +79,35 @@ export class ExecutorService {
   async attach(taskId, input) {
     const task = this.service.requireTask(taskId);
     const kind = input?.kind === 'human' ? 'human' : 'session';
-    const sessionId = kind === 'session' ? needString(input, 'sessionId') : null;
-    if (kind === 'session') {
+    const human = kind === 'human';
+    const label = String(input?.label ?? '').trim();
+    // A human is only a name on the task: an empty one would show as 未命名 and
+    // be impossible to tell apart from another empty row.
+    if (human && !label) throw new ApiError('invalid', '人要有名字');
+    const sessionId = human ? null : needString(input, 'sessionId');
+    if (!human) {
       for (const [, executor] of this.executors.entries()) {
         if (executor.taskId === taskId && executor.sessionId === sessionId) {
-          throw new ApiError('duplicate', '这个会话已经挂在这件事上');
+          throw new ApiError('duplicate', '这个会话已经在这件事上了');
         }
       }
     }
-    const state = STATES.has(input?.state) ? input.state : 'idle';
+    // A human never runs: its mount is idle by construction, whatever was posted.
+    const state = human ? 'idle' : (STATES.has(input?.state) ? input.state : 'idle');
     const at = this.service.now();
-    const summary = kind === 'session' ? await this.summarize(sessionId) : null;
+    const summary = human ? null : await this.summarize(sessionId);
     const record = {
       id: newId(),
       taskId,
       kind,
       sessionId,
-      personId: kind === 'human' ? (input.personId ?? null) : null,
-      label: (input?.label ?? '').trim() || labelFromTitle(summary?.title) || sessionId || '未命名',
-      intent: (input?.intent ?? '').trim(),
+      personId: null,
+      label: human ? label : (label || labelFromTitle(summary?.title) || sessionId || '未命名'),
+      intent: String(input?.intent ?? '').trim(),
       state,
-      note: input?.note ?? '',
-      orphaned: kind === 'session' ? !summary?.exists : false,
-      lastActiveAt: summary?.updatedAt ?? null,
+      note: typeof input?.note === 'string' ? input.note : '',
+      orphaned: human ? false : !summary?.exists,
+      lastActiveAt: human ? null : (summary?.updatedAt ?? null),
       createdAt: at,
       updatedAt: at,
     };
@@ -110,7 +116,7 @@ export class ExecutorService {
       actor: 'human',
       at,
       refId: record.id,
-      text: `挂上「${record.label}」`,
+      text: `添加「${record.label}」`,
     });
     void task;
     return record;
@@ -149,7 +155,7 @@ export class ExecutorService {
     await this.service.appendEvent(current.taskId, 'detach', {
       actor: 'human',
       refId: executorId,
-      text: `摘下「${current.label}」`,
+      text: `移除「${current.label}」`,
     });
     return { deleted: true };
   }

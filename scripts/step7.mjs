@@ -90,15 +90,15 @@ try {
   // Attach a session through the dialog.
   await first.page.locator('.gg-row', { hasText: '第三层' }).first().click();
   await first.page.waitForTimeout(500);
-  await first.page.getByRole('button', { name: '＋ 挂一个会话' }).click();
+  await first.page.getByRole('button', { name: '＋ 添加执行者' }).click();
   await first.page.waitForTimeout(500);
-  const dialog = first.page.getByRole('dialog', { name: '挂一个会话' });
-  const options = await dialog.getByRole('combobox').first().locator('option').count();
-  if (options > 1) {
-    const value = await dialog.getByRole('combobox').first().locator('option').nth(1).getAttribute('value');
-    await dialog.getByRole('combobox').first().selectOption(value);
-    await dialog.getByRole('textbox').fill(executorLabel);
-    await dialog.getByRole('button', { name: '挂上' }).click();
+  const dialog = first.page.getByRole('dialog', { name: '添加执行者' });
+  const rows = dialog.getByTestId('gg-session-row');
+  const options = await rows.count();
+  if (options > 0) {
+    await rows.first().click();
+    await dialog.getByTestId('gg-executor-label').fill(executorLabel);
+    await dialog.getByTestId('gg-executor-submit').click();
     await first.page.waitForTimeout(1200);
     check('session attached in the page', (await first.page.locator('.gg-side').innerText()).includes(executorLabel));
   } else {

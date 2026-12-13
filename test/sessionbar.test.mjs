@@ -241,23 +241,30 @@ test('an empty or human-only bar does not pay for a live session-list read', asy
   // Nothing mounted at all.
   assert.equal((await bar.list({ graphId: graph.id })).counts.idle, 0);
   assert.equal(calls.live, 0);
-  // A human mount has no session row to look up.
+  // A human mount has no session row to look up, and the bar does not list a
+  // human at all: it is a name on the task, not a conversation.
   await executors.attach(a.id, { kind: 'human', label: '我', state: 'running' });
   const listed = await bar.list({ graphId: graph.id });
   assert.equal(calls.live, 0);
-  assert.equal(listed.counts.running, 1);
+  assert.equal(listed.counts.running, 0);
+  assert.deepEqual(listed.counts, { waiting: 0, running: 0, idle: 0 });
+  assert.deepEqual(Object.values(listed.groups).flat(), []);
 });
 
-test('a row without a running flag, or a human mount, keeps the old state meaning', async () => {
+test('a row without a running flag keeps the old state meaning, while a human mount is not a bar row', async () => {
   const { service, executors, bar } = make({ sessions: [{ sessionId: 's1', updatedAt: 1 }] });
   const { graph, a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1' });
   const sessionListed = await bar.list({ graphId: graph.id });
   assert.equal(rowIn(sessionListed, 'idle', a.id).liveRunning, false);
 
-  // A human mount has no session, so only its declared state can speak.
+  // A human mount has no session; it also has no row of its own. The session
+  // mount already on the task still groups by its live flag.
   const human = await executors.attach(a.id, { kind: 'human', label: '我', state: 'running' });
   const humanListed = await bar.list({ graphId: graph.id });
-  assert.equal(rowIn(humanListed, 'running', a.id).id, human.id);
-  assert.equal(rowIn(humanListed, 'running', a.id).liveRunning, null);
+  assert.equal(rowIn(humanListed, 'running', a.id), undefined, 'a human is not a bar row');
+  assert.equal([...Object.values(humanListed.groups).flat()].some((row) => row.id === human.id), false);
+  assert.equal(rowIn(humanListed, 'idle', a.id).liveRunning, false, 'the session row is still there');
+  assert.equal(humanListed.counts.running, 0);
+  assert.equal(humanListed.counts.idle, 1);
 });

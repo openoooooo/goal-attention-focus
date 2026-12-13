@@ -241,3 +241,17 @@ test('a task may live in the inbox (graphId null) until settled', async () => {
   assert.equal(settled.graphId, graph.id);
   assert.equal(service.inboxTasks().length, 0);
 });
+test('a human stays out of the session bar; a receipt on that task still shows', async () => {
+  const { service, receipts, executors, bar } = make();
+  const { a } = await twoTasks(service);
+  await executors.attach(a.id, { kind: 'human', label: '张三', note: '负责联调' });
+  const empty = await bar.list({ graphId: service.requireTask(a.id).graphId });
+  assert.deepEqual(empty.counts, { waiting: 0, running: 0, idle: 0 });
+  assert.deepEqual(Object.values(empty.groups).flat(), []);
+  await receipts.record(a.id, { text: '结论：人写的回执' });
+  const listed = await bar.list({ graphId: service.requireTask(a.id).graphId });
+  assert.equal(listed.counts.waiting, 1);
+  const row = listed.groups.waiting.find((item) => item.taskId === a.id);
+  assert.ok(row, 'the receipt row is still reachable from 等你');
+  assert.equal(row.sessionId, null);
+});
