@@ -2,12 +2,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { registerTaskTools } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/tool-registrar.mjs');
-const { GoalGraphService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/service.mjs');
-const { FocusService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/focus.mjs');
-const { ReceiptService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/receipts.mjs');
-const { ExecutorService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/executors.mjs');
-const { fakeDomains } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/test/fake-domain.mjs');
+const { registerTaskTools } = await import('../host/tool-registrar.mjs');
+const { GoalGraphService } = await import('../host/service.mjs');
+const { FocusService } = await import('../host/focus.mjs');
+const { ReceiptService } = await import('../host/receipts.mjs');
+const { ExecutorService } = await import('../host/executors.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
 
 /** A registry double that records registrations and releases them on dispose. */
 function registryDouble() {

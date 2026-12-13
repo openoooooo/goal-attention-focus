@@ -2,15 +2,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { GoalGraphService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/service.mjs');
-const { FocusService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/focus.mjs');
-const { ReceiptService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/receipts.mjs');
-const { SessionBar } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/sessionbar.mjs');
-const { ParkService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/park.mjs');
-const { DelegateService, contextPack } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/delegate.mjs');
-const { ExecutorService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/executors.mjs');
-const { buildAgentTools } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/tools.mjs');
-const { fakeDomains } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/test/fake-domain.mjs');
+const { GoalGraphService } = await import('../host/service.mjs');
+const { FocusService } = await import('../host/focus.mjs');
+const { ReceiptService } = await import('../host/receipts.mjs');
+const { SessionBar } = await import('../host/sessionbar.mjs');
+const { ParkService } = await import('../host/park.mjs');
+const { DelegateService, contextPack } = await import('../host/delegate.mjs');
+const { ExecutorService } = await import('../host/executors.mjs');
+const { buildAgentTools } = await import('../host/tools.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
 
 const DAY = '2026-12-12';
 let clock = 1_700_000_000_000;

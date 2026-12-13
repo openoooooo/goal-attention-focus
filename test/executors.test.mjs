@@ -2,9 +2,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { GoalGraphService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/service.mjs');
-const { ExecutorService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/executors.mjs');
-const { fakeDomains } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/test/fake-domain.mjs');
+const { GoalGraphService } = await import('../host/service.mjs');
+const { ExecutorService } = await import('../host/executors.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
 
 const SESSIONS = [
   { sessionId: 's-new', updatedAt: 300, running: true, blank: false, cwd: '/w1' },

@@ -6,9 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-const { GoalGraphService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/service.mjs');
-const { FocusService, addDays, daysBetween } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/focus.mjs');
-const { fakeDomains } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/test/fake-domain.mjs');
+const { GoalGraphService } = await import('../host/service.mjs');
+const { FocusService, addDays, daysBetween } = await import('../host/focus.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
 
 let clock = 1_790_000_000_000;
 const now = () => (clock += 1000);
@@ -409,14 +409,16 @@ test('nothing in the code removes stored rows: the database is dropped by a scri
   // plain Node), so the focus domain is read from its source: version 1, the new
   // tables only, no version bump (`slots` / `queue_rows` are the model's tables).
   const fs = await import('node:fs');
-  const source = fs.readFileSync('/home/zzz/dsh_plugin/dsh-goal-graph/host/domains.mjs', 'utf8');
+  const { fileURLToPath } = await import('node:url');
+  const repoPath = (rel) => fileURLToPath(new URL(rel, import.meta.url));
+  const source = fs.readFileSync(repoPath('../host/domains.mjs'), 'utf8');
   const focusBlock = source.slice(source.indexOf('export const focusDomain'));
   assert.match(focusBlock, /version: 1,/);
   assert.doesNotMatch(focusBlock, /focus:\s*domainTable/);
   assert.match(focusBlock, /slots: domainTable\(SlotRecord\)/);
   assert.match(focusBlock, /queue_rows: domainTable\(QueueRowRecord\)/);
   // Neither the service nor the plugin entry deletes stored rows at run time.
-  const index = fs.readFileSync('/home/zzz/dsh_plugin/dsh-goal-graph/index.mjs', 'utf8');
+  const index = fs.readFileSync(repoPath('../index.mjs'), 'utf8');
   assert.doesNotMatch(index, /deleteMany|purge|\.delete\(|version-mismatch/);
   assert.doesNotMatch(source.slice(0, source.indexOf('export const focusDomain')), /FOCUS_DOMAIN_VERSION/);
 });
@@ -425,7 +427,7 @@ test('the database command deletes the four goal-graph units and nothing else', 
   const fs = await import('node:fs');
   const os = await import('node:os');
   const path = await import('node:path');
-  const { main, DATABASE_FILES } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/scripts/reset-focus-store.mjs');
+  const { main, DATABASE_FILES } = await import('../scripts/reset-focus-store.mjs');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-drop-'));
   try {
     const root = path.join(home, 'storages');

@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 
 // The service and executor layers do not touch zod or the storage package, so
 // they load in plain Node; only `host/domains.mjs` needs the installation.
-const { GoalGraphService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/service.mjs');
-const { ExecutorService } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/executors.mjs');
-const { fakeDomains } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/test/fake-domain.mjs');
-const { between } = await import('/home/zzz/dsh_plugin/dsh-goal-graph/host/util.mjs');
+const { GoalGraphService } = await import('../host/service.mjs');
+const { ExecutorService } = await import('../host/executors.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
+const { between } = await import('../host/util.mjs');
 
 let clock = 1_700_000_000_000;
 const now = () => (clock += 1000);
