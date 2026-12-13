@@ -247,7 +247,9 @@ window.__ModuleLoader__.load({
     /* ---- shell ---------------------------------------------------------- */
     .gg-page{height:100%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-13);-webkit-font-smoothing:antialiased}
     .gg-page *{box-sizing:border-box}
-    .gg-bar{display:flex;align-items:center;gap:12px;height:56px;flex:none;padding:0 20px;border-bottom:1px solid var(--dsw-alias-border-l2);min-width:0;background:var(--dsw-alias-bg-base)}
+    /* The header paints over the page; its graph menu (z-index 40) is lifted by
+       this stacking context, so an open list lies above the page below it. */
+    .gg-bar{position:relative;z-index:2;display:flex;align-items:center;gap:12px;height:56px;flex:none;padding:0 20px;border-bottom:1px solid var(--dsw-alias-border-l2);min-width:0;background:var(--dsw-alias-bg-base)}
     .gg-brand{display:flex;align-items:center;gap:8px;flex:none;margin-right:4px;color:var(--dsw-alias-label-primary)}
     .gg-brand svg{color:var(--dsw-alias-state-business-primary)}
     .gg-title{font:var(--dsw-font-s-strong-14);margin:0;white-space:nowrap;letter-spacing:.01em}
@@ -336,6 +338,9 @@ window.__ModuleLoader__.load({
     .gg-empty .gg-et{font:var(--dsw-font-s-strong-14);color:var(--dsw-alias-label-primary)}
     .gg-empty .gg-ed{font-size:12px;color:var(--dsw-alias-label-tertiary);max-width:420px;line-height:1.6}
     .gg-empty .gg-ea{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+    /* First run: the empty state asks for the graph name right here. */
+    .gg-firstgraph{display:flex;gap:8px;align-items:center;width:min(420px,100%)}
+    .gg-firstgraph .gg-input{flex:1;height:32px;text-align:center}
     .gg-empty.compact{padding:22px 16px;gap:6px}
     .gg-tip{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;border-radius:12px;font-size:12px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1)}
     .gg-tip b{color:var(--dsw-alias-label-primary);font-weight:600}
@@ -2124,8 +2129,18 @@ window.__ModuleLoader__.load({
       const [toast, setToast] = React.useState(null);
       const [modal, setModal] = React.useState(null);
       const [newGraph, setNewGraph] = React.useState('');
+      /** The header's 建图 input: the one place that always makes a graph. */
+      const newGraphRef = React.useRef(null);
       /** The graph switcher menu (one chip + dropdown) is open. */
       const [graphMenu, setGraphMenu] = React.useState(false);
+      /**
+       * The menu was opened with a pointer and no graph has been picked since:
+       * it is a confirmed-active drop target, so clicks inside it must not
+       * collapse it (the shell closes its own layers from an outside listener
+       * that a React handler cannot stop). Any pick, Esc, or a keyboard open
+       * (Enter/Space) clears it, keeping the old toggle rules for keyboard users.
+       */
+      const [graphMenuActive, setGraphMenuActive] = React.useState(false);
       /** The graph menu's own name filter (many graphs, one list). */
       const [graphFilter, setGraphFilter] = React.useState('');
       /** The capture box of 收集箱: its own field, never the 建图 input. */
@@ -2538,12 +2553,37 @@ window.__ModuleLoader__.load({
         try {
           const made = await call('/graphs', 'POST', { name });
           setNewGraph('');
-          await refresh(made.id);
+          // A first run has no graph yet: the name box was the user's whole
+          // interaction, so say what happened instead of just swapping the chip.
+          setToast(`已建图「${made.name}」`);
+          try {
+            await refresh(made.id);
+            setError(null);
+          } catch (cause) {
+            // The graph exists; a failed reload must not read as a failed create.
+            setError(`已建图「${made.name}」，但页面没刷新成功：${cause.message}`);
+          }
         } catch (cause) {
           setError(cause.message);
         } finally {
           setBusy(false);
         }
+      };
+
+      /**
+       * Put the cursor in the header's 建图 box. A small delay keeps the shell's
+       * own outside-click handling from stealing the focus back on the same turn.
+       * @returns {void}
+       */
+      const focusCreateGraph = () => {
+        setGraphMenu(false);
+        setGraphMenuActive(false);
+        setTimeout(() => {
+          const field = newGraphRef.current;
+          if (!field) return;
+          field.focus();
+          field.select?.();
+        }, 0);
       };
 
       /**
@@ -2573,6 +2613,7 @@ window.__ModuleLoader__.load({
       /** Switch the open graph without dropping the current view. */
       const switchGraph = (id) => {
         setGraphMenu(false);
+        setGraphMenuActive(false);
         // Tabs are addressable while the menu is closed (the list stays in the DOM),
         // so a click on one is a switch even when the menu never opened.
         if (!id || id === graphId) return;
@@ -2594,7 +2635,7 @@ window.__ModuleLoader__.load({
           // Esc is not a "type into a field" key: with the drawer open it closes it
           // even when focus sits in the drawer's 记一笔 box (the box does not use it).
           if (event.key === 'Escape') {
-            if (stateRef.current.graphMenu) { event.preventDefault(); setGraphMenu(false); return; }
+            if (stateRef.current.graphMenu) { event.preventDefault(); setGraphMenu(false); setGraphMenuActive(false); return; }
             if (stateRef.current.selected && !stateRef.current.modal) { event.preventDefault(); setSelected(null); return; }
             return;
           }
@@ -2830,6 +2871,15 @@ return h('div', { className: 'gg-page' },
               'aria-expanded': graphMenu ? 'true' : 'false',
               'aria-label': graph ? `切换图（当前：${graph.name}）` : '切换图',
               onClick: () => { setGraphFilter(''); setGraphMenu((open) => !open); },
+              // A pointer press means whatever was open was dismissed by the shell's
+              // outside listener: reopen from closed rather than toggle into a menu
+              // that stays shut. Enter/Space (`detail` 0) keep the toggle.
+              onPointerDown: (event) => {
+                if (event.detail === 0) return;
+                setGraphMenuActive(true);
+                setGraphFilter('');
+                setGraphMenu(true);
+              },
             },
             h(Icon, { name: 'graph' }),
             h('span', { className: 'gg-cur' }, graph ? graph.name : (graphs.length ? '选一张图' : '还没有图')),
@@ -2837,9 +2887,17 @@ return h('div', { className: 'gg-page' },
             // Kept in the DOM when closed (visually hidden), so a script or a
             // keyboard user can still address a graph by its name; aria-expanded
             // on the button is what says whether the menu is open.
-            h('div', { className: `gg-menu${graphMenu ? '' : ' collapsed'}`, role: 'presentation' },
+            // Clicking the list itself (not a tab) keeps it open: it is where the
+            // eye and the pointer are while picking a graph.
+            h('div', {
+              className: `gg-menu${graphMenu ? '' : ' collapsed'}`, role: 'presentation',
+              onClick: () => { if (graphMenu) setGraphMenuActive(true); },
+            },
               h('div', { className: 'gg-menu-h' }, h('span', null, `全部图 · ${graphs.length}`)),
-              graphs.length > 6 ? h('input', {
+              // Not while the list is a confirmed-active drop target (open with a
+              // pointer, and not switched since): an autoFocus there would move
+              // focus (and scroll the list) on every outside click.
+              graphs.length > 6 && !graphMenuActive ? h('input', {
                 className: 'gg-input', style: { margin: '0 0 6px' }, autoFocus: true,
                 placeholder: '按名字找图…', 'aria-label': '找图', value: graphFilter,
                 onChange: (event) => setGraphFilter(event.target.value),
@@ -2861,7 +2919,7 @@ return h('div', { className: 'gg-page' },
           // form's implicit submission makes Enter ambiguous. Enter here = create.
           h('div', { className: 'gg-newgraph' },
             h('input', {
-              className: 'gg-input', placeholder: '新图名字', value: newGraph,
+              className: 'gg-input', placeholder: '新图名字', value: newGraph, ref: newGraphRef,
               onChange: (event) => setNewGraph(event.target.value), 'aria-label': '新图名字',
               onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void createGraph(event); } },
             }),
@@ -2918,7 +2976,15 @@ return h('div', { className: 'gg-page' },
               }) : null,
               view === 'tree' ? h('div', null,
                 !graph ? h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
-                  h(Btn, { icon: 'plus', variant: 'primary', onClick: () => setGraphMenu(true) }, '新建一张图'))
+                  // Same road as the header box: ask for the name on the page, where
+                  // the user is looking (the header box is the other road to 建图).
+                  h('div', { className: 'gg-firstgraph' },
+                    h('input', {
+                      className: 'gg-input', autoFocus: true, 'aria-label': '新图名字', placeholder: '给这张图起个名字，比如「产品上线」',
+                      value: newGraph, onChange: (event) => setNewGraph(event.target.value),
+                      onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void createGraph(event); } },
+                    }),
+                    h(Btn, { icon: 'plus', variant: 'primary', onClick: (event) => void createGraph(event), disabled: busy || !newGraph.trim() }, '建图')))
                   : h(TreeView, {
                     graph, tasks, links, executors, selected,
                     onSelect: (task) => void openTask(task.id),
@@ -2935,7 +3001,7 @@ return h('div', { className: 'gg-page' },
                     onAddToday: (task) => void addToToday(task.id),
                     onAddNext: (task) => void addToNext(task.id),
                     dropHint, drag,
-                    onCreateGraph: () => setGraphMenu(true),
+                    onCreateGraph: () => focusCreateGraph(),
                     onAddRoot: () => openCreate(null),
                   })) : null,
               view === 'deps' ? h(DepsView, {

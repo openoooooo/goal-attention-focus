@@ -12,9 +12,12 @@
 DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
 ```
 
-- 新 profile 在 `$DSH_HOME/profiles/<name>` 下复制一份 `goalgraph-dev` 的 `package.json`
-  和 `cordis.patch.yml`（或 `dsh web` 模板 + 本仓库的 patch），再把
-  `@local/dsh-goal-graph` 用 `link:` 指回本项目，这样测的就是正在改的代码。
+- 新 profile 用 `scripts/_gg-clone-profile.sh` 生成：把某个 profile 的配置复制到一个临时
+  `DSH_HOME` 里，只把 `@local/goal-attention-focus` 用 `link:` 指回本项目，这样测的就是正在改的代码
+  （`GG_TEST_HOME=/tmp/ggtest GG_SRC_HOME=$DSH_HOME GG_SRC_NAME=web bash scripts/_gg-clone-profile.sh`）。
+  复现**首次运行**（还没有图）的问题时，复制品的 `dsh.profile.bundles` 只留
+  `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`、`@local/goal-attention-focus`：
+  实测带上别的客户端插件（例如 `dsh-context`）主线的浏览器半不会加载，见 issue #7。
 - 端口换个没人用的；浏览器脚本走 `scripts/_pw.mjs`，用 `GG_PORT` / `GG_LOG` 指到新实例。
 - 测完 `kill` 掉那个进程、删掉 profile 目录，下次从干净状态开始。
 - 纯逻辑测试（`npm test`）和 DSH 无关，随时能跑。
