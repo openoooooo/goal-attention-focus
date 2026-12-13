@@ -27,3 +27,16 @@ DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
 
 不要 `kill` 当前实例，也不要改它的 `DSH_HOME`（你的环境里通常就有 `DSH_HOME`，启动新实例时
 要显式指定，别让它继承）。
+
+## 证据截图：上传到 issue/PR 附件，不要提交到仓库
+
+UI 改动的 before/after 截图是**评审证据**，不是代码：不要放 `docs/evidence/`，也不要在分支里
+commit。截图一旦进了 git，历史里就清不掉，仓库也会越来越大。
+
+- 用 `node scripts/gh-attach.mjs <png...> --repo <owner/name> [--json]` 上传成 GitHub 附件，
+  得到 `https://github.com/user-attachments/assets/...`；
+- 把 URL 写进 issue 或 PR 的评论/正文（附件要在被引用之后才会公开可访问）；
+- 临时截图放 `/tmp`，任务结束清掉；PR 合入后不要「补提交」进仓库；
+- 浏览器脚本默认把截图写到 `/tmp/gg-shots/...`，不要改回仓库目录。
+
+历史提交里已有的截图不会被这条规则清除；要彻底清历史需要单独做 rewrite，先与人确认。
