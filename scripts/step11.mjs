@@ -1,0 +1,227 @@
+// Step 11: the v0.2 loop through the page — today, session bar, delegate,
+// receipt judging, 记一笔, park, inbox — plus a restart.
+import { open, goto, openPanel, reloadGraphs, log, SHOTS } from './_pw.mjs';
+import { check, summary } from './_check.mjs';
+
+/**
+ * Click a graph tab by its exact name. The graph list lives in the switcher menu
+ * (UI pass 2): its tabs stay in the DOM, but the menu is opened first so the click
+ * is a real user one — both steps inside the page, so no re-render can close the
+ * menu between them. The menu is closed again afterwards (a user does the same),
+ * so it never covers the page. Graph names only (view tabs are 今日/结构树/…).
+ */
+const pickGraph = async (page, name) => {
+  const found = await page.evaluate((label) => {
+    const menuButton = document.querySelector('.gg-graphs-btn');
+    if (menuButton && menuButton.getAttribute('aria-expanded') !== 'true') menuButton.click();
+    const tab = [...document.querySelectorAll('.gg-graph-tab')].find((node) => node.textContent === label);
+    if (!tab) {
+      if (menuButton && menuButton.getAttribute('aria-expanded') === 'true') menuButton.click();
+      return false;
+    }
+    tab.click();
+    return true;
+  }, name);
+  await page.evaluate(() => {
+    const menuButton = document.querySelector('.gg-graphs-btn');
+    if (menuButton && menuButton.getAttribute('aria-expanded') === 'true') menuButton.click();
+  });
+  await page.waitForTimeout(400);
+  return found;
+};
+
+/** Wait for (and click) a view tab; the count badge is CSS, the text is the label. */
+const pickView = async (page, label) => {
+  await page.getByRole('tab', { name: label, exact: true }).first().click({ timeout: 15000 });
+};
+
+
+const api = async (page, path, method = 'GET', body) => page.evaluate(async ([p, m, b]) => {
+  const r = await fetch(new URL(`goal-graph/api${p}`, document.baseURI), {
+    method: m, headers: b === undefined ? undefined : { 'content-type': 'application/json' },
+    body: b === undefined ? undefined : JSON.stringify(b),
+  });
+  return { status: r.status, body: await r.json().catch(() => null) };
+}, [path, method, body]);
+
+const stamp = new Date().toISOString().slice(11, 19);
+const { browser, page, failures } = await open();
+let graphId;
+try {
+  await goto(page);
+  await openPanel(page);
+
+  // A graph with three tasks so today has something to order.
+  const g = (await api(page, '/graphs', 'POST', { name: `闭环 ${stamp}` })).body.data;
+  graphId = g.id;
+  // Today starts empty for this run: clear leftovers from earlier runs.
+  for (const row of (await api(page, '/today')).body.data) await api(page, `/today/${row.taskId}`, 'DELETE');
+  for (const title of ['设计', '接口', '冒烟']) {
+    await api(page, '/tasks', 'POST', { graphId, title });
+  }
+  await reloadGraphs(page);
+  await pickGraph(page, g.name);
+  await pickView(page, '结构树');
+  await page.waitForTimeout(900);
+
+  // 加入今天 ×2 through the drawer footer.
+  for (const title of ['接口', '冒烟']) {
+    await page.locator('.gg-row', { hasText: title }).first().click();
+    await page.waitForTimeout(500);
+    // 加入今天 now exists on the row, in the drawer and in the footer; the drawer's
+    // copy is the one the page flow is about here.
+    await page.locator('[data-act="drawer-add-today"]').click();
+    await page.waitForTimeout(900);
+  }
+  await pickView(page, '今日');
+  await page.waitForTimeout(900);
+  const rows = page.locator('.gg-day-row');
+  check('two rows in today', (await rows.count()) === 2, String(await rows.count()));
+  check('first row is 主要', (await rows.nth(0).innerText()).includes('主要'));
+  check('second row is 次要', (await rows.nth(1).innerText()).includes('次要'));
+
+  // Reorder: move the second row up.
+  const firstBefore = await rows.nth(0).innerText();
+  // The row's own ↑ lives in the always-visible action bar (`.gg-day-acts`); it
+  // is located by `data-act` because its glyph is drawn by an icon, not text.
+  await rows.nth(1).locator('[data-act="day-up"]').click({ force: true });
+  await page.waitForTimeout(1200);
+  const firstAfter = await rows.nth(0).innerText();
+  check('order swapped', firstAfter !== firstBefore && firstAfter.includes('冒烟'), `${firstBefore.split('\n')[1]} → ${firstAfter.split('\n')[1]}`);
+
+  // Intent sentence.
+  const intent = page.locator('.gg-day-row').nth(0).locator('input');
+  await intent.fill('把冒烟跑一遍');
+  await intent.blur();
+  await page.waitForTimeout(900);
+  const today = (await api(page, '/today')).body.data;
+  check('intent saved', today[0].intent === '把冒烟跑一遍', JSON.stringify(today[0].intent));
+
+  // 委托 from the drawer: creates a session, sends the pack, mounts it running.
+  await page.locator('.gg-day-row').nth(0).locator('.gg-day-main').click();
+  await page.waitForTimeout(600);
+  await page.getByRole('button', { name: '移出今天' }).first().isVisible().catch(() => {});
+  await pickView(page, '结构树');
+  await page.waitForTimeout(700);
+  await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
+  await page.waitForTimeout(600);
+  await page.getByRole('button', { name: '委托' }).first().click();
+  await page.waitForTimeout(1200);
+  const dialog = page.getByRole('dialog', { name: '委托' });
+  check('delegate dialog carries the pack', (await dialog.getByRole('textbox').nth(1).inputValue()).includes('# 任务：冒烟'));
+  await dialog.getByRole('button', { name: '新建会话并开始' }).click();
+  await page.waitForTimeout(2500);
+  const bar = (await api(page, '/sessionbar')).body.data;
+  check('delegated session shows as running', bar.counts.running >= 1, JSON.stringify(bar.counts));
+
+  // A receipt arrives (written by the session's tool in real life; API here), then the human accepts it.
+  const smoke = (await api(page, `/graphs/${graphId}/tasks`)).body.data.find((task) => task.title === '冒烟');
+  await api(page, '/receipts', 'POST', { taskId: smoke.id, text: '结论：跑通了；证据：日志 12 行' });
+  await reloadGraphs(page);
+  await pickGraph(page, g.name);
+  await pickView(page, '今日');
+  await page.waitForTimeout(1200);
+  check('session bar shows 等你', (await page.locator('.gg-bar-sessions').innerText()).includes('等你'));
+  check('receipt visible in bar', (await page.locator('.gg-bar-sessions').innerText()).includes('有回执'));
+  await page.locator('.gg-bar-sessions .gg-srow').first().click();
+  await page.waitForTimeout(900);
+  await pickView(page, '结构树');
+  await page.waitForTimeout(600);
+  await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
+  await page.waitForTimeout(700);
+  check('drawer shows the receipt', (await page.locator('.gg-side').innerText()).includes('回执 · 等你判断'));
+  await page.getByRole('button', { name: '接受', exact: true }).click();
+  await page.waitForTimeout(1200);
+  const after = (await api(page, `/tasks/${smoke.id}`)).body.data.task;
+  check('accept leaves status unchanged', after.status !== 'done', after.status);
+  const barAfter = (await api(page, '/sessionbar')).body.data;
+  check('judged receipt leaves the waiting group', barAfter.groups.waiting.every((row) => row.taskId !== smoke.id), JSON.stringify(barAfter.counts));
+
+  // 记一笔 with text only; empty text refuses.
+  const empty = await api(page, `/tasks/${smoke.id}/events`, 'POST', { kind: 'log', text: '  ' });
+  check('empty log refused', empty.status === 400 && empty.body.error === 'empty-log');
+  await page.getByRole('textbox', { name: '记一笔（抽屉）' }).fill('看了 5 分钟日志');
+  await page.getByRole('button', { name: '记下' }).click();
+  await page.waitForTimeout(1200);
+  await page.waitForTimeout(900);
+  const sideAfterLog = await page.locator('.gg-side').innerText();
+  check('log appears in the timeline', sideAfterLog.includes('看了 5 分钟日志'), sideAfterLog.slice(0, 80).replace(/\n/g, ' | '));
+
+  // Park the branch (now with a reason, HANDOFF §6.5), then resume.
+  await page.getByRole('button', { name: '暂停' }).click();
+  await page.waitForTimeout(600);
+  const parkDialog = page.getByRole('dialog', { name: '暂停分支' });
+  await parkDialog.getByRole('textbox', { name: '暂停理由' }).fill('这周先不碰');
+  await parkDialog.getByRole('button', { name: '暂停整条分支' }).click();
+  await page.waitForTimeout(1200);
+  check('parked row greys out', (await page.locator('.gg-row.parked').count()) >= 1);
+  await page.getByRole('button', { name: '恢复' }).click();
+  // The write is one round trip; poll instead of guessing a delay, so an older
+  // still-parked branch from another run cannot be blamed for a race.
+  let parkedAfter = ['(never read)'];
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    await page.waitForTimeout(400);
+    parkedAfter = await page.evaluate(() => [...document.querySelectorAll('.gg-row.parked')]
+      .map((node) => node.querySelector('.gg-name')?.textContent));
+    if (parkedAfter.length === 0) break;
+  }
+  check(parkedAfter.length === 0, 'resumed', JSON.stringify(parkedAfter));
+
+  // Inbox: capture one line, then settle it.
+  await pickView(page, '收集箱');
+  await page.waitForTimeout(600);
+  await page.getByRole('textbox', { name: '收集一句话' }).fill(`想法 ${stamp}`);
+  await page.getByRole('button', { name: '收下' }).click();
+  await page.waitForTimeout(1200);
+  check('inbox captured', (await page.locator('.gg-inbox-item').count()) >= 1);
+  // Settle THIS run's item: the inbox now hides nothing, so earlier runs' captures
+  // may still be listed above it.
+  await page.locator('.gg-inbox-item').filter({ hasText: `想法 ${stamp}` }).first()
+    .getByRole('button', { name: '安置', exact: true }).click();
+  await page.waitForTimeout(700);
+  const settle = page.getByRole('dialog', { name: '安置' });
+  // Pin the destination graph first: the dialog defaults to the alphabetically
+  // first graph, which would otherwise make this assertion depend on history.
+  const settleSelects = settle.getByRole('combobox');
+  await settleSelects.nth(0).selectOption({ label: g.name });
+  await page.waitForTimeout(300);
+  const settleDiag = await page.evaluate(() => {
+    const d = document.querySelector('[role=dialog][aria-label="安置"]');
+    const sels = [...d.querySelectorAll('select')];
+    return { sels: sels.map((s) => ({ value: s.value, n: s.options.length, sel: s.options[s.selectedIndex]?.textContent })) };
+  });
+  log('settle diag before submit:', JSON.stringify(settleDiag));
+  await settle.getByRole('button', { name: '安置' }).click();
+  await page.waitForTimeout(1500);
+  log('settle diag after submit:', JSON.stringify(await page.evaluate(() => {
+    const d = document.querySelector('[role=dialog][aria-label="安置"]');
+    return { dialog: !!d, alert: document.querySelector('[role=alert]')?.textContent ?? '', toast: document.querySelector('.gg-toast')?.textContent, view: document.querySelector('.gg-tab[aria-selected="true"]')?.textContent };
+  })));
+  await page.screenshot({ path: `${SHOTS}/zz-diag-settle.png` });
+  // Only THIS run's capture must leave the inbox; older inbox items are other runs'.
+  const leftInInbox = await page.evaluate(() => [...document.querySelectorAll('.gg-inbox-item .gg-it')]
+    .map((node) => node.innerText.split('\n')[0]));
+  check(!leftInInbox.some((title) => title.includes(`想法 ${stamp}`)), 'settled out of the inbox', JSON.stringify(leftInInbox.slice(0, 4)));
+  await page.screenshot({ path: `${SHOTS}/96-v2-closed-loop.png` });
+
+  // Restart: today's order and the graph survive.
+  const { execSync } = await import('node:child_process');
+  execSync('bash /home/zzz/dsh_plugin/dsh-goal-graph/scripts/restart-verification.sh', { stdio: 'inherit' });
+  const again = await open();
+  try {
+    await goto(again.page);
+    await openPanel(again.page);
+    await again.page.waitForTimeout(1200);
+    const rowsAfter = (await api(again.page, '/today')).body.data;
+    check('today survives restart', rowsAfter[0]?.intent === '把冒烟跑一遍' && rowsAfter.some((row) => row.order === 2), JSON.stringify(rowsAfter.map((row) => [row.order, row.intent])));
+  } finally {
+    await again.browser.close();
+  }
+  const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
+  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+} catch (error) {
+  log('ERR', error?.stack || String(error));
+} finally {
+  await browser.close();
+  summary();
+}

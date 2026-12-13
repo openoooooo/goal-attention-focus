@@ -1,0 +1,45 @@
+{
+  "name": "@local/dsh-goal-graph",
+  "version": "0.1.0",
+  "description": "Goal graph for DSH: graphs, task tree, dependencies and executors.",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.mjs",
+    "client.js",
+    "cordis.patch.yml",
+    "host/",
+    "locale/",
+    "docs/",
+    "icon.svg",
+    "README.md"
+  ],
+  "engines": {
+    "dsh": ">=0.2.3-alpha.4 <0.3.0",
+    "node": ">=22.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "verify": "node scripts/step1-smoke.mjs && node scripts/step3.mjs && node scripts/step4.mjs && node scripts/step5.mjs && node scripts/step6.mjs && node scripts/step7.mjs && node scripts/step8.mjs && node scripts/step9.mjs && node scripts/step10.mjs && node scripts/step11.mjs && node scripts/step12-interaction.mjs"
+  }
+}

@@ -1,0 +1,789 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>目标树 · 列表原型</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1c2029;
+    --hover: #222732;
+    --border: #2a303b;
+    --text: #e6e9ef;
+    --text-dim: #8b94a5;
+    --text-faint: #5d6577;
+    --accent: #4f8cff;
+    --open: #6b7688;
+    --doing: #f0a020;
+    --done: #2fb872;
+    --blocked: #e05252;
+    --alt: #a78bfa;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text); font-size: 13px;
+    display: flex; flex-direction: column;
+  }
+
+  /* 顶栏 */
+  .topbar {
+    height: 46px; display: flex; align-items: center; gap: 10px;
+    padding: 0 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .topbar .title { font-weight: 600; font-size: 14px; }
+  .sep { width: 1px; height: 18px; background: var(--border); }
+  .btn {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 11px; border-radius: 6px; cursor: pointer; font-size: 12px;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .spacer { flex: 1; }
+  .stat { color: var(--text-dim); font-size: 11.5px; }
+
+  /* 主体 */
+  .main { flex: 1; display: flex; min-height: 0; }
+
+  /* 左：节点树 */
+  .tree-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .tree-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 16px; border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .tree-head input {
+    flex: 1; max-width: 320px; background: var(--panel-2); border: 1px solid var(--border);
+    color: var(--text); border-radius: 6px; padding: 5px 10px; font-size: 12px;
+    font-family: inherit;
+  }
+  .tree-head input:focus { outline: none; border-color: var(--accent); }
+  .filters { display: flex; gap: 4px; }
+  .chip {
+    padding: 3px 9px; border-radius: 12px; font-size: 11px; cursor: pointer;
+    border: 1px solid var(--border); color: var(--text-dim); background: transparent;
+  }
+  .chip.active { background: var(--panel-2); color: var(--text); border-color: #3a4250; }
+  .chip:hover { color: var(--text); }
+
+  .tree {
+    flex: 1; overflow-y: auto; padding: 8px 0 60px;
+  }
+
+  /* 节点行 */
+  .row {
+    display: flex; align-items: center; gap: 7px;
+    padding: 6px 16px; cursor: pointer; position: relative;
+    border-left: 2px solid transparent;
+  }
+  .row:hover { background: var(--hover); }
+  .row.selected { background: #1e2533; border-left-color: var(--accent); }
+  .row.hidden { display: none; }
+
+  .twisty {
+    width: 16px; height: 16px; display: flex; align-items: center; justify-content: center;
+    color: var(--text-faint); font-size: 9px; flex-shrink: 0; border-radius: 3px;
+    transition: transform .12s;
+  }
+  .twisty.has-children { color: var(--text-dim); }
+  .twisty.has-children:hover { background: var(--border); color: var(--text); }
+  .twisty.collapsed { transform: rotate(-90deg); }
+
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .dot.open { background: var(--open); }
+  .dot.doing { background: var(--doing); }
+  .dot.done { background: var(--done); }
+  .dot.blocked { background: var(--blocked); }
+
+  .row .label {
+    font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    flex-shrink: 0; max-width: 46%;
+  }
+  .row.depth-0 .label { font-weight: 600; font-size: 13.5px; }
+  .row .label.done-txt { color: var(--text-dim); text-decoration: line-through; text-decoration-color: var(--text-faint); }
+
+  .row .progress-mini {
+    display: flex; align-items: center; gap: 5px; color: var(--text-faint); font-size: 10.5px;
+  }
+  .row .bar {
+    width: 40px; height: 3px; background: var(--border); border-radius: 2px; overflow: hidden;
+  }
+  .row .bar > i { display: block; height: 100%; background: var(--done); border-radius: 2px; }
+
+  .tb {
+    font-size: 10.5px; padding: 1px 7px; border-radius: 9px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .tb.sess { color: #9ab4e8; border-color: #2f3b52; }
+  .tb.alt { color: var(--alt); border-color: #3d3355; background: #1e1a2b; }
+  .row .acts { margin-left: auto; display: flex; gap: 3px; opacity: 0; }
+  .row:hover .acts { opacity: 1; }
+  .row .acts button {
+    width: 20px; height: 20px; background: transparent; border: none; color: var(--text-dim);
+    cursor: pointer; border-radius: 4px; font-size: 12px; line-height: 1;
+  }
+  .row .acts button:hover { background: var(--border); color: var(--text); }
+
+  /* 会话条目 */
+  .sess-row {
+    display: flex; align-items: center; gap: 7px;
+    padding: 4px 16px 4px 0; cursor: pointer; position: relative;
+  }
+  .sess-row:hover { background: var(--hover); }
+  .sess-row.selected { background: #1e2533; }
+  .sess-icon { color: var(--text-faint); font-size: 11px; flex-shrink: 0; }
+  .sess-row .slabel { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 40%; }
+  .sess-row .slabel.done-txt { color: var(--text-dim); }
+  .sess-row .status-sel {
+    background: transparent; border: 1px solid var(--border); color: var(--text-dim);
+    border-radius: 5px; font-size: 10px; padding: 1px 4px; cursor: pointer;
+  }
+  .sess-row .also {
+    font-size: 10.5px; color: var(--alt); cursor: pointer; white-space: nowrap;
+  }
+  .sess-row .also:hover { text-decoration: underline; }
+  .sess-row .sacts { margin-left: auto; display: flex; gap: 3px; opacity: 0; }
+  .sess-row:hover .sacts { opacity: 1; }
+  .sess-row .sacts button {
+    background: transparent; border: none; color: var(--text-dim); cursor: pointer;
+    border-radius: 4px; font-size: 12px; padding: 0 4px;
+  }
+  .sess-row .sacts button:hover { background: var(--border); color: var(--text); }
+
+  /* 缩进线 */
+  .indent-guide {
+    position: absolute; top: 0; bottom: 0; width: 1px; background: var(--border);
+  }
+
+  /* 右侧详情 */
+  .side {
+    width: 330px; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0; overflow-y: auto;
+  }
+  .side.hidden { display: none; }
+  .sh { padding: 13px 16px; border-bottom: 1px solid var(--border); }
+  .sh .st { font-weight: 600; font-size: 13.5px; margin-bottom: 3px; }
+  .sh .ss { color: var(--text-dim); font-size: 11px; }
+  .sb { padding: 14px 16px; }
+  .sec-title {
+    font-size: 10.5px; color: var(--text-dim); text-transform: uppercase; letter-spacing: .6px;
+    margin: 16px 0 8px;
+  }
+  .sec-title:first-child { margin-top: 0; }
+  .field { margin-bottom: 11px; }
+  .field label { display: block; font-size: 11px; color: var(--text-dim); margin-bottom: 4px; }
+  .field input, .field textarea, .field select {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 7px 9px; font-size: 12px; font-family: inherit;
+  }
+  .field textarea { min-height: 76px; line-height: 1.55; resize: vertical; }
+  .field input:focus, .field textarea:focus, .field select:focus {
+    outline: none; border-color: var(--accent);
+  }
+  .parents-list { display: flex; flex-wrap: wrap; gap: 5px; }
+  .parent-chip {
+    font-size: 11px; padding: 3px 8px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text-dim);
+    cursor: pointer;
+  }
+  .parent-chip:hover { color: var(--text); border-color: var(--accent); }
+
+  .linkrow {
+    display: flex; align-items: center; gap: 8px; padding: 8px 9px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    margin-bottom: 6px;
+  }
+  .linkrow .info { flex: 1; min-width: 0; }
+  .linkrow .sn { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .linkrow .sm { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+  .linkrow select {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; font-size: 10.5px; padding: 2px 4px;
+  }
+  .linkrow .del { cursor: pointer; color: var(--text-dim); padding: 0 3px; }
+  .linkrow .del:hover { color: var(--blocked); }
+
+  .empty-hint { color: var(--text-faint); font-size: 11.5px; padding: 6px 0; }
+  .note { color: var(--text-faint); font-size: 10.5px; line-height: 1.55; margin-top: 7px; }
+
+  /* 反查视图 */
+  .rev-item { margin-bottom: 10px; }
+  .rev-sess {
+    display: flex; align-items: center; gap: 7px; padding: 7px 9px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    cursor: pointer;
+  }
+  .rev-sess:hover { border-color: #3a4250; }
+  .rev-nodes { padding: 3px 0 0 18px; }
+  .rev-node {
+    display: flex; align-items: center; gap: 6px; padding: 3px 0;
+    font-size: 11.5px; color: var(--text-dim); cursor: pointer;
+  }
+  .rev-node:hover { color: var(--text); }
+  .rev-node .arr { color: var(--text-faint); font-size: 10px; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span class="title">目标树</span>
+  <span class="sep"></span>
+  <button class="btn" id="btnAdd">+ 新建节点</button>
+  <span class="sep"></span>
+  <button class="btn ghost active" id="btnTree">节点树</button>
+  <button class="btn ghost" id="btnReverse">会话反查</button>
+  <span class="sep"></span>
+  <button class="btn ghost" id="btnExpand">全部展开</button>
+  <button class="btn ghost" id="btnCollapse">全部折叠</button>
+  <span class="spacer"></span>
+  <span class="stat" id="stat"></span>
+</div>
+
+<div class="main">
+  <div class="tree-pane" id="treePane">
+    <div class="tree-head" id="treeHead">
+      <input id="search" placeholder="搜索节点标题或正文…">
+      <div class="filters" id="filters">
+        <span class="chip active" data-filter="all">全部</span>
+        <span class="chip" data-filter="doing">进行中</span>
+        <span class="chip" data-filter="done">已完成</span>
+        <span class="chip" data-filter="withmulti">多父会话</span>
+      </div>
+    </div>
+    <div class="tree" id="tree"></div>
+  </div>
+
+  <div class="side hidden" id="side">
+    <div class="sh">
+      <div class="st" id="sideTitle"></div>
+      <div class="ss" id="sideSub"></div>
+    </div>
+    <div class="sb" id="sideBody"></div>
+  </div>
+</div>
+
+<script>
+// ==================== 数据 ====================
+const state = {
+  nodes: [
+    { id:'n1', parentId:null, title:'做一个软件 A', body:'交付一个可用的软件 A，包含需求、设计、实现三个阶段。', status:'doing', collapsed:false },
+    { id:'n2', parentId:'n1', title:'需求梳理', body:'搞清楚要做成什么样，产出需求文档。', status:'doing', collapsed:false },
+    { id:'n3', parentId:'n1', title:'架构设计', body:'确定技术选型与模块划分。', status:'open', collapsed:false },
+    { id:'n4', parentId:'n1', title:'编码实现', body:'按设计实现功能。', status:'open', collapsed:false },
+    { id:'n5', parentId:'n2', title:'1.1 用户调研', body:'访谈 10 个目标用户，产出调研结论。', status:'done', collapsed:false },
+    { id:'n6', parentId:'n2', title:'1.2 竞品分析', body:'分析 3 个竞品的功能与定价。', status:'doing', collapsed:false },
+    { id:'n7', parentId:'n2', title:'1.3 需求文档', body:'汇总成正式需求文档。', status:'open', collapsed:false }
+  ],
+  // 多父关系：nodeId 属于多个 parentId
+  extraParents: [
+    { nodeId:'n6', parentId:'n3' }   // 竞品分析 同时也是架构设计的输入
+  ],
+  links: [
+    { id:'l1', nodeId:'n5', sessionId:'s1', title:'用户访谈脚本设计', status:'done' },
+    { id:'l2', nodeId:'n5', sessionId:'s2', title:'访谈记录整理', status:'done' },
+    { id:'l3', nodeId:'n6', sessionId:'s2', title:'访谈记录整理', status:'doing' },
+    { id:'l4', nodeId:'n6', sessionId:'s3', title:'竞品功能对比表', status:'doing' },
+    { id:'l5', nodeId:'n7', sessionId:'s4', title:'需求文档初稿', status:'todo' }
+  ]
+};
+
+const sessionLib = [
+  { id:'s1', title:'用户访谈脚本设计' },
+  { id:'s2', title:'访谈记录整理' },
+  { id:'s3', title:'竞品功能对比表' },
+  { id:'s4', title:'需求文档初稿' },
+  { id:'s5', title:'技术选型调研' }
+];
+
+let selected = null;      // { type:'node'|'session', id }
+let mode = 'tree';        // tree | reverse
+let filter = 'all';
+let search = '';
+
+// ==================== 工具 ====================
+const $ = id => document.getElementById(id);
+const nodeById = id => state.nodes.find(n => n.id === id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function parentsOf(nodeId) {
+  const p = [];
+  const n = nodeById(nodeId);
+  if (n && n.parentId) p.push(n.parentId);
+  state.extraParents.filter(e => e.nodeId === nodeId).forEach(e => {
+    if (!p.includes(e.parentId)) p.push(e.parentId);
+  });
+  return p;
+}
+
+function allParentMap() {
+  // nodeId -> [parentId...]  全部父子关系（含多父）
+  const m = {};
+  state.nodes.forEach(n => { if (n.parentId) (m[n.parentId] ||= []).push(n.id); });
+  state.extraParents.forEach(e => { (m[e.parentId] ||= []).push(e.nodeId); });
+  Object.keys(m).forEach(k => { m[k] = [...new Set(m[k])]; });
+  return m;
+}
+
+function linksOf(nodeId) { return state.links.filter(l => l.nodeId === nodeId); }
+
+// 某会话被哪些节点引用
+function nodesOfSession(sid) {
+  return state.links.filter(l => l.sessionId === sid).map(l => l.nodeId);
+}
+
+function descendantsOf(nodeId, map) {
+  const out = [];
+  const walk = id => {
+    (map[id] || []).forEach(c => { out.push(c); walk(c); });
+  };
+  walk(nodeId);
+  return out;
+}
+
+function nodeProgress(nodeId) {
+  const map = allParentMap();
+  const kids = descendantsOf(nodeId, map);
+  const all = [nodeId, ...kids];
+  const sessions = all.flatMap(id => linksOf(id));
+  const done = sessions.filter(s => s.status === 'done').length;
+  return { done, total: sessions.length };
+}
+
+// ==================== 渲染：节点树 ====================
+function renderTree() {
+  const container = $('tree');
+  container.innerHTML = '';
+  $('treeHead').style.display = mode === 'tree' ? 'flex' : 'none';
+
+  if (mode === 'reverse') { renderReverse(container); return; }
+
+  const map = allParentMap();
+  const roots = state.nodes.filter(n => !n.parentId && parentsOf(n.id).length === 0);
+
+  const isMulti = nodeId => parentsOf(nodeId).length > 1;
+
+  function matches(n) {
+    if (filter === 'doing') return n.status === 'doing';
+    if (filter === 'done') return n.status === 'done';
+    if (filter === 'withmulti') {
+      const ls = linksOf(n.id);
+      return ls.some(l => nodesOfSession(l.sessionId).length > 1);
+    }
+    return true;
+  }
+  function matchesSearch(n) {
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return n.title.toLowerCase().includes(q) || (n.body || '').toLowerCase().includes(q);
+  }
+
+  // 判断某节点或其后代是否命中（用于保留祖先路径）
+  function subtreeMatches(n) {
+    if ((matches(n) && matchesSearch(n))) return true;
+    return descendantsOf(n.id, map).some(d => {
+      const dn = nodeById(d);
+      return dn && matches(dn) && matchesSearch(dn);
+    });
+  }
+
+  const visible = new Set();
+  const rendered = new Set();   // 已完整展开过的节点，保证多父节点只展开一次
+  const collect = n => {
+    if (subtreeMatches(n)) {
+      visible.add(n.id);
+      (map[n.id] || []).forEach(c => { const cn = nodeById(c); if (cn) collect(cn); });
+    }
+  };
+  roots.forEach(collect);
+  state.nodes.filter(n => parentsOf(n.id).length > 0).forEach(n => { if (subtreeMatches(n)) collect(n); });
+
+  function renderNode(n, depth, isAlias) {
+    if (!visible.has(n.id)) return;
+
+    const hasKids = (map[n.id] || []).length > 0;
+    const kids = (map[n.id] || []).map(nodeById).filter(Boolean);
+
+    // 节点行
+    const row = document.createElement('div');
+    row.className = 'row depth-' + Math.min(depth, 3) + (selected && selected.type === 'node' && selected.id === n.id ? ' selected' : '');
+    row.style.paddingLeft = (16 + depth * 19) + 'px';
+    row.dataset.node = n.id;
+
+    const prog = nodeProgress(n.id);
+    const ls = linksOf(n.id);
+    const multiParents = parentsOf(n.id);
+    const searHidden = filter !== 'all' && !matches(n) ? 'opacity:.45;' : '';
+
+    row.innerHTML = `
+      <span class="twisty ${hasKids ? 'has-children' : ''} ${n.collapsed ? 'collapsed' : ''}">${hasKids ? '▼' : ''}</span>
+      <span class="dot ${n.status}"></span>
+      <span class="label ${n.status === 'done' ? 'done-txt' : ''}" style="${searHidden}">${esc(n.title)}</span>
+      ${isAlias ? `<span class="tb alt">↗ 别名 · 父 ${esc(nodeById(n.parentId)?.title || '')}</span>` : ''}
+      ${multiParents.length > 1 && !isAlias ? `<span class="tb alt">↗ 多父</span>` : ''}
+      ${prog.total ? `<span class="progress-mini"><span class="bar"><i style="width:${prog.total ? (prog.done / prog.total * 100) : 0}%"></i></span>${prog.done}/${prog.total}</span>` : ''}
+      ${ls.length ? `<span class="tb sess">${ls.length} 会话</span>` : ''}
+      <span class="acts">
+        <button data-act="addchild" title="添加子节点">＋</button>
+        <button data-act="edit" title="编辑">✎</button>
+        <button data-act="del" title="删除">🗑</button>
+      </span>
+    `;
+    row.onclick = e => {
+      if (e.target.closest('.twisty')) return;
+      if (e.target.closest('.acts')) return;
+      selectNode(n.id);
+    };
+    row.querySelector('.twisty').onclick = e => {
+      e.stopPropagation();
+      if (!hasKids) return;
+      n.collapsed = !n.collapsed;
+      renderTree();
+    };
+    row.querySelectorAll('.acts button').forEach(b => {
+      b.onclick = e => {
+        e.stopPropagation();
+        const act = b.dataset.act;
+        if (act === 'addchild') addChild(n.id);
+        else if (act === 'edit') selectNode(n.id);
+        else if (act === 'del') delNode(n.id);
+      };
+    });
+    container.appendChild(row);
+
+    // 会话条目（嵌在节点下）
+    if (!n.collapsed) {
+      const sessIndent = 16 + (depth + 1) * 19;
+
+      ls.forEach(l => {
+        const others = state.links.filter(x => x.sessionId === l.sessionId && x.nodeId !== n.id);
+        const srow = document.createElement('div');
+        srow.className = 'sess-row' + (selected && selected.type === 'session' && selected.id === l.id ? ' selected' : '');
+        srow.style.paddingLeft = sessIndent + 'px';
+        srow.innerHTML = `
+          <span class="sess-icon">💬</span>
+          <span class="slabel ${l.status === 'done' ? 'done-txt' : ''}">${esc(l.title)}</span>
+          <select class="status-sel">
+            <option value="todo" ${l.status === 'todo' ? 'selected' : ''}>待开始</option>
+            <option value="doing" ${l.status === 'doing' ? 'selected' : ''}>进行中</option>
+            <option value="done" ${l.status === 'done' ? 'selected' : ''}>已完成</option>
+            <option value="archived" ${l.status === 'archived' ? 'selected' : ''}>归档</option>
+          </select>
+          ${others.length ? `<span class="also" title="点击跳转">↗ 也在 ${others.map(o => esc(nodeById(o.nodeId)?.title || '')).join('、')}</span>` : ''}
+          <span class="sacts"><button data-act="unlink" title="解除绑定">✕</button></span>
+        `;
+        srow.onclick = e => {
+          if (e.target.tagName === 'SELECT' || e.target.closest('.sacts')) return;
+          if (e.target.classList.contains('also')) {
+            const target = others[0];
+            selectNode(target.nodeId);
+            const el = document.querySelector(`.row[data-node="${target.nodeId}"]`);
+            if (el) el.scrollIntoView({ block:'center', behavior:'smooth' });
+            return;
+          }
+          selectSession(l.id);
+        };
+        srow.querySelector('.status-sel').onchange = e => {
+          e.stopPropagation();
+          l.status = e.target.value;
+          renderTree();
+          if (selected) refreshSide();
+        };
+        srow.querySelector('[data-act="unlink"]').onclick = e => {
+          e.stopPropagation();
+          state.links = state.links.filter(x => x.id !== l.id);
+          renderTree(); refreshSide();
+        };
+        container.appendChild(srow);
+      });
+    }
+
+    // 子节点
+    if (!n.collapsed) {
+      kids.forEach(k => {
+        if (rendered.has(k.id)) {
+          // 已经完整展开过（多父节点）→ 这里只放一条别名行
+          const al = document.createElement('div');
+          al.className = 'row';
+          al.style.paddingLeft = (16 + (depth + 1) * 19) + 'px';
+          al.innerHTML = `<span class="twisty"></span>
+            <span class="dot ${k.status}"></span>
+            <span class="label">${esc(k.title)}</span>
+            <span class="tb alt" title="多父节点，点击跳转到首次出现的位置">↗ 已在上面展开 · 点击跳转</span>`;
+          al.onclick = () => {
+            selectNode(k.id);
+            const tgt = document.querySelector(`.row[data-node="${k.id}"]`);
+            if (tgt) tgt.scrollIntoView({ block:'center', behavior:'smooth' });
+          };
+          container.appendChild(al);
+          return;
+        }
+        renderNode(k, depth + 1, false);
+      });
+    }
+  }
+
+  // 记录已完整展开的节点，避免多父节点重复递归
+  roots.forEach(r => {
+    if (rendered.has(r.id)) return;
+    rendered.add(r.id);
+    renderNode(r, 0, false);
+  });
+
+  if (!container.children.length) {
+    container.innerHTML = '<div class="empty-hint" style="padding:20px 16px">没有匹配的节点</div>';
+  }
+  updateStat();
+}
+
+// ==================== 渲染：会话反查 ====================
+function renderReverse(container) {
+  const sessMap = {};
+  state.links.forEach(l => { (sessMap[l.sessionId] ||= []).push(l); });
+
+  const ids = Object.keys(sessMap);
+  if (!ids.length) {
+    container.innerHTML = '<div class="empty-hint" style="padding:20px 16px">还没有会话被关联</div>';
+  }
+
+  ids.forEach(sid => {
+    const ls = sessMap[sid];
+    const title = ls[0].title;
+    const multi = ls.length > 1;
+
+    const item = document.createElement('div');
+    item.className = 'rev-item';
+    item.style.padding = '0 16px';
+    item.innerHTML = `
+      <div class="rev-sess">
+        <span class="sess-icon">💬</span>
+        <span style="font-size:12.5px;flex:1">${esc(title)}</span>
+        ${multi ? `<span class="tb alt">↗ 挂 ${ls.length} 个节点</span>` : '<span class="tb">1 个节点</span>'}
+      </div>
+      <div class="rev-nodes">
+        ${ls.map(l => {
+          const n = nodeById(l.nodeId);
+          return `<div class="rev-node" data-node="${l.nodeId}">
+            <span class="arr">↳</span>${esc(n ? n.title : l.nodeId)}
+            <span class="tb" style="margin-left:auto">${l.status === 'done' ? '已完成' : l.status === 'doing' ? '进行中' : l.status === 'todo' ? '待开始' : '归档'}</span>
+          </div>`;
+        }).join('')}
+      </div>
+    `;
+    item.querySelectorAll('.rev-node').forEach(el => {
+      el.onclick = () => { mode = 'tree'; renderTree(); selectNode(el.dataset.node); };
+    });
+    item.querySelector('.rev-sess').onclick = () => { mode = 'tree'; renderTree(); selectSession(ls[0].id); };
+    container.appendChild(item);
+  });
+  updateStat();
+}
+
+// ==================== 侧栏 ====================
+function selectNode(id) {
+  selected = { type:'node', id };
+  renderTree(); refreshSide();
+}
+function selectSession(linkId) {
+  selected = { type:'session', id:linkId };
+  renderTree(); refreshSide();
+}
+
+function refreshSide() {
+  if (!selected) { $('side').classList.add('hidden'); return; }
+  $('side').classList.remove('hidden');
+
+  if (selected.type === 'node') {
+    const n = nodeById(selected.id);
+    if (!n) return;
+    const ls = linksOf(n.id);
+    const ps = parentsOf(n.id);
+    const prog = nodeProgress(n.id);
+
+    $('sideTitle').textContent = n.title;
+    $('sideSub').textContent = `${ps.length > 1 ? `${ps.length} 个父节点 · ` : ''}${ls.length} 个会话 · ${prog.done}/${prog.total} 完成`;
+
+    const opts = sessionLib.map(s => `<option value="${s.id}">${esc(s.title)}</option>`).join('');
+
+    $('sideBody').innerHTML = `
+      <div class="sec-title">内容</div>
+      <div class="field"><label>标题</label><input id="fTitle" value="${esc(n.title)}"></div>
+      <div class="field"><label>正文</label><textarea id="fBody">${esc(n.body || '')}</textarea></div>
+      <div class="field"><label>节点状态</label>
+        <select id="fStatus">
+          <option value="open" ${n.status==='open'?'selected':''}>未开始</option>
+          <option value="doing" ${n.status==='doing'?'selected':''}>进行中</option>
+          <option value="done" ${n.status==='done'?'selected':''}>已完成</option>
+          <option value="blocked" ${n.status==='blocked'?'selected':''}>阻塞</option>
+        </select>
+      </div>
+
+      <div class="sec-title">父节点（${ps.length}）</div>
+      <div class="parents-list">
+        ${ps.length ? ps.map(pid => {
+          const p = nodeById(pid);
+          return `<span class="parent-chip" data-parent="${pid}">${esc(p ? p.title : pid)}</span>`;
+        }).join('') : '<span class="empty-hint">根节点</span>'}
+      </div>
+      ${ps.length > 1 ? '<div class="note">此节点有多个父节点，会在每个父节点下各出现一次。</div>' : ''}
+
+      <div class="sec-title">关联会话（${ls.length}）</div>
+      ${ls.length ? ls.map(l => {
+        const others = state.links.filter(x => x.sessionId === l.sessionId && x.nodeId !== n.id);
+        return `<div class="linkrow">
+          <div class="info">
+            <div class="sn">${esc(l.title)}</div>
+            <div class="sm">${others.length ? `↗ 也挂在：${others.map(o => esc(nodeById(o.nodeId)?.title || '')).join('、')}` : '仅此节点'}</div>
+          </div>
+          <select data-lk="${l.id}">
+            <option value="todo" ${l.status==='todo'?'selected':''}>待开始</option>
+            <option value="doing" ${l.status==='doing'?'selected':''}>进行中</option>
+            <option value="done" ${l.status==='done'?'selected':''}>已完成</option>
+            <option value="archived" ${l.status==='archived'?'selected':''}>归档</option>
+          </select>
+          <span class="del" data-del="${l.id}">×</span>
+        </div>`;
+      }).join('') : '<div class="empty-hint">还没有关联会话</div>'}
+
+      <div class="field" style="margin-top:10px">
+        <label>关联已有会话</label>
+        <div style="display:flex;gap:6px">
+          <select id="pickS" style="flex:1">${opts}</select>
+          <button class="btn" id="doLink">关联</button>
+        </div>
+      </div>
+      <div class="note">同一会话可关联多个节点，不会复制会话本身。</div>
+    `;
+
+    $('fTitle').oninput = e => { n.title = e.target.value; renderTree(); };
+    $('fBody').oninput = e => { n.body = e.target.value; };
+    $('fStatus').onchange = e => { n.status = e.target.value; renderTree(); refreshSide(); };
+    $('sideBody').querySelectorAll('.parent-chip').forEach(c => {
+      c.onclick = () => selectNode(c.dataset.parent);
+    });
+    $('sideBody').querySelectorAll('select[data-lk]').forEach(s => {
+      s.onchange = e => {
+        const l = state.links.find(x => x.id === s.dataset.lk);
+        if (l) { l.status = e.target.value; renderTree(); refreshSide(); }
+      };
+    });
+    $('sideBody').querySelectorAll('[data-del]').forEach(d => {
+      d.onclick = () => {
+        state.links = state.links.filter(x => x.id !== d.dataset.del);
+        renderTree(); refreshSide();
+      };
+    });
+    $('doLink').onclick = () => {
+      const sid = $('pickS').value;
+      const s = sessionLib.find(x => x.id === sid);
+      if (!s) return;
+      if (ls.some(l => l.sessionId === sid)) return;
+      state.links.push({ id:'l' + Date.now(), nodeId:n.id, sessionId:sid, title:s.title, status:'todo' });
+      renderTree(); refreshSide();
+    };
+
+  } else {
+    // 会话详情
+    const l = state.links.find(x => x.id === selected.id);
+    if (!l) { $('side').classList.add('hidden'); return; }
+    const ownerNodes = state.links.filter(x => x.sessionId === l.sessionId).map(x => x.nodeId);
+
+    $('sideTitle').textContent = l.title;
+    $('sideSub').textContent = `会话 · 关联 ${ownerNodes.length} 个节点`;
+
+    $('sideBody').innerHTML = `
+      <div class="sec-title">状态</div>
+      <div class="field">
+        <select id="sStatus">
+          <option value="todo" ${l.status==='todo'?'selected':''}>待开始</option>
+          <option value="doing" ${l.status==='doing'?'selected':''}>进行中</option>
+          <option value="done" ${l.status==='done'?'selected':''}>已完成</option>
+          <option value="archived" ${l.status==='archived'?'selected':''}>归档</option>
+        </select>
+      </div>
+      <div class="sec-title">所属节点（${ownerNodes.length}）</div>
+      ${ownerNodes.map(nid => {
+        const ln = state.links.find(x => x.sessionId === l.sessionId && x.nodeId === nid);
+        const n = nodeById(nid);
+        return `<div class="linkrow" style="cursor:pointer" data-go="${nid}">
+          <div class="info"><div class="sn">${esc(n ? n.title : nid)}</div>
+          <div class="sm">此处状态：${ln.status === 'done' ? '已完成' : ln.status === 'doing' ? '进行中' : ln.status === 'todo' ? '待开始' : '归档'}</div></div>
+        </div>`;
+      }).join('')}
+      <div class="note">同一会话在不同节点下可以有不同的状态标记。</div>
+    `;
+    $('sStatus').onchange = e => { l.status = e.target.value; renderTree(); refreshSide(); };
+    $('sideBody').querySelectorAll('[data-go]').forEach(el => {
+      el.onclick = () => selectNode(el.dataset.go);
+    });
+  }
+}
+
+// ==================== 操作 ====================
+function addChild(parentId) {
+  const id = 'n' + Date.now();
+  state.nodes.push({ id, parentId, title:'新节点', body:'', status:'open', collapsed:false });
+  const p = nodeById(parentId);
+  if (p) p.collapsed = false;
+  renderTree();
+  selectNode(id);
+  setTimeout(() => { const t = $('fTitle'); if (t) { t.focus(); t.select(); } }, 0);
+}
+
+function delNode(id) {
+  const map = allParentMap();
+  const kids = descendantsOf(id, map);
+  if (!confirm(`删除「${nodeById(id)?.title}」及其 ${kids.length} 个子节点？\n关联的会话不会被删除。`)) return;
+  const remove = new Set([id, ...kids]);
+  state.nodes = state.nodes.filter(n => !remove.has(n.id));
+  state.extraParents = state.extraParents.filter(e => !remove.has(e.nodeId) && !remove.has(e.parentId));
+  state.links = state.links.filter(l => !remove.has(l.nodeId));
+  if (selected && selected.type === 'node' && remove.has(selected.id)) selected = null;
+  renderTree(); refreshSide();
+}
+
+$('btnAdd').onclick = () => {
+  const id = 'n' + Date.now();
+  state.nodes.push({ id, parentId:null, title:'新节点', body:'', status:'open', collapsed:false });
+  renderTree(); selectNode(id);
+  setTimeout(() => { const t = $('fTitle'); if (t) { t.focus(); t.select(); } }, 0);
+};
+
+$('btnTree').onclick = () => { mode = 'tree'; $('btnTree').classList.add('active'); $('btnReverse').classList.remove('active'); renderTree(); };
+$('btnReverse').onclick = () => { mode = 'reverse'; $('btnReverse').classList.add('active'); $('btnTree').classList.remove('active'); renderTree(); };
+
+$('btnExpand').onclick = () => { state.nodes.forEach(n => n.collapsed = false); renderTree(); };
+$('btnCollapse').onclick = () => { state.nodes.forEach(n => n.collapsed = true); renderTree(); };
+
+$('search').oninput = e => { search = e.target.value.trim(); renderTree(); };
+
+document.querySelectorAll('.chip').forEach(c => {
+  c.onclick = () => {
+    document.querySelectorAll('.chip').forEach(x => x.classList.remove('active'));
+    c.classList.add('active');
+    filter = c.dataset.filter;
+    renderTree();
+  };
+});
+
+function updateStat() {
+  const nc = state.nodes.length;
+  const multiNodes = state.nodes.filter(n => parentsOf(n.id).length > 1).length;
+  const multiSess = new Set(state.links.map(l => l.sessionId).filter(sid =>
+    state.links.filter(l => l.sessionId === sid).length > 1)).size;
+  $('stat').textContent = `${nc} 节点 · ${state.links.length} 会话绑定 · ${multiNodes} 多父节点 · ${multiSess} 多挂会话`;
+}
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { selected = null; renderTree(); refreshSide(); }
+});
+
+// ==================== 启动 ====================
+renderTree();
+</script>
+</body>
+</html>

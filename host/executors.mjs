@@ -1,0 +1,262 @@
+/**
+ * Executor attachments: the sessions (or people) hanging off a task.
+ *
+ * A session is an executor, never a node. Attaching one writes an `executors`
+ * row plus an `attach` event; it never creates, renames, copies, or interrupts
+ * the session. One session may hang off several tasks; `(taskId, sessionId)`
+ * is unique.
+ */
+import { ApiError, newId, needString } from './util.mjs';
+
+/** Longest label kept from a session title; users edit it freely afterwards. */
+const LABEL_FROM_TITLE = 24;
+
+/**
+ * A mount label derived from a session title: first sentence, clipped.
+ * @param {string} title - the session's own title.
+ * @returns {string} a short label, or '' when there is nothing usable.
+ */
+function labelFromTitle(title) {
+  const cleaned = String(title ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const head = cleaned.split(/[。！？.!?]/)[0].trim() || cleaned;
+  return head.length > LABEL_FROM_TITLE ? `${head.slice(0, LABEL_FROM_TITLE)}…` : head;
+}
+
+/** Session states a mount can carry, mirroring the record vocabulary. */
+const STATES = new Set(['running', 'waiting', 'failed', 'idle']);
+
+export class ExecutorService {
+
+  /**
+   * @param {import('./service.mjs').GoalGraphService} service - the graph service (tables, events).
+   * @param {object} options - injected Host capabilities, all read at call time.
+   * @param {() => Promise<any[]>} options.listSessions - session summaries from the Host.
+   * @param {() => any[]} options.listWorkspaces - workspaces from the registry.
+   * @param {(ids: string[]) => Promise<Map<string, string>>} options.titlesFor - session id → title.
+   */
+  constructor(service, { listSessions, listWorkspaces, titlesFor }) {
+    this.service = service;
+    this.listSessions = listSessions;
+    this.listWorkspaces = listWorkspaces;
+    this.titlesFor = titlesFor ?? (async () => new Map());
+  }
+
+  get executors() { return this.service.executors; }
+
+  /** Every executor of one task. */
+  ofTask(taskId) {
+    const out = [];
+    for (const [, executor] of this.executors.entries()) {
+      if (executor.taskId === taskId) out.push(executor);
+    }
+    return out.sort((left, right) => left.createdAt - right.createdAt);
+  }
+
+  /**
+   * First mount of one session, when the session is mounted somewhere.
+   * @param {string} sessionId - DSH session id.
+   * @returns {object|undefined} the executor row.
+   */
+  ofSession(sessionId) {
+    for (const [, executor] of this.executors.entries()) {
+      if (executor.sessionId === sessionId) return executor;
+    }
+    return undefined;
+  }
+
+  /**
+   * Attach one session (or a human) to a task.
+   * @param {string} taskId - task.
+   * @param {{sessionId?: string, kind?: 'session'|'human', label?: string, intent?: string,
+   *   state?: string, personId?: string|null, note?: string}} input - mount request.
+   * @returns {Promise<object>} the executor row.
+   */
+  async attach(taskId, input) {
+    const task = this.service.requireTask(taskId);
+    const kind = input?.kind === 'human' ? 'human' : 'session';
+    const sessionId = kind === 'session' ? needString(input, 'sessionId') : null;
+    if (kind === 'session') {
+      for (const [, executor] of this.executors.entries()) {
+        if (executor.taskId === taskId && executor.sessionId === sessionId) {
+          throw new ApiError('duplicate', '这个会话已经挂在这件事上');
+        }
+      }
+    }
+    const state = STATES.has(input?.state) ? input.state : 'idle';
+    const at = this.service.now();
+    const summary = kind === 'session' ? await this.summarize(sessionId) : null;
+    const record = {
+      id: newId(),
+      taskId,
+      kind,
+      sessionId,
+      personId: kind === 'human' ? (input.personId ?? null) : null,
+      label: (input?.label ?? '').trim() || labelFromTitle(summary?.title) || sessionId || '未命名',
+      intent: (input?.intent ?? '').trim(),
+      state,
+      note: input?.note ?? '',
+      orphaned: kind === 'session' ? !summary?.exists : false,
+      lastActiveAt: summary?.updatedAt ?? null,
+      createdAt: at,
+      updatedAt: at,
+    };
+    await this.executors.put(record.id, record);
+    await this.service.appendEvent(taskId, 'attach', {
+      actor: 'human',
+      at,
+      refId: record.id,
+      text: `挂上「${record.label}」`,
+    });
+    void task;
+    return record;
+  }
+
+  /**
+   * Change one mount's label, intent, note, or state.
+   * @param {string} executorId - executor row id.
+   * @param {{label?: string, intent?: string, note?: string, state?: string}} input - fields.
+   * @returns {Promise<object>} the updated row.
+   */
+  async update(executorId, input) {
+    const current = this.executors.get(executorId);
+    if (!current) throw new ApiError('not-found', '执行者不存在');
+    const next = { ...current, updatedAt: this.service.now() };
+    if (input?.label !== undefined) next.label = String(input.label);
+    if (input?.intent !== undefined) next.intent = String(input.intent);
+    if (input?.note !== undefined) next.note = String(input.note);
+    if (input?.state !== undefined) {
+      if (!STATES.has(input.state)) throw new ApiError('invalid', '未知执行者状态');
+      next.state = input.state;
+    }
+    await this.executors.put(executorId, next);
+    return next;
+  }
+
+  /**
+   * Detach one mount. The session itself is untouched.
+   * @param {string} executorId - executor row id.
+   * @returns {Promise<{deleted: boolean}>} whether the row existed.
+   */
+  async detach(executorId) {
+    const current = this.executors.get(executorId);
+    if (!current) throw new ApiError('not-found', '执行者不存在');
+    await this.executors.delete(executorId);
+    await this.service.appendEvent(current.taskId, 'detach', {
+      actor: 'human',
+      refId: executorId,
+      text: `摘下「${current.label}」`,
+    });
+    return { deleted: true };
+  }
+
+  /**
+   * One session's title and activity. The Host session list carries no title,
+   * so the title comes from the log-backed title read.
+   * @param {string} sessionId - session.
+   * @returns {Promise<{exists: boolean, title?: string, updatedAt?: number}>} the summary.
+   */
+  async summarize(sessionId) {
+    try {
+      const sessions = await this.listSessions();
+      const found = sessions.find((session) => session.sessionId === sessionId);
+      const title = (await this.titlesFor([sessionId])).get(sessionId) ?? '';
+      if (!found) return { exists: false, title };
+      return { exists: true, title, updatedAt: found.updatedAt };
+    } catch {
+      return { exists: true };
+    }
+  }
+
+  /**
+   * Sessions a person may mount, each with what the picker needs to be usable.
+   *
+   * Subagent sessions (DSH `origin: 'subagent'`, or any row carrying a parent)
+   * are **left out**: they are the anonymous "未命名会话" noise — a subagent is a
+   * tool call of a session, not an executor. A mounted subagent is not offered
+   * either; detaching is the only thing to do with it.
+   *
+   * Rows carry `displayTitle` (DSH's own human label: durable title, else the
+   * workspace basename, else the id) so nothing shows up as a bare uuid, and the
+   * result is ordered newest activity first.
+   * @param {string} [taskId] - task whose attachments are marked.
+   * @returns {Promise<Array<object>>} picker rows, plus the workspace list.
+   */
+  async workspaceSessions(taskId) {
+    let sessions = [];
+    let workspaces = [];
+    try {
+      sessions = await this.listSessions();
+      workspaces = this.listWorkspaces() ?? [];
+    } catch (error) {
+      throw new ApiError('sessions-unavailable', `读不到会话列表：${error?.message ?? error}`);
+    }
+    const attached = new Set();
+    for (const [, executor] of this.executors.entries()) {
+      if (executor.sessionId && (!taskId || executor.taskId === taskId)) attached.add(executor.sessionId);
+    }
+    const titles = await this.titlesFor(sessions.map((session) => session.sessionId));
+    /** Workspace list for the filter: id, title and path, newest first is the page's job. */
+    const workspaceList = workspaces.map((workspace) => ({
+      id: workspace.id,
+      title: workspace.title || String(workspace.path ?? '').split(/[\\/]/).filter(Boolean).at(-1) || workspace.id,
+      path: workspace.path ?? '',
+    }));
+    const byPath = new Map(workspaceList.map((workspace) => [workspace.path, workspace]));
+    /**
+     * The workspace a cwd belongs to: an exact match, else the deepest registered
+     * path that is a parent of it (a session opened in a subdirectory). A cwd
+     * outside every workspace keeps its own path as the label.
+     */
+    const workspaceOf = (cwd) => {
+      if (!cwd) return undefined;
+      const exact = byPath.get(cwd);
+      if (exact) return exact;
+      let best;
+      for (const workspace of workspaceList) {
+        if (!workspace.path) continue;
+        if (cwd === workspace.path || cwd.startsWith(`${workspace.path}/`)) {
+          if (!best || workspace.path.length > best.path.length) best = workspace;
+        }
+      }
+      return best;
+    };
+    /** A cwd that belongs to no workspace, shortened to its last two segments. */
+    const shortPath = (cwd) => {
+      if (!cwd) return '';
+      const parts = String(cwd).split(/[\\/]/).filter(Boolean);
+      if (parts.length <= 2) return `/${parts.join('/')}`;
+      return `…/${parts.slice(-2).join('/')}`;
+    };
+    const rows = sessions
+      // A subagent session is never a mount: a parent id or the DSH origin says so.
+      .filter((session) => !session.parentId && session.origin !== 'subagent')
+      .map((session) => {
+        const title = titles.get(session.sessionId) ?? session.title ?? '';
+        const cwd = session.cwd ?? '';
+        const workspace = workspaceOf(cwd);
+        return {
+          sessionId: session.sessionId,
+          // DSH's own label (never a bare uuid), then our folded title.
+          title: title || session.displayTitle || '',
+          displayTitle: session.displayTitle ?? '',
+          running: session.running,
+          blank: session.blank,
+          updatedAt: session.updatedAt,
+          cwd: cwd || null,
+          workspaceId: workspace?.id ?? null,
+          // A workspace title when the cwd belongs to one (a parent directory
+          // counts: cwd /home/zzz under workspace /home/zzz/gg-workspace is NOT a
+          // member, but /home/zzz/gg-workspace/sub is). A cwd outside every
+          // workspace is labelled with its own shortened path, tagged so the UI
+          // can say "不在工作区里" instead of pretending it belongs somewhere.
+          workspace: workspace?.title || shortPath(cwd),
+          outsideWorkspaces: !workspace,
+          workspacePath: cwd || '',
+          attachedHere: attached.has(session.sessionId),
+        };
+      })
+      .sort((left, right) => right.updatedAt - left.updatedAt);
+    return { sessions: rows, workspaces: workspaceList };
+  }
+}

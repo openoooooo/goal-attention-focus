@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Main line",
+    "description": "Goal graphs, task tree, dependencies and session executors.",
+    "detail": "docs/DETAIL.md"
+  }
+}

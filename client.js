@@ -1,0 +1,2804 @@
+/**
+ * dsh-goal-graph — browser half.
+ *
+ * The whole body runs inside the module factory: loading this script only
+ * registers the factory. A bundle that threw at load time is reported by the
+ * module system as "loaded without registering".
+ */
+window.__ModuleLoader__.load({
+  id: '@local/dsh-goal-graph',
+  factory(require) {
+    /** @type {any} */
+    let React;
+    /** @type {(type: any, props?: any, ...children: any[]) => any} */
+    let h;
+
+    React = require('react');
+    h = React.createElement;
+    /** Live client services captured by `apply`. */
+    const services = { uiWorkspace: null, layout: null };
+
+    const PAGE_KEY = 'goal-graph';
+    const API = 'goal-graph/api';
+
+    // ---------------------------------------------------------------------------
+    // API client
+    // ---------------------------------------------------------------------------
+
+    /**
+     * One JSON call against the host half.
+     * @param {string} path - API path after `/goal-graph/api`.
+     * @param {string} [method] - HTTP method.
+     * @param {any} [body] - JSON body.
+     * @returns {Promise<any>} the `data` field.
+     */
+    async function call(path, method = 'GET', body) {
+      const response = await fetch(new URL(`${API}${path}`, document.baseURI), {
+        method,
+        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const json = await response.json().catch(() => null);
+      if (!response.ok || !json?.ok) {
+        const error = new Error(json?.message || `HTTP ${response.status}`);
+        error.code = json?.error ?? 'http';
+        error.details = json;
+        throw error;
+      }
+      return json.data;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Small view helpers
+    // ---------------------------------------------------------------------------
+
+    const STATUS_LABEL = { todo: '未开始', doing: '进行中', done: '已完成', dropped: '已关闭' };
+    const RANK_LABEL = { 1: '主要', 2: '次要', 3: '其次' };
+    const GROUP_LABEL = { waiting: '等你', running: '在跑', idle: '空闲' };
+    const EXEC_STATE_LABEL = { running: '在跑', waiting: '等你', failed: '失败', idle: '空闲' };
+    /** Why a row is offered in the candidate block (HANDOFF §5.1: every candidate says why). */
+    const CAND_WHY = { carry: '昨天没做完', unlocked: '刚解锁', stale: '3 天没推' };
+    const EVENT_LABEL = {
+      created: '建立', status: '状态', close: '关闭', attach: '挂载', detach: '摘下', delegate: '委托',
+      log: '记一笔', answer: '回答', accept: '接受', reject: '打回', receipt: '回执', park: '暂停',
+      unpark: '恢复', focus_add: '加入今天', note: '备注',
+    };
+    /** Today's view modes. `null` means no graph is open. */
+    const TABS = [
+      { id: 'today', label: '今日', icon: 'today' },
+      { id: 'tree', label: '结构树', icon: 'tree' },
+      { id: 'deps', label: '依赖', icon: 'graph' },
+      { id: 'inbox', label: '收集箱', icon: 'inbox' },
+    ];
+
+    /** `HH:MM` of one instant, for the timeline (day is printed separately). */
+    const fmtClock = (at) => {
+      if (!at) return '';
+      const d = new Date(typeof at === 'number' ? at : `${at}T00:00:00`);
+      if (Number.isNaN(d.getTime())) return '';
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    };
+
+    const fmtTime = (at) => {
+      if (!at) return '';
+      const diff = Date.now() - at;
+      if (diff < 60_000) return '刚刚';
+      if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+      if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+      return `${Math.floor(diff / 86_400_000)} 天前`;
+    };
+
+    /**
+     * Sibling order of one parent.
+     * @param {any[]} tasks - every task of the graph.
+     * @param {string|null} parentId - parent, null for roots.
+     * @returns {any[]} children sorted by sortKey.
+     */
+    function childrenOf(tasks, parentId) {
+      return tasks
+        .filter((task) => task.parentId === parentId)
+        .sort((left, right) => (left.sortKey < right.sortKey ? -1 : left.sortKey > right.sortKey ? 1 : 0));
+    }
+
+    /**
+     * Leaf progress of a subtree: done leaves over countable leaves.
+     * @param {any[]} tasks - every task of the graph.
+     * @param {string} id - subtree root.
+     * @returns {{done: number, total: number}} leaf counters.
+     */
+    function progressOf(tasks, id) {
+      const kids = childrenOf(tasks, id);
+      if (kids.length === 0) {
+        const self = tasks.find((task) => task.id === id);
+        return { done: self?.status === 'done' ? 1 : 0, total: self?.status === 'dropped' ? 0 : 1 };
+      }
+      return kids.reduce((sum, kid) => {
+        const part = progressOf(tasks, kid.id);
+        return { done: sum.done + part.done, total: sum.total + part.total };
+      }, { done: 0, total: 0 });
+    }
+
+    /** Path text for a task: graph / parent / task. */
+    function pathText(graph, tasks, task) {
+      if (!task) return '';
+      const chain = [];
+      let cursor = task.parentId;
+      const guard = new Set([task.id]);
+      while (cursor && !guard.has(cursor)) {
+        guard.add(cursor);
+        const parent = tasks.find((candidate) => candidate.id === cursor);
+        if (!parent) break;
+        chain.unshift(parent.title);
+        cursor = parent.parentId;
+      }
+      return [graph?.name, ...chain, task.title].filter(Boolean).join(' / ');
+    }
+
+    /**
+     * Whether a task is blocked: it waits on a `depends` upstream that is not done.
+     * @param {any[]} links - graph links.
+     * @param {any[]} tasks - graph tasks.
+     * @param {string} id - task id.
+     * @returns {boolean} blocked.
+     */
+    function isBlocked(links, tasks, id) {
+      return links.some((link) => link.kind === 'depends' && link.fromTaskId === id
+        && tasks.some((candidate) => candidate.id === link.toTaskId && candidate.status !== 'done'));
+    }
+
+    /**
+     * The nearest parked ancestor of a task (or the task itself), with how long
+     * the branch has been paused.
+     * @param {any[]} tasks - every task the page holds (graph + inbox + today).
+     * @param {string} id - task id.
+     * @returns {{task: any, days: number}|undefined} park info.
+     */
+    function parkedAncestor(tasks, id) {
+      const chain = [tasks.find((task) => task.id === id)];
+      let cursor = chain[0]?.parentId;
+      const guard = new Set([id]);
+      while (cursor && !guard.has(cursor)) {
+        guard.add(cursor);
+        const parent = tasks.find((candidate) => candidate.id === cursor);
+        if (!parent) break;
+        chain.push(parent);
+        cursor = parent.parentId;
+      }
+      const parked = chain.reverse().find((task) => task?.parkedAt);
+      return parked ? { task: parked, days: Math.max(1, Math.round((Date.now() - parked.parkedAt) / 86_400_000)) } : undefined;
+    }
+
+    /** Tasks that live in today but are not done: candidates for the picker. */
+    function pickableTasks(tasks) {
+      return tasks
+        .filter((task) => task.status !== 'done' && task.status !== 'dropped' && !parkedAncestor(tasks, task.id))
+        .sort((left, right) => (left.updatedAt < right.updatedAt ? 1 : -1));
+    }
+
+    /**
+     * The latest unjudged receipt of a task, derived exactly as the host does:
+     * the newest `receipt` event newer than `reviewedAt`. The drawer needs it to
+     * render 判断; the board already carries the events, so no second read.
+     * @param {any} task - the task.
+     * @param {any[]} taskEvents - that task's events, any order.
+     * @returns {any} the receipt event, or null.
+     */
+    function pendingReceipt(task, taskEvents) {
+      if (!task || !Array.isArray(taskEvents)) return null;
+      const reviewedAt = task.reviewedAt ?? 0;
+      let newest = null;
+      for (const event of taskEvents) {
+        if (event.kind !== 'receipt' || event.at <= reviewedAt) continue;
+        if (!newest || event.at > newest.at) newest = event;
+      }
+      return newest;
+    }
+
+    /**
+     * Today's candidates (HANDOFF §5.1): the rows the page offers with a reason.
+     * Only three kinds, only tasks that can actually be worked on today, and
+     * never something already in today — the list is a suggestion, the person
+     * presses ＋.
+     * @param {any[]} tasks - every open task the page holds.
+     * @param {any[]} links - the graph's links, for 刚解锁.
+     * @param {{rows: any[], yesterday: string[]}} today - today's rows and yesterday's task ids.
+     * @returns {Array<{task: any, why: string}>} candidates, in that order.
+     */
+    function candidatesOf(tasks, links, today) {
+      const inToday = new Set(today.rows.map((row) => row.taskId));
+      const yesterday = new Set(today.yesterday ?? []);
+      const seen = new Set();
+      const out = [];
+      const add = (task, why) => {
+        if (!task || seen.has(task.id) || inToday.has(task.id)) return;
+        if (task.status === 'done' || task.status === 'dropped') return;
+        if (parkedAncestor(tasks, task.id)) return;
+        seen.add(task.id);
+        out.push({ task, why });
+      };
+      // 昨天没做完: carried over, still open.
+      for (const task of tasks) if (yesterday.has(task.id)) add(task, 'carry');
+      // 刚解锁: every upstream is done and this one has never been pushed.
+      for (const task of tasks) {
+        if (task.status !== 'todo') continue;
+        const upstream = links.filter((link) => link.kind === 'depends' && link.fromTaskId === task.id);
+        const unlocked = upstream.length > 0 && upstream.every((link) => {
+          const target = tasks.find((candidate) => candidate.id === link.toTaskId);
+          return !target || target.status === 'done';
+        });
+        if (unlocked && !(task.touchDays > 0)) add(task, 'unlocked');
+      }
+      // 3 天没推: started, not touched for three days.
+      for (const task of tasks) {
+        if (task.status !== 'doing') continue;
+        const last = task.lastTouchedAt ?? task.updatedAt;
+        if (Date.now() - last > 3 * 86_400_000) add(task, 'stale');
+      }
+      return out;
+    }
+
+    // ---------------------------------------------------------------------------
+    // Styles (theme tokens only; every class is prefixed gg-)
+    // ---------------------------------------------------------------------------
+
+    const CSS = `
+    /* ---- shell ---------------------------------------------------------- */
+    .gg-page{height:100%;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-13);-webkit-font-smoothing:antialiased}
+    .gg-page *{box-sizing:border-box}
+    .gg-bar{display:flex;align-items:center;gap:12px;height:56px;flex:none;padding:0 20px;border-bottom:1px solid var(--dsw-alias-border-l2);min-width:0;background:var(--dsw-alias-bg-base)}
+    .gg-brand{display:flex;align-items:center;gap:8px;flex:none;margin-right:4px;color:var(--dsw-alias-label-primary)}
+    .gg-brand svg{color:var(--dsw-alias-state-business-primary)}
+    .gg-title{font:var(--dsw-font-s-strong-14);margin:0;white-space:nowrap;letter-spacing:.01em}
+    .gg-tabs{display:flex;gap:4px;align-items:center;flex:none;padding:3px;border-radius:12px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1)}
+    .gg-tab{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 12px;border-radius:9px;border:1px solid transparent;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;white-space:nowrap;transition:background .15s,color .15s}
+    .gg-tab:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-tab[aria-selected="true"]{background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary);font-weight:500;box-shadow:var(--dsw-shadow-lv1)}
+    .gg-tab .gg-ico{color:currentColor;opacity:.8}
+    .gg-count{display:inline-block;min-width:16px;height:16px;padding:0 5px;border-radius:8px;background:var(--dsw-alias-bg-layer-3);font-size:0;line-height:16px;font-variant-numeric:tabular-nums}
+    .gg-tab .gg-count::after{content:attr(data-count);font-size:10px;color:var(--dsw-alias-label-secondary)}
+    .gg-tab[aria-selected="true"] .gg-count{background:var(--dsw-alias-state-business-tertiary)}
+    .gg-tab[aria-selected="true"] .gg-count::after{color:var(--dsw-alias-state-business-primary)}
+    .gg-bar-sessions .gg-count{font-size:10px;color:var(--dsw-alias-label-secondary);text-align:center}
+    /* Graph picker: one chip for the open graph, the rest behind a menu. */
+    .gg-graphs{position:relative;flex:none}
+    .gg-graphs-btn{display:inline-flex;align-items:center;gap:6px;max-width:280px;height:30px;padding:0 10px;border-radius:9px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer}
+    .gg-graphs-btn:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-graphs-btn[aria-expanded="true"]{border-color:var(--dsw-alias-border-l4);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}
+    .gg-graphs-btn .gg-cur{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary);font-weight:500}
+    .gg-menu.collapsed{display:none}
+    .gg-menu{position:absolute;left:0;top:calc(100% + 6px);z-index:40;min-width:240px;max-width:360px;max-height:60vh;overflow:auto;padding:6px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-overlay);box-shadow:var(--dsw-elevation-prominent)}
+    .gg-menu-h{display:flex;align-items:center;gap:6px;padding:6px 8px 4px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    /* The graph list keeps role=tab for keyboard/ARIA; the painted chip style wins. */
+    .gg-graph-tabs{display:flex;flex-direction:column;gap:2px;overflow:visible}
+    .gg-graph-tab{display:flex;align-items:center;gap:8px;width:100%;height:32px;padding:0 8px;border-radius:8px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;white-space:nowrap;text-align:left}
+    .gg-graph-tab:hover{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-graph-tab[aria-current="true"]{color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-2);font-weight:500}
+    .gg-graph-tab .gg-gn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .gg-graph-tab .gg-gm{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+    .gg-graph-tab .gg-gm:empty::after{content:attr(data-time)}
+    .gg-newgraph{display:flex;gap:6px;align-items:center;flex:none}
+    .gg-newgraph .gg-input{width:148px;height:30px;background:transparent;border-color:var(--dsw-alias-border-l2)}
+    .gg-newgraph .gg-input{flex:1}
+    .gg-spacer{flex:1}
+    /* ---- controls ------------------------------------------------------- */
+    .gg-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 12px;border-radius:9px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-button-elevated-fill);color:var(--dsw-alias-label-primary);font:inherit;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s,box-shadow .15s}
+    .gg-btn:hover{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l4)}
+    .gg-btn:active{background:var(--dsw-alias-interactive-bg-active)}
+    .gg-btn:disabled{opacity:.45;cursor:default}
+    .gg-btn:disabled:hover{background:var(--dsw-alias-button-elevated-fill);border-color:var(--dsw-alias-border-l3)}
+    .gg-btn.primary{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-on-color);border-color:transparent;font-weight:500;box-shadow:var(--dsw-shadow-lv1)}
+    .gg-btn.primary:hover{background:var(--dsw-alias-button-primary-hover)}
+    .gg-btn.primary:disabled:hover{background:var(--dsw-alias-button-primary-fill)}
+    .gg-btn.tiny{height:26px;padding:0 9px;font-size:12px;border-radius:8px}
+    .gg-btn.ghost{border-color:transparent;background:transparent;color:var(--dsw-alias-label-secondary)}
+    .gg-btn.ghost:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);border-color:transparent}
+    .gg-btn.danger:hover{color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-interactive-bg-hover-danger)}
+    .gg-btn.block{width:100%}
+    .gg-ico{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;vertical-align:-3px}
+    .gg-ico.sm{width:14px;height:14px}
+    .gg-input{height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;min-width:0;box-sizing:border-box}
+    .gg-input:hover{border-color:var(--dsw-alias-border-l4)}
+    .gg-input::placeholder{color:var(--dsw-alias-label-tertiary)}
+    .gg-input:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
+    textarea.gg-input{height:auto;padding:8px 10px;min-height:64px;resize:vertical;line-height:1.5}
+    :where(.gg-btn,.gg-tab,.gg-row,.gg-srow,.gg-dep-node,.gg-day-main,.gg-cand-add):focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:1px}
+    /* ---- layout --------------------------------------------------------- */
+    .gg-body{display:flex;flex:1;min-height:0}
+    .gg-main{flex:1;min-width:0;overflow:auto;padding:20px 28px 40px;display:flex;flex-direction:column}
+    .gg-main>*{flex:none}
+    .gg-side{width:360px;flex:none;border-left:1px solid var(--dsw-alias-border-l2);overflow:auto;padding:16px 16px 32px;background:var(--dsw-alias-bg-base)}
+    .gg-side.empty{color:var(--dsw-alias-label-tertiary)}
+    .gg-shell{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+    .gg-head{display:flex;align-items:flex-end;gap:10px;margin:0 0 18px;min-width:0}
+    .gg-head .gg-h2{font:var(--dsw-font-m-18);letter-spacing:-.01em}
+    .gg-head .gg-sub{color:var(--dsw-alias-label-tertiary);font-size:12px;padding-bottom:2px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-h2{margin:0;font:var(--dsw-font-s-strong-14);color:var(--dsw-alias-label-primary)}
+    .gg-sec{display:flex;align-items:center;gap:8px;margin:0 0 10px;color:var(--dsw-alias-label-secondary);font-size:12px}
+    .gg-dim{color:var(--dsw-alias-label-tertiary)}
+    .gg-error{display:flex;align-items:center;gap:10px;margin:12px 28px 0;padding:10px 14px;border-radius:10px;font-size:12px;color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-state-error-secondary);border:1px solid var(--dsw-alias-state-error-primary)}
+    .gg-error .gg-btn{margin-left:auto;flex:none}
+    /* ---- status --------------------------------------------------------- */
+    .gg-dot{width:8px;height:8px;border-radius:50%;flex:none;display:inline-block}
+    .gg-dot.todo{border:1.5px solid var(--dsw-alias-label-tertiary);background:transparent}
+    .gg-dot.doing{background:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 3px var(--dsw-alias-state-business-tertiary)}
+    .gg-dot.done{background:var(--dsw-alias-state-success-primary)}
+    .gg-dot.dropped{background:var(--dsw-alias-border-l4)}
+    .gg-tag{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:0 7px;height:20px;line-height:18px;border-radius:20px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);white-space:nowrap;background:var(--dsw-alias-bg-base)}
+    .gg-tag.rank{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:var(--dsw-alias-state-business-tertiary);font-weight:500}
+    .gg-tag.warn{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
+    .gg-tag.lock{color:var(--dsw-alias-label-tertiary);border-style:dashed}
+    .gg-tag .gg-ico{width:12px;height:12px}
+    /* ---- empty states & tips ------------------------------------------- */
+    .gg-empty{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;padding:48px 24px;border-radius:var(--dsw-radius-lg);border:1px dashed var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
+    .gg-empty .gg-ei{display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-tertiary);box-shadow:var(--dsw-shadow-lv1)}
+    .gg-empty .gg-et{font:var(--dsw-font-s-strong-14);color:var(--dsw-alias-label-primary)}
+    .gg-empty .gg-ed{font-size:12px;color:var(--dsw-alias-label-tertiary);max-width:420px;line-height:1.6}
+    .gg-empty .gg-ea{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:4px}
+    .gg-empty.compact{padding:22px 16px;gap:6px}
+    .gg-tip{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;border-radius:12px;font-size:12px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);border:1px solid var(--dsw-alias-border-l1)}
+    .gg-tip b{color:var(--dsw-alias-label-primary);font-weight:600}
+    .gg-tip .gg-ico{color:var(--dsw-alias-state-warn-primary)}
+    .gg-tip.warn{background:var(--dsw-alias-state-warn-secondary);color:var(--dsw-alias-state-warn-label);border:1px solid var(--dsw-alias-state-warn-tertiary)}
+    .gg-tip.warn b{color:inherit}
+    .gg-tip .gg-btn{margin-left:auto;flex:none}
+    /* ---- cards ---------------------------------------------------------- */
+    .gg-card{border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);padding:12px 14px;margin-bottom:10px}
+    .gg-side .gg-card{border-color:transparent;border-left:2px solid transparent;padding:10px 0 10px 12px;margin:0;border-radius:0}
+    .gg-side .gg-card+.gg-card{border-top:1px solid var(--dsw-alias-border-l1)}
+    .gg-side .gg-card{border-left-color:var(--dsw-alias-border-l2)}
+    .gg-card h3{margin:0 0 8px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary);text-transform:none}
+    .gg-kv{display:flex;gap:8px;align-items:center;margin:4px 0;color:var(--dsw-alias-label-secondary);flex-wrap:wrap;line-height:1.6}
+    .gg-kv b{color:var(--dsw-alias-label-primary);font-weight:500}
+    .gg-exec-label{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;font-weight:500;font-size:12px}
+    .gg-exec-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
+    .gg-exec-row:last-of-type{border-bottom:0}
+    .gg-exec-ico{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
+    .gg-exec-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+    .gg-exec-sub{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    /* ---- 今日 ----------------------------------------------------------- */
+    .gg-today{display:flex;flex-direction:column;gap:10px}
+    .gg-today>.gg-sec{margin:2px 2px 0;font-size:11px;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary)}
+    .gg-day-row{display:flex;flex-wrap:wrap;gap:10px 12px;align-items:flex-start;padding:14px 16px 12px;border-radius:var(--dsw-radius-lg);background:var(--dsw-alias-button-elevated-fill);border:1px solid transparent;box-shadow:var(--dsw-shadow-lv1);position:relative;transition:box-shadow .15s,border-color .15s}
+    .gg-day-row:hover{box-shadow:var(--dsw-shadow-lv2)}
+    .gg-day-row:focus-within{outline:none}
+    .gg-day-row.sel{border-color:var(--dsw-alias-border-selected);box-shadow:0 0 0 1px var(--dsw-alias-border-selected),var(--dsw-shadow-lv2)}
+    .gg-day-row.done{opacity:.7}
+    .gg-day-row.locked .gg-day-title{color:var(--dsw-alias-label-secondary)}
+    .gg-idx{display:grid;place-items:center;width:26px;height:26px;flex:none;margin-top:2px;border-radius:50%;background:var(--dsw-alias-bg-layer-3);font-size:12px;font-weight:600;color:var(--dsw-alias-label-secondary);font-variant-numeric:tabular-nums}
+    .gg-day-row.first .gg-idx{background:var(--dsw-alias-button-primary-fill);color:var(--dsw-alias-label-on-color);box-shadow:var(--dsw-shadow-lv1)}
+    .gg-day-main{flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:5px;cursor:pointer;border-radius:6px}
+    .gg-day-title{font-size:14px;font-weight:500;line-height:1.4;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+    .gg-day-path{font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-intent{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--dsw-alias-label-tertiary);margin-top:2px}
+    .gg-intent input{flex:1;height:28px;padding:0 10px;border-radius:8px;border:1px solid transparent;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary);font:inherit;font-size:12px;min-width:0}
+    .gg-intent input:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-intent input:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-1px;background:var(--dsw-alias-bg-base)}
+    .gg-chips{display:flex;flex-wrap:wrap;gap:6px}
+    .gg-chip{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:20px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;cursor:pointer;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;corner-shape:round}
+    .gg-chip:hover{border-color:var(--dsw-alias-border-l4);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-chip .gg-dot{width:6px;height:6px}
+    .gg-day-side{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none;min-width:84px;margin-left:auto}
+    .gg-days{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
+    .gg-week{display:flex;gap:2px}
+    .gg-week i{width:6px;height:10px;border-radius:2px;background:var(--dsw-alias-bg-layer-3);display:block}
+    .gg-week i.on{background:var(--dsw-alias-state-success-primary)}
+    .gg-week i.today{outline:1px solid var(--dsw-alias-state-success-primary);outline-offset:1px}
+    /* Hover-only strip: compact ↑ ↓ 移出. The full action bar below is always on. */
+    .gg-acts{display:flex;gap:2px;margin-left:auto;align-items:center;flex:none;opacity:.45;transition:opacity .15s}
+    .gg-day-row:hover .gg-acts,.gg-day-row:focus-within .gg-acts,.gg-row:hover .gg-acts,.gg-row:focus-within .gg-acts,.gg-acts:focus-within,.gg-acts:hover{opacity:1}
+    .gg-day-acts{display:flex;gap:6px;flex-wrap:wrap;align-items:center;order:5;flex:1 0 100%;margin-top:10px;padding-top:10px;border-top:1px solid var(--dsw-alias-border-l1)}
+    .gg-day-acts .gg-btn{height:26px;padding:0 10px;font-size:12px;background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2)}
+    .gg-day-acts .gg-btn.ghost{background:transparent;border-color:transparent}
+    .gg-day-acts .gg-btn.primary{background:var(--dsw-alias-button-primary-fill);border-color:transparent}
+    .gg-day-log{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding:12px;border-radius:10px;background:var(--dsw-alias-bg-layer-2)}
+    .gg-cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;margin-top:2px}
+    .gg-cand{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-base);font-size:12px;min-width:0;transition:border-color .15s,box-shadow .15s}
+    .gg-cand:hover{border-color:var(--dsw-alias-border-l4);box-shadow:var(--dsw-shadow-lv1)}
+    .gg-cand .gg-why{flex:none;font-size:11px;padding:0 7px;height:20px;line-height:18px;border-radius:20px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);white-space:nowrap;corner-shape:round}
+    .gg-cand .gg-why.carry{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:var(--dsw-alias-state-business-tertiary)}
+    .gg-cand .gg-why.unlocked{color:var(--dsw-alias-state-success-primary);border-color:currentColor;background:var(--dsw-alias-state-success-secondary)}
+    .gg-cand .gg-why.stale{color:var(--dsw-alias-state-warn-label);border-color:currentColor;background:var(--dsw-alias-state-warn-secondary)}
+    .gg-cand .gg-ct{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary)}
+    .gg-cand .gg-cp{display:none}
+    .gg-cand .gg-btn{flex:none;width:28px;height:28px;padding:0;border-radius:50%;border-color:var(--dsw-alias-border-l2);corner-shape:round}
+    .gg-dayfoot{display:flex;gap:14px;margin-top:14px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    /* ---- 结构树 --------------------------------------------------------- */
+    .gg-tree{border-radius:14px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);padding:6px;overflow:hidden}
+    .gg-row{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;border-radius:8px;cursor:pointer;position:relative}
+    .gg-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-row.sel{background:var(--dsw-alias-bg-multi-select);box-shadow:inset 2px 0 0 var(--dsw-alias-state-business-primary)}
+    .gg-row.dragover-top::before,.gg-row.dragover-bottom::after{content:"";position:absolute;left:8px;right:8px;height:2px;background:var(--dsw-alias-state-business-primary);border-radius:2px;box-shadow:0 0 0 2px var(--dsw-alias-bg-base);z-index:1}
+    .gg-row.dragover-top::before{top:-1px}
+    .gg-row.dragover-bottom::after{bottom:-1px}
+    .gg-row.dragover-into{background:var(--dsw-alias-state-business-tertiary);box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}
+    .gg-row .gg-caret{display:grid;place-items:center;width:18px;height:18px;flex:none;color:var(--dsw-alias-label-tertiary);font-size:9px;border:0;border-radius:4px;background:transparent;cursor:pointer;padding:0}
+    .gg-row .gg-caret:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-row .gg-name{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;font-weight:500}
+    .gg-row.done .gg-name{color:var(--dsw-alias-label-tertiary);font-weight:400}
+    .gg-row.dropped .gg-name{color:var(--dsw-alias-label-tertiary);text-decoration:line-through;font-weight:400}
+    .gg-row.parked{opacity:.6}
+    .gg-row.parked .gg-name{text-decoration:line-through}
+    .gg-bar-meter{width:56px;height:5px;border-radius:4px;background:var(--dsw-alias-bg-layer-3);overflow:hidden;flex:none}
+    .gg-bar-meter i{display:block;height:100%;background:var(--dsw-alias-state-success-primary);border-radius:4px}
+    .gg-num{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;flex:none;white-space:nowrap}
+    .gg-lock{display:inline-flex;align-items:center;gap:3px;font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+    .gg-exec{display:inline-flex;gap:2px;flex:none}
+    .gg-exec span{width:16px;height:16px;border-radius:5px;font-size:9px;display:grid;place-items:center;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
+    .gg-row .gg-acts .gg-btn{width:26px;height:24px;padding:0;background:var(--dsw-alias-bg-base)}
+    .gg-row .gg-acts .gg-btn.wide{width:auto;padding:0 8px}
+    .gg-tree-foot{display:flex;gap:8px;align-items:center;padding:10px 8px 4px;margin-top:4px;border-top:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-tertiary);font-size:11px}
+    /* ---- 依赖 ----------------------------------------------------------- */
+    .gg-deps-layout{display:grid;grid-template-columns:260px minmax(0,1fr) 300px;gap:20px;align-items:start}
+    .gg-dep-list{display:flex;flex-direction:column;gap:1px;max-height:calc(100vh - 220px);overflow:auto;padding-right:2px}
+    .gg-dep-item{display:flex;align-items:center;gap:8px;width:100%;height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;text-align:left;min-width:0}
+    .gg-dep-item:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-dep-item[aria-current="true"]{background:var(--dsw-alias-bg-multi-select);color:var(--dsw-alias-label-primary);font-weight:500}
+    .gg-dep-item .gg-dn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-dep-item .gg-rank{width:18px;flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;text-align:right}
+    .gg-deps{display:flex;flex-direction:column;gap:8px}
+    .gg-dep-group{display:flex;flex-direction:column;gap:6px}
+    .gg-dep-group>label{font-size:11px;color:var(--dsw-alias-label-tertiary);display:flex;align-items:center;gap:6px}
+    .gg-dep-node{display:flex;gap:10px;align-items:center;padding:10px 12px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);cursor:pointer}
+    .gg-dep-node:hover{border-color:var(--dsw-alias-border-l4);box-shadow:var(--dsw-shadow-lv1)}
+    .gg-dep-node.current{border-color:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 1px var(--dsw-alias-state-business-primary),var(--dsw-shadow-lv1);background:var(--dsw-alias-bg-base)}
+    .gg-dep-node.current .gg-name{font-weight:600;font-size:13px}
+    .gg-dep-node .gg-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-arrow{align-self:center;color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:1;padding-left:14px}
+    .gg-deps-empty{display:flex;flex-direction:column;align-items:center;gap:10px;padding:40px 16px;border-radius:14px;border:1px dashed var(--dsw-alias-border-l3);color:var(--dsw-alias-label-secondary);text-align:center}
+    /* ---- 收集箱 --------------------------------------------------------- */
+    .gg-capture{display:flex;gap:8px;margin-bottom:16px;padding:10px;border-radius:14px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1)}
+    .gg-capture .gg-input{flex:1;height:34px;background:var(--dsw-alias-bg-base)}
+    .gg-inbox-item{display:flex;gap:10px;align-items:center;padding:12px 14px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-base);margin-bottom:8px;transition:box-shadow .15s,border-color .15s}
+    .gg-inbox-item:hover{box-shadow:var(--dsw-shadow-lv1);border-color:var(--dsw-alias-border-l3)}
+    .gg-inbox-item .gg-it{flex:1;min-width:0}
+    .gg-inbox-item .gg-it>div:first-child{font-weight:500}
+    .gg-inbox-item .gg-acts{display:flex;opacity:1}
+    /* ---- drawer --------------------------------------------------------- */
+    .gg-drawer-head{display:flex;align-items:center;gap:4px;margin:-4px -4px 10px;padding:0}
+    .gg-drawer-head .gg-crumb{flex:1;min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
+    .gg-drawer-title{font:var(--dsw-font-s-strong-14);line-height:1.45;margin:0 0 4px;word-break:break-word}
+    .gg-drawer-meta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    .gg-split{display:flex;gap:6px;align-items:center;margin:2px 0 0;padding:6px;border-radius:10px;background:var(--dsw-alias-bg-layer-2)}
+    .gg-split .gg-spacer{flex:1}
+    /* ---- session bar ---------------------------------------------------- */
+    .gg-bar-sessions{width:300px;flex:none;border-left:1px solid var(--dsw-alias-border-l2);overflow:auto;padding:16px;background:var(--dsw-alias-bg-base);display:flex;flex-direction:column;gap:14px}
+    .gg-bar-h{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:0}
+    .gg-bar-h .gg-h2{font-size:13px}
+    .gg-bar-cal{padding:12px;border-radius:12px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+    .gg-group{margin:0}
+    .gg-group h4{margin:0 0 4px;padding:0 8px;font-size:11px;font-weight:500;color:var(--dsw-alias-label-tertiary);letter-spacing:.04em}
+    .gg-srow{display:flex;gap:8px;align-items:center;padding:8px;border-radius:10px;cursor:pointer;border:1px solid transparent}
+    .gg-srow:hover{background:var(--dsw-alias-interactive-bg-hover);border-color:var(--dsw-alias-border-l1)}
+    .gg-srow .gg-sm{flex:1;min-width:0}
+    .gg-srow .gg-l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;font-weight:500}
+    .gg-srow .gg-t{font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    /* ---- footer (only while no drawer is open) -------------------------- */
+    .gg-foot{flex:none;display:flex;gap:6px;align-items:center;padding:8px 20px;border-top:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:12px;background:var(--dsw-alias-bg-base)}
+    /* ---- modals --------------------------------------------------------- */
+    .gg-modal-mask{position:fixed;inset:0;background:var(--dsw-alias-bg-mask-2);display:grid;place-items:center;z-index:60;backdrop-filter:var(--dsw-mask-blur)}
+    .gg-modal{width:580px;max-width:94vw;max-height:86vh;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2);border-radius:16px;padding:22px 24px 20px;box-shadow:var(--dsw-elevation-prominent)}
+    .gg-modal h2{margin:0 0 16px;font:var(--dsw-font-m-18);display:flex;align-items:center;gap:8px}
+    .gg-modal .gg-scroll{overflow:auto;min-height:0}
+    .gg-field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12px;color:var(--dsw-alias-label-secondary)}
+    .gg-footer{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l2)}
+    .gg-timeline{list-style:none;margin:0;padding:0}
+    .gg-timeline li{padding:7px 0;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-secondary);display:flex;gap:10px;font-size:12px}
+    .gg-timeline li:last-child{border-bottom:0}
+    .gg-timeline time{flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;padding-top:1px}
+    .gg-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:14px;background:var(--dsw-alias-toast-bg);color:var(--dsw-alias-toast-label);padding:10px 16px;border-radius:12px;font-size:12px;z-index:70;box-shadow:var(--dsw-shadow-lv3);animation:gg-rise .18s ease-out}
+    .gg-toast button{border:0;background:transparent;color:var(--dsw-alias-toast-action);font:inherit;font-weight:600;cursor:pointer;padding:2px 4px;border-radius:6px}
+    .gg-toast button:hover{background:rgb(255 255 255 / 12%)}
+    @keyframes gg-rise{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}
+    .gg-tabs-row{display:flex;gap:4px;margin-bottom:12px;flex-wrap:wrap}
+    .gg-inbox-item .gg-tag{flex:none}
+    @media (max-width:1440px){.gg-deps-layout{grid-template-columns:220px minmax(0,1fr) 280px}.gg-side{width:340px}.gg-bar-sessions{width:272px}}
+    @media (max-width:1240px){.gg-deps-layout{grid-template-columns:minmax(0,1fr)}.gg-dep-list{max-height:none;flex-direction:row;flex-wrap:wrap}.gg-deps-side{display:grid;grid-template-columns:1fr 1fr;gap:10px}.gg-day-acts .gg-btn .lbl{display:none}}
+    `;
+    /**
+     * Inject the page stylesheet once per module materialization.
+     * @returns {() => void} cleanup that removes the element.
+     */
+    function installStyles() {
+      const element = document.createElement('style');
+      element.dataset.goalGraph = 'page';
+      element.textContent = CSS;
+      document.head.append(element);
+      return () => element.remove();
+    }
+
+    // ---------------------------------------------------------------------------
+    // Components
+    // ---------------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------------
+    // Attach requests (session row menu → page)
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Latest 加入任务… request and the React subscribers listening for it. A session
+     * row menu writes here BEFORE opening 主线; the page consumes it as soon as it
+     * sees `current` change — on mount or while already on screen.
+     * @type {{current: any, listeners: Set<() => void>}}
+     */
+    const attachStore = { current: null, listeners: new Set() };
+
+    /** Wake every reader (the page re-renders and consumes the request). */
+    function notifyAttach() {
+      for (const listener of [...attachStore.listeners]) {
+        try {
+          listener();
+        } catch {
+          /* one bad subscriber must not block the rest */
+        }
+      }
+    }
+
+    /**
+     * Publish one attach request.
+     * @param {string} sessionId - session the user asked about.
+     * @param {string} title - row display title, may be empty.
+     * @returns {void}
+     */
+    function requestAttach(sessionId, title) {
+      attachStore.current = { sessionId, title: title || '', at: Date.now() };
+      notifyAttach();
+    }
+
+    /**
+     * Take the current request exactly once, so neither a remount nor the next
+     * render can replay it. A request only leaves the store once the page has a
+     * graph to answer it with; before that it stays and every later read offers it
+     * again (a fresh mount often receives it a tick too early).
+     * @param {(request: any) => boolean} [ready] - can the caller answer it now?
+     * @returns {any} the request taken, or null.
+     */
+    function takeAttachRequest(ready) {
+      const request = attachStore.current;
+      if (!request) return null;
+      if (ready && !ready(request)) return null;
+      attachStore.current = null;
+      return request;
+    }
+
+    /** Current request, for `useSyncExternalStore` (identity changes per request). */
+    function attachRequestSnapshot() {
+      return attachStore.current;
+    }
+
+    /**
+     * Subscribe to attach requests (stable identity, for `useSyncExternalStore`).
+     * @param {() => void} listener - React's re-render callback.
+     * @returns {() => void} unsubscribe.
+     */
+    function attachChange(listener) {
+      attachStore.listeners.add(listener);
+      return () => {
+        attachStore.listeners.delete(listener);
+      };
+    }
+
+    /**
+     * Open 主线. The request is already published, so the page answers it even
+     * when the layout refuses the switch (a `main` key that is not registered yet
+     * throws; `retainMainPanels` also clears a selection made in the same tick).
+     * @returns {boolean} true when the layout accepted the panel switch.
+     */
+    function openPage() {
+      try {
+        services.layout?.selectPanel?.(PAGE_KEY);
+        return Boolean(services.layout?.selectPanel);
+      } catch {
+        return false;
+      }
+    }
+
+    function PanelIcon({ size = 16 }) {
+      return h('svg', {
+        width: size, height: size, viewBox: '0 0 24 24', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', 'aria-hidden': true,
+      },
+      h('circle', { cx: 12, cy: 5, r: 2.2 }),
+      h('circle', { cx: 5.5, cy: 18, r: 2.2 }),
+      h('circle', { cx: 18.5, cy: 18, r: 2.2 }),
+      h('path', { d: 'M12 7.2v4.3M12 11.5 6.6 16M12 11.5l5.4 4.5' }),
+      );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Icons: one 24×24 stroke set, 16px on screen. Every icon is decorative
+    // (`aria-hidden`); the button that carries it keeps its text as its name.
+    // ---------------------------------------------------------------------------
+
+    const ICON_PATHS = {
+      plus: 'M12 5v14M5 12h14',
+      up: 'M12 19V5M6 11l6-6 6 6',
+      down: 'M12 5v14M6 13l6 6 6-6',
+      close: 'M6 6l12 12M18 6L6 18',
+      chevronDown: 'M6 9l6 6 6-6',
+      chevronRight: 'M9 6l6 6-6 6',
+      check: 'M5 12.5l4.5 4.5L19 7',
+      play: 'M7 5.5v13l11-6.5z',
+      pause: 'M9 5v14M15 5v14',
+      lock: 'M6.5 10.5h11v9h-11zM8.5 10.5V8a3.5 3.5 0 017 0v2.5',
+      link: 'M10 14a4 4 0 005.7 0l2.6-2.6a4 4 0 00-5.7-5.7L11 7.2M14 10a4 4 0 00-5.7 0l-2.6 2.6a4 4 0 005.7 5.7l1.6-1.5',
+      message: 'M4.5 5.5h15v10h-9l-4.5 3.5v-3.5h-1.5z',
+      note: 'M6 4.5h8.5L19 9v10.5H6zM14 4.5V9h4.5',
+      today: 'M5 7h14v13H5zM8 4v4M16 4v4M5 11h14M9 15l1.5 1.5L14 13',
+      tree: 'M12 4v4M12 8H7v4M12 8h5v4M5 12v4M10 12v4',
+      graph: 'M6 7a2 2 0 104 0 2 2 0 00-4 0zM14 17a2 2 0 104 0 2 2 0 00-4 0zM10 7h4a2 2 0 012 2v6',
+      inbox: 'M4.5 13l2-7h11l2 7v6.5h-15zM4.5 13h4l1 2h5l1-2h4',
+      refresh: 'M19 12a7 7 0 11-2-4.9M19 4v4h-4',
+      spark: 'M12 4l1.6 4.4L18 10l-4.4 1.6L12 16l-1.6-4.4L6 10l4.4-1.6z',
+      route: 'M5 18V8a3 3 0 013-3h5M13 2.5L15.5 5 13 7.5M19 6v10a3 3 0 01-3 3h-5M11 21.5L8.5 19 11 16.5',
+      cornerDown: 'M5 6v6a3 3 0 003 3h10M15 12l3 3-3 3',
+      grip: 'M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01',
+      external: 'M14 5h5v5M19 5l-7 7M17 13v6H5V7h6',
+      undo: 'M9 7L4.5 11.5 9 16M4.5 11.5H14a5 5 0 010 10h-3',
+    };
+
+    /**
+     * One icon from the shared set.
+     * @param {{name: keyof typeof ICON_PATHS, small?: boolean}} props - icon name; `small` = 14px.
+     * @returns {any} the svg.
+     */
+    function Icon({ name, small }) {
+      return h('svg', { className: `gg-ico${small ? ' sm' : ''}`, viewBox: '0 0 24 24', 'aria-hidden': 'true', focusable: 'false' },
+        h('path', { d: ICON_PATHS[name] ?? ICON_PATHS.spark }));
+    }
+
+    /**
+     * A button that always renders its icon and (unless `iconOnly`) its label.
+     * @param {{icon?: keyof typeof ICON_PATHS, children?: any, variant?: 'tiny'|'ghost'|'primary', iconOnly?: boolean, className?: string, [key: string]: any}} props - button props.
+     * @returns {any} the button.
+     */
+    function Btn({ icon, variant, iconOnly, className, children, ...rest }) {
+      const kinds = ['gg-btn', variant ?? '', iconOnly ? 'icon-only' : '', className ?? ''].filter(Boolean).join(' ');
+      return h('button', { type: 'button', className: kinds, ...rest },
+        icon ? h(Icon, { name: icon }) : null,
+        iconOnly ? null : h('span', { className: 'lbl' }, children));
+    }
+
+    /**
+     * An empty state that tells the user what to do next instead of one grey line.
+     * @param {{icon?: keyof typeof ICON_PATHS, title: string, hint?: string, children?: any, compact?: boolean}} props - copy and actions.
+     * @returns {any} the block.
+     */
+    function EmptyState({ icon, title, hint, children, compact }) {
+      return h('div', { className: `gg-empty${compact ? ' compact' : ''}` },
+        icon ? h('span', { className: 'gg-ei' }, h(Icon, { name: icon })) : null,
+        h('div', { className: 'gg-et' }, title),
+        hint ? h('div', { className: 'gg-ed' }, hint) : null,
+        children ? h('div', { className: 'gg-ea' }, children) : null);
+    }
+
+    /** A small 12-week push strip: filled cells are days the task moved. */
+    function WeekStrip({ days }) {
+      const cells = [];
+      const count = Math.min(12, days.length);
+      for (let index = 0; index < count; index += 1) {
+        cells.push(h('i', { key: index, className: index === count - 1 ? 'today on' : 'on' }));
+      }
+      for (let index = count; index < 12; index += 1) cells.push(h('i', { key: index }));
+      return h('span', { className: 'gg-week', title: days.length ? `已推：${days.join(' / ')}` : '还没推过' }, cells);
+    }
+
+    /**
+     * 今日：一个有序列表。第 1 件「主要」、第 2 件「次要」。
+     *
+     * Every row carries the five actions HANDOFF §3.1 asks for, and they are
+     * reachable from the keyboard: the row body is a real button, the strip shows
+     * on hover *and* on focus-within, and the whole set is also listed inside the
+     * row (`.gg-day-acts`) so it wraps instead of squeezing the title.
+     */
+    function TodayView({
+      rows, tasks, links, executors, candidates, selected, onOpen, onMove, onRemove, onIntent, onIntentCommit,
+      onOpenSession, onDelegate, onLog, onPick, logFor, onCancelLog, onSavedLog,
+      onCreateTask, onGoInbox, yesterdayCount,
+    }) {
+      /** One today row: identity + 推到 on the left, 已推 on the right, a full action bar. */
+      const dayRow = (row, index) => {
+        const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
+        if (!task) return null;
+        const mine = executors.filter((executor) => executor.taskId === task.id);
+        const blocked = isBlocked(links, tasks, task.id);
+        const rank = RANK_LABEL[row.order];
+        const logging = logFor === task.id;
+        const running = mine.some((executor) => executor.state === 'running');
+        const waiting = mine.some((executor) => executor.state === 'waiting');
+        return h('div', {
+          key: row.id,
+          role: 'listitem',
+          'data-testid': 'gg-day-row',
+          className: `gg-day-row ${row.order === 1 ? 'first' : ''} ${row.state === 'done' ? 'done' : ''} ${blocked ? 'locked' : ''} ${task.id === selected ? 'sel' : ''}`,
+        },
+        h('span', { className: 'gg-idx', title: `第 ${row.order} 件` }, String(row.order)),
+        h('div', {
+          className: 'gg-day-main', role: 'button', tabIndex: 0,
+          onClick: () => onOpen(task.id),
+          onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onOpen(task.id); } },
+          title: '打开这件事',
+        },
+        h('div', { className: 'gg-day-title' },
+          h('span', { className: `gg-dot ${task.status}` }),
+          h('span', null, task.title),
+          rank ? h('span', { className: 'gg-tag rank' }, rank) : null,
+          blocked ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
+          running ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'play', small: true }), '在跑') : null,
+          waiting ? h('span', { className: 'gg-tag warn' }, '等你') : null),
+        h('div', { className: 'gg-day-path' }, pathText(null, tasks, task)),
+        h('div', { className: 'gg-intent' }, h(Icon, { name: 'route', small: true }),
+          h('input', {
+            value: row.intent, placeholder: '推到：今天要推到哪一步', 'aria-label': '推到哪',
+            onChange: (event) => onIntent(task.id, event.target.value),
+            // Clicking away (the natural gesture) flushes the debounced write
+            // immediately; there is no separate "save" to forget.
+            onBlur: () => onIntentCommit(task.id),
+            onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
+          })),
+        mine.length ? h('div', { className: 'gg-chips' }, mine.map((executor) => h('button', {
+          key: executor.id, type: 'button', className: 'gg-chip',
+          title: `${executor.label} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`,
+          onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
+        },
+        h('span', { className: `gg-dot ${executor.state === 'running' ? 'doing' : executor.state === 'waiting' ? 'todo' : 'done'}` }),
+        h(Icon, { name: 'message', small: true }),
+        `${executor.label || '会话'} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`))) : null,
+        logging ? h(DayLogForm, { task, onCancel: onCancelLog, onSaved: onSavedLog, onSubmit: (entry) => onLog(task.id, entry) }) : null),
+        h('div', { className: 'gg-day-side' },
+          task.touchDays ? h('span', { className: 'gg-days' }, `已推 ${task.touchDays} 天`) : h('span', { className: 'gg-days' }, '还没推过'),
+          task.touchDays ? h(WeekStrip, { days: Array.from({ length: Math.min(12, task.touchDays) }, (_, cell) => `第 ${cell + 1} 天`) }) : null,
+          // Compact ↑↓ on hover; the full set is always visible in the bar below.
+          h('span', { className: 'gg-acts' },
+            h(Btn, { icon: 'up', variant: 'ghost', iconOnly: true, title: '上移一位', 'aria-label': '上移一位', disabled: index === 0,
+              onClick: (event) => { event.stopPropagation(); onMove(task.id, row.order - 1); } }),
+            h(Btn, { icon: 'down', variant: 'ghost', iconOnly: true, title: '下移一位', 'aria-label': '下移一位', disabled: index === rows.length - 1,
+              onClick: (event) => { event.stopPropagation(); onMove(task.id, row.order + 1); } }))),
+        // Every action, always visible: hover-only actions were the main reason the
+        // page felt hard to operate (a touch user could never reach them).
+        h('div', { className: 'gg-day-acts' },
+          h(Btn, { icon: 'play', variant: 'primary', 'data-act': 'day-delegate',
+            onClick: (event) => { event.stopPropagation(); onDelegate(task); } }, '开新会话'),
+          h(Btn, { icon: 'note', 'data-act': 'day-log',
+            onClick: (event) => { event.stopPropagation(); onLog(task.id); } }, '记一笔'),
+          h('span', { style: { flex: 1 } }),
+          // The same five actions as text buttons in the bar (↑ / ↓ in words, like
+          // the tree's rows): the bar is always visible, never just on hover.
+          h(Btn, { icon: 'up', variant: 'ghost', 'data-act': 'day-up', title: '上移一位', disabled: index === 0,
+            onClick: (event) => { event.stopPropagation(); onMove(task.id, row.order - 1); } }, '↑ 上移'),
+          h(Btn, { icon: 'down', variant: 'ghost', 'data-act': 'day-down', title: '下移一位', disabled: index === rows.length - 1,
+            onClick: (event) => { event.stopPropagation(); onMove(task.id, row.order + 1); } }, '↓ 下移'),
+          h(Btn, { icon: 'close', variant: 'ghost danger', 'data-act': 'day-remove', title: '从今天的顺序里拿掉（任务本身还在，可撤销）',
+            onClick: (event) => { event.stopPropagation(); onRemove(task.id); } }, '移出当天')));
+      };
+
+      const body = rows.length === 0
+        ? h(EmptyState, {
+          icon: 'today',
+          title: '今天还没有排',
+          hint: '顺序就是优先级：第 1 件是你今天主要做的事。可以从下面的候选里挑，或先把一件事拆出来。',
+        },
+        h(Btn, { icon: 'plus', variant: 'primary', onClick: onCreateTask }, '拆出今天第一件事'),
+        yesterdayCount
+          ? h(Btn, { icon: 'undo', onClick: () => candidates.filter(({ why }) => why === 'carry').forEach(({ task }) => onPick(task.id)) }, `接回昨天没做完的 ${yesterdayCount} 件`)
+          : null,
+        h(Btn, { icon: 'inbox', variant: 'ghost', onClick: onGoInbox }, '去收集箱看看'))
+        : rows.map((row, index) => dayRow(row, index));
+      return h('div', { className: 'gg-today', role: 'list', 'aria-label': '今天的顺序' },
+        rows.length ? h('div', { className: 'gg-sec' },
+          h('span', null, `今天 ${rows.length} 件`),
+          h('span', { className: 'gg-dim' }, '顺序就是优先级 · ① 主要 ② 次要 ③ 其次'),
+          h('span', { style: { flex: 1 } }),
+          h(Btn, { icon: 'plus', variant: 'ghost', onClick: onCreateTask }, '排一件事')) : null,
+        body,
+        candidates.length ? h('section', { 'data-testid': 'gg-candidates', 'aria-label': '候选' },
+          h('div', { className: 'gg-sec', style: { marginTop: 10 } },
+            h('span', null, `候选 ${candidates.length}`),
+            h('span', { className: 'gg-dim' }, '每条都写着为什么现在提它')),
+          h('div', { className: 'gg-cands' }, candidates.map(({ task, why }) => h('div', { key: task.id, className: 'gg-cand', 'data-testid': 'gg-cand' },
+            h('span', { className: `gg-why ${why}` }, CAND_WHY[why] ?? why),
+            h('span', { className: 'gg-ct', title: pathText(null, tasks, task) }, task.title),
+            h('span', { className: 'gg-cp' }, pathText(null, tasks, task)),
+            h(Btn, { icon: 'plus', variant: 'ghost', iconOnly: true, className: 'gg-cand-add', title: '加进今天',
+              'aria-label': `把「${task.title}」加进今天`,
+              onClick: () => onPick(task.id) }))))) : null);
+    }
+
+    /**
+     * The inline 记一笔 a today row opens: one required sentence, nothing else
+     * (text is required, HANDOFF §6.6; type/minutes were dropped 2026-12-12).
+     */
+    function DayLogForm({ task, onSubmit, onCancel }) {
+      const [text, setText] = React.useState('');
+      const submit = () => {
+        const value = text.trim();
+        if (value) onSubmit({ text: value, logKind: 'think' });
+      };
+      return h('form', {
+        className: 'gg-day-log', 'data-testid': 'gg-day-log',
+        onClick: (event) => event.stopPropagation(),
+        onSubmit: (event) => { event.preventDefault(); submit(); },
+        onKeyDown: (event) => { if (event.key === 'Escape') { event.preventDefault(); onCancel(); } },
+      },
+      h('div', { className: 'gg-sec', style: { margin: 0 } }, h('span', null, `记一笔 · ${task.title}`)),
+      h('textarea', {
+        className: 'gg-input', autoFocus: true, value: text,
+        placeholder: '一句：这步做了什么？空着不能保存。', 'aria-label': '记一笔',
+        onChange: (event) => setText(event.target.value),
+        onKeyDown: (event) => {
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); }
+        },
+      }),
+      h('div', { style: { display: 'flex', gap: 6, justifyContent: 'flex-end' } },
+        h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: onCancel }, '取消'),
+        h('button', { type: 'submit', className: 'gg-btn tiny', disabled: !text.trim() }, '记下')));
+    }
+
+    /** One tree row plus its subtree. */
+    function TreeRow(props) {
+      const {
+        task, depth, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday,
+        onKeyDownCapture, onDragStart, onDragOver, onDrop, dropHint, onMove, siblings, index,
+      } = props;
+      const kids = childrenOf(tasks, task.id);
+      const hasKids = kids.length > 0;
+      const progress = hasKids ? progressOf(tasks, task.id) : null;
+      const pct = progress && progress.total ? Math.round((progress.done / progress.total) * 100) : 0;
+      const blocked = isBlocked(links, tasks, task.id);
+      const mine = executors.filter((executor) => executor.taskId === task.id);
+      const park = parkedAncestor(tasks, task.id);
+      const expanded = hasKids && !task.collapsed && !park;
+      return h(React.Fragment, null,
+        h('div', {
+          className: `gg-row ${task.status} ${selected ? 'sel' : ''} ${park ? 'parked' : ''} ${dropHint ? `dragover-${dropHint}` : ''}`,
+          style: { paddingLeft: 8 + depth * 18 },
+          'data-depth': depth,
+          onClick: () => onSelect(task),
+          role: 'treeitem',
+          tabIndex: 0,
+          draggable: true,
+          'aria-level': depth + 1,
+          'aria-expanded': hasKids ? expanded : undefined,
+          'aria-selected': selected ? 'true' : 'false',
+          onKeyDown: (event) => {
+            if (event.key === 'Enter') onSelect(task);
+            // ↑↓ on the row mirror the row's own buttons (keyboard fallback to dragging).
+            if (event.key === 'ArrowUp' && index > 0) { event.preventDefault(); onMove?.(task, 'up'); }
+            if (event.key === 'ArrowDown' && index < siblings.length - 1) { event.preventDefault(); onMove?.(task, 'down'); }
+            // → / ← open and close the branch without reaching for the caret.
+            if (event.key === 'ArrowRight' && hasKids && !expanded) { event.preventDefault(); onToggle(task); }
+            if (event.key === 'ArrowLeft' && hasKids && expanded) { event.preventDefault(); onToggle(task); }
+          },
+          onDragStart: (event) => {
+            // A drag begun on the row's own button is not a row drag: letting it through
+            // makes the browser drop that button's mousedown, so its click never fires.
+            const grabbed = event.target.closest?.('button');
+            if (grabbed && grabbed !== event.currentTarget) { event.preventDefault(); return; }
+            onDragStart(event, task);
+          },
+          onDragOver: (event) => onDragOver(event, task),
+          onDrop: (event) => onDrop(event, task),
+          onDragEnd: () => onDrop(null, null),
+        },
+        h('button', {
+          type: 'button', className: 'gg-caret', tabIndex: hasKids ? 0 : -1,
+          'aria-label': expanded ? '收起' : '展开',
+          onClick: (event) => { event.stopPropagation(); if (hasKids) onToggle(task); },
+        }, hasKids ? (expanded ? h(Icon, { name: 'chevronDown', small: true }) : h(Icon, { name: 'chevronRight', small: true })) : ''),
+        h('span', { className: `gg-dot ${task.status}`, title: STATUS_LABEL[task.status] }),
+        h('span', { className: 'gg-name' }, task.title),
+        parkedOnly(task, park) ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'pause', small: true }), `${park.days} 天`) : null,
+        blocked ? h('span', { className: 'gg-tag lock', title: '上游未完成', 'data-testid': 'lock' },
+          h(Icon, { name: 'lock', small: true }), '等上游') : null,
+        hasKids
+          ? [h('span', { key: 'bar', className: 'gg-bar-meter', title: `${progress.done}/${progress.total} 个叶子完成` }, h('i', { style: { width: `${pct}%` } })),
+            h('span', { key: 'num', className: 'gg-num' }, `${progress.done}/${progress.total}`)]
+          : null,
+        mine.length ? h('span', { className: 'gg-exec', title: `${mine.length} 个执行者` },
+          mine.slice(0, 3).map((executor) => h('span', { key: executor.id }, executor.kind === 'session' ? '💬' : '👤'))) : null,
+        task.touchDays ? h('span', { className: 'gg-num' }, `${task.touchDays} 天前推过`) : null,
+        h('span', { className: 'gg-acts' },
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '上移一位', 'aria-label': '上移一位', 'data-act': 'move-up',
+            disabled: index === 0, onClick: (event) => { event.stopPropagation(); onMove(task, 'up'); } }, '↑'),
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '下移一位', 'aria-label': '下移一位', 'data-act': 'move-down',
+            disabled: index === siblings.length - 1, onClick: (event) => { event.stopPropagation(); onMove(task, 'down'); } }, '↓'),
+          h('button', { type: 'button', className: 'gg-btn tiny ghost wide', title: '在这件事下面加一件事', 'data-act': 'add-child',
+            onClick: (event) => { event.stopPropagation(); onAddChild(task); } },
+          h(Icon, { name: 'plus', small: true }), h('span', { className: 'lbl' }, '子任务')),
+          // Hover reachable 加入今天: the footer button exists, but a row action is
+          // where a person looks while reading the tree.
+          h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-today', title: '加进今天的顺序',
+            onClick: (event) => { event.stopPropagation(); onAddToday?.(task); } },
+          h(Icon, { name: 'today', small: true }), h('span', { className: 'lbl' }, '加入今天'))),
+        ),
+        expanded ? kids.map((kid, kidIndex) => h(TreeRow, {
+          ...props,
+          key: kid.id, task: kid, depth: depth + 1, selected: selected === kid.id || selected?.id === kid.id,
+          siblings: kids, index: kidIndex,
+        })) : null,
+      );
+    }
+
+    /** Whether the pause badge belongs on this row (the nearest parked task prints it once). */
+    function parkedOnly(task, park) {
+      return Boolean(park) && park.task.id === task.id;
+    }
+
+    /** 结构树 view. */
+    /**
+     * 结构树: the task tree. `onSelect(task)` receives the task object, exactly as
+     * the row buttons (`showMove`, `onMove`, `onAddChild`) expect; the page opens it
+     * and loads its timeline, so the drawer and the marked row always agree.
+     * @param {object} props - see the destructuring below.
+     * @returns {any} the view.
+     */
+    function TreeView({ graph, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday, onMove, onReorder, showMove, dropHint, drag, onCreateGraph, onAddRoot }) {
+      const roots = childrenOf(tasks, null);
+      if (!graph) return h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
+        h(Btn, { icon: 'plus', variant: 'primary', onClick: onCreateGraph }, '新建一张图'));
+      return h('div', { className: 'gg-tree', role: 'tree', 'aria-label': `${graph.name} 结构树` },
+        roots.length === 0 ? h(EmptyState, {
+          icon: 'tree', title: '这张图还没拆开', hint: '先写一个根任务（比如「上线」），再在它下面加可以真正推进的子任务。',
+        }, h(Btn, { icon: 'plus', variant: 'primary', onClick: onAddRoot }, '加一个根任务'))
+          : roots.map((task, index) => h(TreeRow, {
+            key: task.id, task, depth: 0, tasks, links, executors,
+            selected, onSelect, onToggle, onAddChild, onAddToday, onMove, onReorder, showMove,
+            siblings: roots, index,
+            onKeyDownCapture: undefined,
+            onDragStart: drag.start, onDragOver: drag.over, onDrop: drag.drop,
+            dropHint: dropHint?.taskId === task.id ? dropHint.mode : undefined,
+          })),
+      );
+    }
+
+    /**
+     * 依赖 view (HANDOFF §3.3): 上游 → 当前 → 下游 for one task, plus 下一步,
+     * 相关 and this chain's sessions.
+     *
+     * The task list is "today first, then every other open leaf", so the page is
+     * useful before anything is in today — the old version only listed today's
+     * rows and said "今天还没有任务" on day one.
+     */
+    function DepsView({ rows, tasks, links, executors, pick, setPick, onOpen, onAddWave, onAddLink, onCreateTask }) {
+      const open = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
+      const todayIds = rows.map((row) => row.taskId);
+      const usable = open.filter((task) => !parkedAncestor(tasks, task.id));
+      // Today's order leads; the rest are the graph's open leaves (a container
+      // is not a thing to start), then any other open task.
+      const ordered = [
+        ...todayIds.map((id) => usable.find((task) => task.id === id)).filter(Boolean),
+        ...usable.filter((task) => !todayIds.includes(task.id) && !tasks.some((kid) => kid.parentId === task.id)),
+        ...usable.filter((task) => !todayIds.includes(task.id) && tasks.some((kid) => kid.parentId === task.id)),
+      ];
+      const ids = ordered.map((task) => task.id);
+      const currentId = pick && ids.includes(pick) ? pick : ids[0];
+      const task = tasks.find((candidate) => candidate.id === currentId);
+      if (!task) {
+        return h(EmptyState, {
+          icon: 'graph',
+          title: '这张图还没有可排的事',
+          hint: '依赖看的是「谁等谁」。先加一件能推进的事，再给它加上游。',
+        },
+        h(Btn, { icon: 'plus', variant: 'primary', onClick: onCreateTask }, '加一件事'));
+      }
+      const upstream = links.filter((link) => link.kind === 'depends' && link.fromTaskId === task.id)
+        .map((link) => tasks.find((candidate) => candidate.id === link.toTaskId)).filter(Boolean);
+      const downstream = links.filter((link) => link.kind === 'depends' && link.toTaskId === task.id)
+        .map((link) => tasks.find((candidate) => candidate.id === link.fromTaskId)).filter(Boolean);
+      const relates = links.filter((link) => link.kind === 'relates' && (link.fromTaskId === task.id || link.toTaskId === task.id))
+        .map((link) => tasks.find((candidate) => candidate.id === (link.fromTaskId === task.id ? link.toTaskId : link.fromTaskId)))
+        .filter(Boolean);
+      const next = downstream.filter((item) => item.status !== 'done');
+      // 下一波: open tasks nothing unfinished waits on — the ones that can start now.
+      const wave = usable.filter((candidate) => !isBlocked(links, tasks, candidate.id)
+        && !todayIds.includes(candidate.id));
+      const node = (item, current = false) => h('div', {
+        key: item.id, className: `gg-dep-node ${current ? 'current' : ''}`, onClick: () => onOpen(item.id), role: 'button', tabIndex: 0,
+        onKeyDown: (event) => { if (event.key === 'Enter') onOpen(item.id); },
+      },
+      h('span', { className: `gg-dot ${item.status}` }),
+      h('span', { className: 'gg-name', style: { flex: 1, minWidth: 0 } }, item.title),
+      isBlocked(links, tasks, item.id) && !current ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
+      h('span', { className: 'gg-num' }, item.status === 'done' ? '已完成' : STATUS_LABEL[item.status]),
+      h('span', { className: 'gg-num' }, `${executors.filter((executor) => executor.taskId === item.id).length} 会话`));
+      const todayRank = (id) => todayIds.indexOf(id);
+      return h('div', { className: 'gg-deps-layout' },
+        // Left: every task that can be worked on. A list, not a row of chips: the
+        // old chip row wrapped to three lines as soon as a graph had real data.
+        // A plain list of buttons, not a tablist: the page's tablist is the view
+        // switcher, and a second one only made the "selected tab" ambiguous.
+        h('div', { className: 'gg-dep-list', role: 'list', 'aria-label': '选一件事看依赖' },
+          h('div', { className: 'gg-sec', style: { margin: '2px 8px 6px', fontSize: 11, letterSpacing: '.04em', color: 'var(--dsw-alias-label-tertiary)' } },
+            h('span', null, `可推进的 ${ordered.length} 件`)),
+          ordered.map((item) => {
+            const rank = todayRank(item.id);
+            return h('button', {
+              key: item.id, type: 'button', className: 'gg-dep-item',
+              'aria-current': item.id === currentId ? 'true' : undefined,
+              onClick: () => setPick(item.id),
+            },
+            h('span', { className: 'gg-rank' }, rank >= 0 ? String(rank + 1) : ''),
+            h('span', { className: `gg-dot ${item.status}` }),
+            h('span', { className: 'gg-dn', title: pathText(null, tasks, item) }, item.title),
+            isBlocked(links, tasks, item.id) ? h(Icon, { name: 'lock', small: true }) : null);
+          })),
+        // Middle: 上游 → 当前 → 下游 for the chosen task.
+        h('div', { style: { minWidth: 0 } },
+          h('div', { className: 'gg-deps' },
+            h('div', { className: 'gg-dep-group' },
+              h('label', null, h(Icon, { name: 'up', small: true }), `上游 · 先做完这些（${upstream.length}）`),
+              upstream.length ? upstream.map((item) => node(item))
+                : h('div', { className: 'gg-deps-empty', style: { padding: '18px 16px' } },
+                  h('span', null, '没有上游：这件事现在就能开工。'),
+                  h(Btn, { icon: 'plus', variant: 'ghost', onClick: () => onAddLink(task, 'depends') }, '加上游'))),
+            h('div', { className: 'gg-arrow' }, h(Icon, { name: 'cornerDown', small: true })),
+            h('div', { className: 'gg-dep-group' },
+              h('label', null, h(Icon, { name: 'spark', small: true }), todayRank(task.id) >= 0 ? `当前 · 今天的第 ${todayRank(task.id) + 1} 件` : '当前'),
+              node(task, true)),
+            downstream.length ? h('div', { className: 'gg-arrow' }, h(Icon, { name: 'cornerDown', small: true })) : null,
+            downstream.length ? h('div', { className: 'gg-dep-group' },
+              h('label', null, h(Icon, { name: 'down', small: true }), `下游 · 做完这件事再说（${downstream.length}）`),
+              downstream.map((item) => node(item))) : null)),
+        // Right: what this changes — 下一步, 相关, and the chain's sessions.
+        h('div', { className: 'gg-deps-side' },
+          h('div', { className: 'gg-card' },
+            h('h3', null, '下一步'),
+            next.length
+              ? h('div', { className: 'gg-kv' }, h('span', null, '做完它之后：'), h('b', null, next.map((item) => item.title).join(' → ')))
+              : h('div', { className: 'gg-kv gg-dim' }, '做完「这件事」之后没有下游：它可能就是终点。')),
+          wave.length ? h('div', { className: 'gg-card' },
+            h('h3', null, '下一波'),
+            h('div', { className: 'gg-kv' }, h('span', null, `有 ${wave.length} 件不卡在任何人后面，今天还没排。`)),
+            h('div', { className: 'gg-chips', style: { marginBottom: 8 } },
+              wave.slice(0, 4).map((item) => h('span', { key: item.id, className: 'gg-chip', style: { cursor: 'default' } }, item.title))),
+            h(Btn, { icon: 'today', onClick: () => onAddWave(wave.map((item) => item.id)) }, '把这一波加进今天')) : null,
+          h('div', { className: 'gg-card' }, h('h3', null, '相关'),
+            relates.length ? relates.map((item) => h('div', { key: item.id, className: 'gg-kv', style: { cursor: 'pointer' }, onClick: () => onOpen(item.id) },
+              h(Icon, { name: 'link', small: true }), h('span', null, item.title))) : h('span', { className: 'gg-dim' }, '没有相关任务')),
+          h('div', { className: 'gg-card' }, h('h3', null, '这条链上的会话'),
+            (() => {
+              const chain = new Set([task.id, ...upstream.map((item) => item.id), ...downstream.map((item) => item.id)]);
+              const mine = executors.filter((executor) => chain.has(executor.taskId));
+              return mine.length ? mine.map((executor) => h('div', { key: executor.id, className: 'gg-kv' },
+                h('span', { className: 'gg-dot', style: { background: executor.state === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
+                h('b', { className: 'gg-exec-label' }, executor.label), h('span', { className: 'gg-dim' }, EXEC_STATE_LABEL[executor.state] ?? executor.state)))
+                : h('span', { className: 'gg-dim' }, '这条链上还没有会话');
+            })())),
+      );
+    }
+
+    /** 收集箱: one line per captured idea. */
+    function InboxView({ graphTasks, graphs, onSettle, onDelete, onOpenTask }) {
+      if (graphTasks.length === 0) {
+        return h(EmptyState, { icon: 'inbox', title: '收集箱是空的', hint: '想到什么就写一句，不用现在决定它归哪张图。之后在「安置」里再定。' });
+      }
+      return h('div', null,
+        graphTasks.map((task) => h('div', { key: task.id, className: 'gg-inbox-item' },
+          h('span', { className: `gg-dot ${task.status}` }),
+          h('div', { className: 'gg-it', style: { cursor: 'pointer' }, onClick: () => onOpenTask(task.id) },
+            h('div', null, task.title),
+            h('div', { className: 'gg-dim', style: { fontSize: 11 } }, `${fmtTime(task.createdAt)} 记下`)),
+          h('div', { className: 'gg-acts' },
+            h(Btn, { icon: 'tree', onClick: () => onSettle(task) }, '安置'),
+            h(Btn, { icon: 'close', variant: 'ghost danger', onClick: () => onDelete(task) }, '删掉')))));
+    }
+
+    /** 安置弹窗: pick the graph and the parent for one inbox item. */
+    function SettleModal({ task, graphs, parentOf, onCancel, onSubmit }) {
+      const [graphId, setGraphId] = React.useState(graphs[0]?.id ?? '');
+      const [parentId, setParentId] = React.useState('');
+      const parents = parentOf(graphId);
+      React.useEffect(() => { setParentId(''); }, [graphId]);
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '安置',
+          onSubmit: (event) => { event.preventDefault(); if (graphId) onSubmit(graphId, parentId || null); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `把「${task.title}」安置到…`),
+        graphs.length === 0 ? h('p', { className: 'gg-dim' }, '还没有图，先建一张。') : null,
+        h('label', { className: 'gg-field' }, '图',
+          h('select', { className: 'gg-input', value: graphId, autoFocus: true, onChange: (event) => setGraphId(event.target.value) },
+            graphs.map((item) => h('option', { key: item.id, value: item.id }, item.name)))),
+        h('label', { className: 'gg-field' }, '父任务',
+          h('select', { className: 'gg-input', value: parentId, onChange: (event) => setParentId(event.target.value) },
+            h('option', { value: '' }, '（作为图根）'),
+            parents.map((item) => h('option', { key: item.id, value: item.id }, item.title)))),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !graphId }, '安置'))),
+      );
+    }
+
+    /**
+     * The pending receipt of a task, judged with the four actions of HANDOFF §6.3.
+     *
+     * 打回 and 追加指令 both *say something*: the host refuses a reject without
+     * text, so the reason field is part of the action, not an afterthought.
+     */
+    function JudgeActions({ taskId, onJudge }) {
+      const [mode, setMode] = React.useState(null);
+      const [text, setText] = React.useState('');
+      if (mode === 'reject' || mode === 'instruct') {
+        const label = mode === 'reject' ? '打回的原因（它会照着改）' : '追加一句指令（排队给它）';
+        return h('div', { 'data-testid': mode === 'reject' ? 'gg-reject-form' : 'gg-instruct-form' },
+          h('div', { className: 'gg-field' }, label,
+            h('textarea', {
+              className: 'gg-input', autoFocus: true, value: text,
+              'data-testid': mode === 'reject' ? 'gg-reject-reason' : 'gg-instruct-text',
+              'aria-label': label, onChange: (event) => setText(event.target.value),
+            })),
+          h('div', { style: { display: 'flex', gap: 4, justifyContent: 'flex-end' } },
+            h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => { setMode(null); setText(''); } }, '取消'),
+            h('button', { type: 'button', className: 'gg-btn tiny primary', disabled: !text.trim(),
+              onClick: () => onJudge(taskId, mode, text.trim()) }, mode === 'reject' ? '确认打回' : '发出去')));
+      }
+      return h('div', { style: { display: 'flex', gap: 4, flexWrap: 'wrap' } },
+        h('button', { type: 'button', className: 'gg-btn tiny primary', onClick: () => onJudge(taskId, 'accept') }, '接受'),
+        h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => setMode('instruct') }, '追加指令'),
+        h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => setMode('reject') }, '打回'),
+        h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => onJudge(taskId, 'close') }, '接受并关闭'));
+    }
+
+    /** One editable text field: shows the value, opens a box when clicked. */
+    function EditableText({ label, value, placeholder, multiline, onSave }) {
+      const [draft, setDraft] = React.useState(null);
+      const editing = draft !== null;
+      if (!editing) {
+        return h('div', {
+          className: 'gg-kv', style: { cursor: 'text', alignItems: 'flex-start' },
+          role: 'button', tabIndex: 0, 'aria-label': `${label}：点这里修改`,
+          onClick: () => setDraft(value ?? ''),
+          onKeyDown: (event) => { if (event.key === 'Enter') setDraft(value ?? ''); },
+        },
+        h('span', { className: 'gg-dim', style: { flex: 'none', minWidth: 44 } }, label),
+        h('span', { style: { whiteSpace: 'pre-wrap', flex: 1, minWidth: 0, color: value ? undefined : 'var(--dsw-alias-label-tertiary)' } },
+          value || placeholder));
+      }
+      return h('form', {
+        className: 'gg-field',
+        onSubmit: (event) => { event.preventDefault(); onSave(draft); setDraft(null); },
+      },
+      h('span', null, label),
+      h(multiline ? 'textarea' : 'input', {
+        className: 'gg-input', autoFocus: true, value: draft,
+        onChange: (event) => setDraft(event.target.value),
+        onKeyDown: (event) => {
+          if (event.key === 'Escape') { event.preventDefault(); setDraft(null); }
+          if (event.key === 'Enter' && !multiline) { event.preventDefault(); onSave(draft); setDraft(null); }
+        },
+      }),
+      h('div', { style: { display: 'flex', gap: 4, justifyContent: 'flex-end' } },
+        h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => setDraft(null) }, '取消'),
+        h('button', { type: 'submit', className: 'gg-btn tiny' }, '保存')));
+    }
+
+    /** A `YYYY-MM-DD` string for a day field (empty when the task has none). */
+    function dayString(at) {
+      if (!at) return '';
+      const d = new Date(at);
+      const pad = (n) => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+    }
+
+    /** Local start-of-day epoch for a `YYYY-MM-DD` string, or null. */
+    function dayEpoch(value) {
+      if (!value) return null;
+      const [year, month, day] = value.split('-').map(Number);
+      if (!year || !month || !day) return null;
+      return new Date(year, month - 1, day).getTime();
+    }
+
+    /** 标题 / 正文 / 验收 / 周期: the fields HANDOFF §5.5 lists, editable in place. */
+    function TaskFields({ task, onEdit }) {
+      return h('div', { className: 'gg-card' },
+        h('h3', null, '这件事'),
+        h(EditableText, { label: '标题', value: task.title, placeholder: '还没写', onSave: (value) => onEdit({ title: value }) }),
+        h(EditableText, { label: '目标', value: task.body, placeholder: '点开写一句目标（会进上下文包）', multiline: true, onSave: (value) => onEdit({ body: value }) }),
+        h(EditableText, { label: '验收', value: task.acceptance, placeholder: '点开写验收标准', multiline: true, onSave: (value) => onEdit({ acceptance: value }) }),
+        h('div', { className: 'gg-kv', style: { flexWrap: 'nowrap' } },
+          h('span', { className: 'gg-dim', style: { minWidth: 44, flex: 'none' } }, '周期'),
+          h('input', {
+            className: 'gg-input', style: { width: 118, flex: 'none' }, type: 'date', value: dayString(task.startAt),
+            'aria-label': '开始日', onChange: (event) => onEdit({ startAt: dayEpoch(event.target.value) }),
+          }),
+          h('span', { className: 'gg-dim' }, '→'),
+          h('input', {
+            className: 'gg-input', style: { width: 118, flex: 'none' }, type: 'date', value: dayString(task.dueAt),
+            'aria-label': '截止日', onChange: (event) => onEdit({ dueAt: dayEpoch(event.target.value) }),
+          }),
+          task.dueAt && task.dueAt < Date.now() && task.status !== 'done' && task.status !== 'dropped'
+            ? h('span', { className: 'gg-tag warn', style: { flex: 'none' } }, '已逾期') : null));
+    }
+
+    /**
+     * 右侧任务抽屉。It is an overlay: it sits next to 今日's session bar, so a
+     * receipt can be judged without leaving the day's order (HANDOFF §3.6).
+     */
+    function TaskDrawer({
+      graph, tasks, task, links, executors, events, receiptEvents, onClose, onLog, onAttach,
+      onOpenSession, onDetach, onDelegate, onOpenTask, onPark, onUnpark, onToggleStatus,
+      onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
+    }) {
+      if (!task) {
+        return h('div', { className: 'gg-side empty' },
+          h('div', { className: 'gg-empty' }, '选一个任务，看它的上下游与执行者。'));
+      }
+      const upstream = links.filter((link) => link.kind === 'depends' && link.fromTaskId === task.id)
+        .map((link) => ({ link, task: tasks.find((candidate) => candidate.id === link.toTaskId) })).filter((row) => row.task);
+      const downstream = links.filter((link) => link.kind === 'depends' && link.toTaskId === task.id)
+        .map((link) => tasks.find((candidate) => candidate.id === link.fromTaskId)).filter(Boolean);
+      const relates = links.filter((link) => link.kind === 'relates' && (link.fromTaskId === task.id || link.toTaskId === task.id))
+        .map((link) => ({ link, task: tasks.find((candidate) => candidate.id === (link.fromTaskId === task.id ? link.toTaskId : link.fromTaskId)) }))
+        .filter((row) => row.task);
+      const mine = executors.filter((executor) => executor.taskId === task.id);
+      const receipt = pendingReceipt(task, receiptEvents);
+      const park = parkedAncestor(tasks, task.id);
+      const open = task.status !== 'done' && task.status !== 'dropped';
+      const blockedHere = upstream.some((row) => row.task.status !== 'done');
+      return h('aside', { className: 'gg-side', 'aria-label': '任务', 'data-testid': 'gg-drawer' },
+        h('div', { className: 'gg-drawer-head' },
+          // The crumb reads graph / parents / task, in the order the tree nests it.
+          h('span', { className: 'gg-crumb', title: pathText(graph, tasks, task) },
+            pathText(null, tasks, task) || (graph ? graph.name : '')),
+          // The glyph is the button; its accessible name is still the word 关闭
+          // (and Esc does the same), so the toolbar below never reads "关闭" twice.
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '关闭抽屉（Esc）',
+            'aria-label': '关闭', onClick: onClose }, h(Icon, { name: 'close' }))),
+        h('h2', { className: 'gg-drawer-title' }, task.title),
+        h('div', { className: 'gg-drawer-meta' },
+          h('span', { className: `gg-dot ${task.status}` }),
+          h('span', null, STATUS_LABEL[task.status]),
+          task.touchDays ? h('span', null, `· 已推 ${task.touchDays} 天`) : h('span', null, '· 还没推过'),
+          park ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'pause', small: true }), `暂停 ${park.days} 天`) : null,
+          blockedHere ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null),
+        open
+          ? h('div', { className: 'gg-split' },
+            h(Btn, { icon: task.status === 'doing' ? 'pause' : 'play', variant: 'ghost', onClick: onToggleStatus }, task.status === 'doing' ? '标记未开始' : '开始做'),
+            h(Btn, { icon: 'check', onClick: () => onSetStatus('done') }, '完成'),
+            h(Btn, { icon: 'close', variant: 'ghost', onClick: () => onSetStatus('dropped') }, '关闭'),
+            h(Btn, { icon: park ? 'undo' : 'pause', variant: 'ghost', onClick: () => (park ? onUnpark(task.id) : onPark(task)) }, park ? '恢复' : '暂停'))
+          : null,
+        // 加入今天 belongs here: the drawer is where a task is read.
+        open && onAddToday
+          ? h('div', { style: { marginTop: 8 } },
+            h(Btn, { icon: 'today', variant: inToday ? 'ghost' : 'primary', className: 'block', disabled: Boolean(inToday),
+              'data-act': 'drawer-add-today', onClick: () => onAddToday(task.id) },
+            inToday ? '已在今天' : '加入今天'))
+          : null,
+        receipt ? h('div', { className: 'gg-card', 'data-testid': 'gg-receipt' },
+          h('h3', null, '回执 · 等你判断'),
+          h('div', { style: { whiteSpace: 'pre-wrap', marginBottom: 8 } }, receipt.text),
+          h(JudgeActions, { taskId: task.id, onJudge })) : null,
+        park && open ? h('div', { className: 'gg-card' },
+          h('h3', null, '暂停中'),
+          h('div', { className: 'gg-kv' }, h('b', null, `整条分支暂停 ${park.days} 天`),
+            park.task.parkReason ? h('span', { className: 'gg-dim' }, park.task.parkReason) : null)) : null,
+        task.conclusion ? h('div', { className: 'gg-card' },
+          h('h3', null, '结论'),
+          h('div', { className: 'gg-kv', style: { whiteSpace: 'pre-wrap' } }, task.conclusion)) : null,
+        h(TaskFields, { task, onEdit }),
+        upstream.length ? h('div', { className: 'gg-card' },
+          h('h3', null, '上游（等它）'),
+          upstream.map(({ link, task: item }) => h('div', { key: item.id, className: 'gg-kv' },
+            h('span', { className: `gg-dot ${item.status}` }),
+            h('span', { style: { cursor: 'pointer' }, onClick: () => onOpenTask(item.id) }, item.title),
+            h('span', { className: 'gg-dim' }, STATUS_LABEL[item.status]),
+            h('button', { type: 'button', className: 'gg-btn tiny ghost', style: { marginLeft: 'auto' },
+              'aria-label': `不再等「${item.title}」`, onClick: () => onUnlink(link.id, item.title) }, '×')))) : null,
+        downstream.length ? h('div', { className: 'gg-card' },
+          h('h3', null, '下游（等我）'),
+          downstream.map((item) => h('div', { key: item.id, className: 'gg-kv', style: { cursor: 'pointer' }, onClick: () => onOpenTask(item.id) },
+            h('span', { className: `gg-dot ${item.status}` }), item.title))) : null,
+        relates.length ? h('div', { className: 'gg-card' },
+          h('h3', null, '相关'),
+          relates.map(({ link, task: item }) => h('div', { key: item.id, className: 'gg-kv' },
+            h('span', { style: { cursor: 'pointer' }, onClick: () => onOpenTask(item.id) }, `↗ ${item.title}`),
+            h('button', { type: 'button', className: 'gg-btn tiny ghost', style: { marginLeft: 'auto' },
+              'aria-label': `去掉和「${item.title}」的关联`, onClick: () => onUnlink(link.id, item.title) }, '×')))) : null,
+        h('div', { style: { display: 'flex', gap: 6, margin: '2px 0 12px' } },
+          h(Btn, { icon: 'link', variant: 'ghost', onClick: () => onAddLink(task, 'depends') }, '加上游'),
+          h(Btn, { icon: 'link', variant: 'ghost', onClick: () => onAddLink(task, 'relates') }, '加相关'),
+          h('span', { style: { flex: 1 } })),
+        h('div', { style: { display: 'flex', gap: 6, margin: '0 0 12px' } },
+          h(Btn, { icon: 'route', variant: 'ghost', onClick: () => onMoveTask(task) }, '移到…')),
+        h('div', { className: 'gg-card' },
+          h('h3', null, `执行者 ${mine.length}`),
+          mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有会话挂在这件事上')
+            : mine.map((executor) => h('div', { key: executor.id, className: 'gg-exec-row' },
+              h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
+              h('div', { className: 'gg-exec-meta' },
+                h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
+                h('span', { className: 'gg-exec-sub' }, `${EXEC_STATE_LABEL[executor.state] ?? executor.state}${executor.kind === 'human' ? ' · 人' : ''}`)),
+              executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
+              h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+                executor.sessionId && !executor.orphaned
+                  ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
+                  : null,
+                h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '摘下')))),
+          h('div', { style: { marginTop: 8, display: 'flex', gap: 4, flexWrap: 'wrap' } },
+            h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => onAttach(task) }, '＋ 挂一个会话'),
+            h('button', { type: 'button', className: 'gg-btn tiny', onClick: () => onDelegate(task) }, '委托'))),
+        h(LogForm, { task, onLog }),
+        h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2)' }, 'data-testid': 'gg-timeline' },
+          h('h3', { style: { margin: '0 0 6px', fontSize: 12, fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' } }, '时间线'),
+          events.length === 0 ? h('div', { className: 'gg-dim' }, '还没有记录')
+            : h('ul', { className: 'gg-timeline' }, events.slice(0, 20).map((event) => h('li', { key: event.id },
+              h('time', null, `${event.day.slice(5)} ${fmtClock(event.at ?? event.day)}`),
+              h('span', { style: { whiteSpace: 'pre-wrap' } }, `${EVENT_LABEL[event.kind] ?? event.kind}${event.text ? ` · ${event.text}` : ''}`))))),
+      );
+    }
+
+    /**
+     * 记一笔: one required sentence, nothing else.
+     *
+     * The type chips and the minutes box are gone (2026-12-12): the product only
+     * needs "写一句你做了什么", and every extra field is a reason not to write.
+     * Events keep the same shape; `logKind` defaults to `think` and `minutes`
+     * stays absent, so nothing downstream has to change.
+     */
+    function LogForm({ task, onLog }) {
+      const [text, setText] = React.useState('');
+      const submit = () => {
+        const value = text.trim();
+        if (!value) return;
+        onLog(task.id, { text: value, logKind: 'think' });
+        setText('');
+      };
+      return h('form', {
+        style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2)' },
+        onSubmit: (event) => { event.preventDefault(); submit(); },
+      },
+      h('h3', { style: { margin: '0 0 6px', fontSize: 12, fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' } }, '记一笔'),
+      h('textarea', {
+        // Named for the drawer: the today row's inline input is its own 记一笔 field.
+        className: 'gg-input', value: text, placeholder: '一句：这步做了什么？', 'aria-label': '记一笔（抽屉）',
+        'data-testid': 'gg-drawer-log',
+        onChange: (event) => setText(event.target.value),
+        onKeyDown: (event) => {
+          if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); }
+        },
+      }),
+      h('div', { style: { display: 'flex', gap: 6, justifyContent: 'flex-end', marginTop: 6 } },
+        h('button', { type: 'submit', className: 'gg-btn tiny', disabled: !text.trim() }, '记下')),
+      );
+    }
+
+    /**
+     * 会话栏 (HANDOFF §3.2): every mounted session with what it is doing and the
+     * one action that makes sense — 回答 (peek), 看结果 (receipt) or 打开.
+     * Rows are real buttons; the action button sits on the right and stops the
+     * row's own handler, so the two paths never disagree.
+     */
+    function SessionBarPanel({ bar, onOpen, onOpenTask, onPeek, onWatching }) {
+      if (!bar) return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' }, h('div', { className: 'gg-dim' }, '读取会话…'));
+      const groups = ['waiting', 'running', 'idle'];
+      const total = groups.reduce((sum, group) => sum + (bar.groups[group]?.length ?? 0), 0);
+      return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' },
+        h('div', { className: 'gg-bar-h' },
+          h('h2', { className: 'gg-h2' }, '会话'),
+          total ? h('span', { className: 'gg-count', style: { fontSize: 10 } }, String(total)) : null,
+          h('span', { style: { flex: 1 } }),
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话挂到任务上',
+            onClick: onWatching }, '＋ 加入会话')),
+        total === 0
+          ? h('div', { className: 'gg-bar-cal' },
+            h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示挂在任务上的会话'),
+            h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
+            h('div', { className: 'gg-dim' }, '在任务上点「开新会话」，或从侧栏的会话菜单「加入任务…」挂一个。'))
+          : null,
+        groups.map((group) => (bar.groups[group]?.length ? h('section', { key: group, className: 'gg-group' },
+          h('h4', null, `${GROUP_LABEL[group]} · ${bar.groups[group].length}`),
+          bar.groups[group].map((row) => {
+            const action = row.receipt ? 'look' : group === 'waiting' ? 'answer' : 'open';
+            const run = () => {
+              if (action === 'look') return onOpenTask(row.taskId);
+              if (action === 'answer') return onPeek(row.taskId, row.id);
+              return onOpen(row.sessionId);
+            };
+            return h('div', {
+              key: row.id, className: 'gg-srow',
+              'data-testid': 'gg-srow',
+              onClick: run,
+            },
+            h('span', { className: `gg-dot ${group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done'}` }),
+            h('div', { className: 'gg-sm' },
+              h('div', { className: 'gg-l' }, row.label || row.sessionId),
+              h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
+            h('button', {
+              type: 'button', className: `gg-btn tiny ${action === 'answer' ? 'primary' : 'ghost'}`,
+              'data-act': `srow-${action}`,
+              onClick: (event) => { event.stopPropagation(); run(); },
+            }, action === 'look' ? '看结果' : action === 'answer' ? '回答' : '打开'));
+          })) : null)),
+      );
+    }
+
+    /**
+     * 委托弹窗: the editable context pack, then create (or reuse) a session.
+     *
+     * HANDOFF §3.7: "选择 新建会话 / 复用已有". Reuse mounts the chosen session on
+     * the task and sends the pack into it — it never creates another session.
+     */
+    function DelegateModal({ task, pack, sessions, onCancel, onSubmit }) {
+      const [text, setText] = React.useState(pack?.pack ?? '');
+      const [label, setLabel] = React.useState(`委托：${task.title}`.slice(0, 40));
+      const [mode, setMode] = React.useState('new');
+      const [reuseId, setReuseId] = React.useState('');
+      React.useEffect(() => { setText(pack?.pack ?? ''); }, [pack]);
+      const reuseOptions = (sessions ?? []).filter((session) => !session.attachedHere);
+      const submit = () => onSubmit({
+        pack: text,
+        label,
+        ...(mode === 'reuse' ? { sessionId: reuseId, reuse: true } : {}),
+      });
+      const canSubmit = Boolean(text.trim()) && (mode === 'new' || Boolean(reuseId));
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '委托',
+          onSubmit: (event) => { event.preventDefault(); if (canSubmit) submit(); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `委托「${task.title}」`),
+        h('div', { className: 'gg-tip' }, h('span', null, '给的是一个探针的 brief：要验证什么、不要碰什么、带什么回来。')),
+        h('div', { style: { display: 'flex', gap: 4, marginBottom: 10 } },
+          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'new' ? 'primary' : ''}`, 'aria-pressed': mode === 'new' ? 'true' : 'false',
+            onClick: () => setMode('new') }, '新建会话'),
+          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'reuse' ? 'primary' : ''}`, 'aria-pressed': mode === 'reuse' ? 'true' : 'false',
+            onClick: () => setMode('reuse') }, '复用已有')),
+        mode === 'reuse'
+          ? h('label', { className: 'gg-field' }, '复用的会话（上下文包会发进它）',
+            h('select', { className: 'gg-input', value: reuseId, 'data-testid': 'gg-reuse-session',
+              onChange: (event) => setReuseId(event.target.value) },
+            h('option', { value: '' }, '选择一个会话…'),
+            reuseOptions.map((session) => h('option', { key: session.sessionId, value: session.sessionId },
+              `${session.title || '未命名会话'}${session.running ? ' · 在跑' : ''}`))))
+          : null,
+        h('label', { className: 'gg-field' }, '挂载名（这个会话在这件事上干什么）',
+          h('input', { className: 'gg-input', value: label, onChange: (event) => setLabel(event.target.value) })),
+        h('label', { className: 'gg-field', style: { flex: 1, minHeight: 0 } }, '上下文包（可改）',
+          h('textarea', { className: 'gg-input', style: { minHeight: 260, fontFamily: 'var(--ds-font-family-code, monospace)', fontSize: 12 }, value: text, onChange: (event) => setText(event.target.value) })),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !canSubmit },
+            mode === 'reuse' ? '发进这个会话' : '新建会话并开始'))),
+      );
+    }
+
+    /** 暂停分支: a reason (required) and an optional "when to look again". */
+    function ParkModal({ task, onCancel, onSubmit }) {
+      const [reason, setReason] = React.useState('');
+      const [revisit, setRevisit] = React.useState('');
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '暂停分支',
+          onSubmit: (event) => { event.preventDefault(); onSubmit({ reason: reason.trim(), revisitAt: dayEpoch(revisit) }); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `暂停「${task.title}」`),
+        h('p', { className: 'gg-dim', style: { margin: '0 0 10px', fontSize: 12 } },
+          '整棵子树一起暂停：灰显、折叠、不再出现在候选里。任务状态不变——这是"现在不碰"，不是"没开始"。'),
+        h('label', { className: 'gg-field' }, '为什么现在不碰',
+          h('input', { className: 'gg-input', autoFocus: true, value: reason, 'aria-label': '暂停理由',
+            placeholder: '一句：这周先不做它，因为…', onChange: (event) => setReason(event.target.value) })),
+        h('label', { className: 'gg-field' }, '什么时候再看（可空）',
+          h('input', { className: 'gg-input', type: 'date', value: revisit, 'aria-label': '什么时候再看',
+            onChange: (event) => setRevisit(event.target.value) })),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !reason.trim() }, '暂停整条分支'))),
+      );
+    }
+
+    /** 完成这件事: one sentence of conclusion, skippable (HANDOFF §6.4 / §11.3). */
+    function CloseModal({ task, children, onCancel, onSubmit }) {
+      const [conclusion, setConclusion] = React.useState('');
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '完成这件事',
+          onSubmit: (event) => { event.preventDefault(); onSubmit({ conclusion: conclusion.trim(), closeChildren: false }); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `完成「${task.title}」`),
+        children.length ? h('div', { className: 'gg-tip warn' }, h('span', null, `还有 ${children.length} 个未完成的子任务：${children.slice(0, 3).map((item) => item.title).join('、')}${children.length > 3 ? '…' : ''}`)) : null,
+        h('label', { className: 'gg-field' }, '一句话结论（可跳过）',
+          h('textarea', { className: 'gg-input', autoFocus: true, value: conclusion, 'aria-label': '结论',
+            placeholder: '三个月后的自己看这一句就够了', onChange: (event) => setConclusion(event.target.value) })),
+        h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } }, '关闭后不可回退；要重做就新建一个任务。'),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn ghost', onClick: () => onSubmit({ conclusion: '', skip: true }) }, '跳过'),
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary' }, '完成'))),
+      );
+    }
+
+    /** 回答 (peek): reply to the waiting session without opening its page. */
+    function PeekModal({ task, executor, sessions, sessionId, onCancel, onSubmit }) {
+      const [text, setText] = React.useState('');
+      const [mode, setMode] = React.useState('queue');
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '回答',
+          onSubmit: (event) => { event.preventDefault(); if (text.trim() && sessionId) onSubmit({ sessionId, text: text.trim(), mode }); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `${executor?.label || '这个会话'} 在等你`),
+        h('div', { className: 'gg-tip' }, h('span', null, `它挂在「${task?.title ?? '一个任务'}」上`)),
+        h('label', { className: 'gg-field' }, '回一句',
+          h('textarea', { className: 'gg-input', autoFocus: true, value: text, 'aria-label': '回答内容',
+            placeholder: '比如：在预发跑，测试环境数据不全', onChange: (event) => setText(event.target.value) })),
+        h('div', { style: { display: 'flex', gap: 4 } },
+          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'queue' ? 'primary' : ''}`, 'aria-pressed': mode === 'queue' ? 'true' : 'false',
+            onClick: () => setMode('queue') }, '排队'),
+          h('button', { type: 'button', className: `gg-btn tiny ${mode === 'steer' ? 'primary' : ''}`, 'aria-pressed': mode === 'steer' ? 'true' : 'false',
+            onClick: () => setMode('steer') }, '打断')),
+        h('p', { className: 'gg-dim', style: { margin: '6px 0 0', fontSize: 12 } }, '排队 = 它这轮干完再看；打断 = 立刻纠正方向。'),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !text.trim() || !sessionId }, '发送'))),
+      );
+    }
+
+    function CreateTaskModal({ parent, graph, onCancel, onSubmit }) {
+      const [title, setTitle] = React.useState('');
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '新建任务',
+          onSubmit: (event) => { event.preventDefault(); if (title.trim()) onSubmit(title.trim()); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, parent ? `在「${parent.title}」下新建` : `在「${graph.name}」下新建`),
+        h('label', { className: 'gg-field' }, '标题',
+          h('input', { className: 'gg-input', autoFocus: true, value: title, onChange: (event) => setTitle(event.target.value) })),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !title.trim() }, '建立'))),
+      );
+    }
+
+    /**
+     * Add a relation: `depends` ("它要等谁") or `relates` ("它还和谁有关").
+     * Both kinds are offered here because the drawer is the only place either is
+     * edited, and the host refuses a cycle for `depends`.
+     */
+    function DepModal({ tasks, task, kind = 'depends', onCancel, onSubmit }) {
+      const [target, setTarget] = React.useState('');
+      const [picked, setPicked] = React.useState(kind === 'relates' ? 'relates' : 'depends');
+      const choices = tasks.filter((candidate) => candidate.id !== task.id);
+      const isDepends = picked === 'depends';
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '加关系',
+          onSubmit: (event) => { event.preventDefault(); if (target) onSubmit(target, picked); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, isDepends ? `「${task.title}」等谁？` : `「${task.title}」还和谁有关？`),
+        h('div', { style: { display: 'flex', gap: 4, marginBottom: 10 } },
+          h('button', { type: 'button', className: `gg-btn tiny ${isDepends ? 'primary' : ''}`, 'aria-pressed': isDepends ? 'true' : 'false',
+            onClick: () => setPicked('depends') }, '依赖（等它做完）'),
+          h('button', { type: 'button', className: `gg-btn tiny ${isDepends ? '' : 'primary'}`, 'aria-pressed': isDepends ? 'false' : 'true',
+            onClick: () => setPicked('relates') }, '相关（只是有关）')),
+        h('label', { className: 'gg-field' }, isDepends ? '上游任务' : '相关任务',
+          h('select', { className: 'gg-input', value: target, onChange: (event) => setTarget(event.target.value), autoFocus: true },
+            h('option', { value: '' }, '选择…'),
+            choices.map((candidate) => h('option', { key: candidate.id, value: candidate.id }, candidate.title)))),
+        h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
+          isDepends ? '依赖只影响"能不能开始"；上游没完成时这件事显示 🔒，不参与进度。' : '相关只用于展示，不参与任何计算。'),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !target }, isDepends ? '加为上游' : '加为相关'))),
+      );
+    }
+
+    /**
+     * 加入会话: pick a workspace session and mount it on the task.
+     *
+     * Two ways in: from the task drawer it starts empty; from a session row menu it
+     * arrives with `initialSessionId` and the task already chosen (or a picker).
+     * A session counts as taken only when it is already on THIS task, so the menu
+     * path preselects the task and explains a repeat instead of failing late.
+     * @param {object} props - see the destructuring below; `attachedTasks` maps a
+     *   session id to the task ids this page mounted it on, `pickerTaskId` is the
+     *   task the session list was loaded for, and `duplicate` is set when the
+     *   backend refused this exact (session, task) pair.
+     * @returns {any} the dialog.
+     */
+    /** Short relative time for picker rows: 3 分钟前 / 2 小时前 / 昨天 / 3 天前. */
+    function fmtAge(at) {
+      if (!at) return '';
+      const diff = Date.now() - at;
+      if (diff < 60_000) return '刚刚';
+      if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+      if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+      const days = Math.floor(diff / 86_400_000);
+      return days === 1 ? '昨天' : `${days} 天前`;
+    }
+
+    /**
+     * 挂一个会话 / 加入任务. The picker is workspace-first, like a file browser:
+     *
+     * - a workspace filter at the top, defaulting to 全部工作区;
+     * - sessions listed newest-activity first, with a human label (DSH's
+     *   displayTitle), the workspace and the relative time. Subagent sessions are
+     *   already filtered out by the host — they are tool calls, not executors.
+     * - empty (never prompted) sessions can be hidden, since they carry no title.
+     */
+    function AttachModal({
+      task, sessions, workspaces = [], initialSessionId = '', tasks, attachedTasks, pickerTaskId, workspaceFilter = '',
+      duplicate, onPickTask, onWorkspaceFilter, onCancel, onSubmit,
+    }) {
+      // A dialog opened from the drawer has no session yet: preselect the first
+      // pickable one, so 挂上 is a real choice instead of a disabled button.
+      const firstSession = sessions.find((session) => !session.attachedHere)?.sessionId ?? '';
+      const [sessionId, setSessionId] = React.useState(initialSessionId || firstSession);
+      const [label, setLabel] = React.useState('');
+      const [hideBlank, setHideBlank] = React.useState(true);
+      const fromMenu = Boolean(initialSessionId);
+      /**
+       * "Already on THIS task" = the page mounted it here in this visit
+       * (`duplicate`), or the picker says so while it is loaded FOR THIS TASK. A
+       * picker left over from another task only proves the session is mounted
+       * somewhere — that must not block, since one session may serve several tasks.
+       */
+      const mountedHere = Boolean(sessionId) && (attachedTasks[sessionId]?.has(task.id) ?? false);
+      const pickerSaysHere = pickerTaskId === task.id
+        && sessions.some((session) => session.sessionId === sessionId && session.attachedHere);
+      const takenHere = Boolean(sessionId) && (duplicate || mountedHere);
+      const repeatHint = !duplicate && !mountedHere && pickerSaysHere;
+      const chosen = sessions.find((session) => session.sessionId === sessionId);
+      // Same rule as the backend: only "already on THIS task" is a repeat, so a
+      // session mounted elsewhere stays offered; one the picker has not listed yet
+      // (a request that arrived before the list) gets a row of its own.
+      const free = sessions.filter((session) => !session.attachedHere || session.sessionId === sessionId);
+      const filter = workspaceFilter;
+      const inWorkspace = (session) => !filter || session.workspaceId === filter;
+      const visible = free.filter((session) => inWorkspace(session) || session.sessionId === sessionId);
+      const shown = hideBlank && visible.length > 1
+        ? visible.filter((session) => !session.blank || session.sessionId === sessionId)
+        : visible;
+      const blankCount = visible.filter((session) => session.blank).length;
+      const nameOf = (session) => session?.title || session?.displayTitle || '';
+      const workspaceTitleOf = (id) => workspaces.find((item) => item.id === id)?.title ?? '';
+      const pickable = pickableTasks(tasks);
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '挂一个会话',
+          'data-testid': 'gg-attach-modal',
+          onSubmit: (event) => { event.preventDefault(); if (sessionId && !takenHere) onSubmit(sessionId, label); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, fromMenu ? '加入任务' : `给「${task.title}」挂一个会话`),
+        fromMenu ? h('div', { className: 'gg-tip', 'data-testid': 'gg-attach-where' },
+          h('span', null, '这个会话'),
+          h('b', { 'data-testid': 'gg-attach-session-name' }, nameOf(chosen) || initialSessionId.slice(0, 12)),
+          h('span', null, '它会挂到：'),
+          h('b', { 'data-testid': 'gg-attach-target' }, task.title)) : null,
+        takenHere ? h('div', { className: 'gg-tip warn', role: 'alert', 'data-testid': 'gg-attach-dup' },
+          h('span', null, `「${task.title}」上已经有这个会话了，不用再挂一次。`),
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: onCancel }, '知道'))
+          : repeatHint ? h('div', { className: 'gg-tip', 'data-testid': 'gg-attach-possible-dup' },
+            h('span', null, `「${task.title}」上可能已经挂过这个会话；再挂一次会被拒绝。`)) : null,
+        // 先选工作区，再选会话。
+        h('label', { className: 'gg-field' }, '工作区',
+          h('select', {
+            // Controlled by the page's filter only: the page remembers the pick and
+            // re-renders this dialog with it. Local choice would lag one render
+            // behind a programmatic `selectOption` and snap the box back to 全部.
+            className: 'gg-input', 'data-testid': 'gg-attach-workspace', value: workspaceFilter,
+            onChange: (event) => onWorkspaceFilter?.(event.target.value),
+          },
+            h('option', { value: '' }, `全部工作区（${sessions.length} 个会话）`),
+            workspaces.map((item) => h('option', { key: item.id, value: item.id },
+              `${item.title}（${sessions.filter((session) => session.workspaceId === item.id).length}）`)))),
+        h('label', { className: 'gg-field' }, `会话（最近活动在前${filter ? ` · ${workspaceTitleOf(filter)}` : ''}）`,
+          shown.length > 0
+            ? h('select', {
+              className: 'gg-input', value: sessionId, autoFocus: !fromMenu, 'data-testid': 'gg-attach-session', size: 9,
+              style: { height: 'auto' },
+              onChange: (event) => setSessionId(event.target.value),
+            },
+              h('option', { value: '' }, '选择…'),
+              shown.map((session) => h('option', { key: session.sessionId, value: session.sessionId },
+                `${nameOf(session) || '（无标题会话）'} · ${session.running ? '在跑' : '空闲'} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'} · ${fmtAge(session.updatedAt)}`)))
+            : h('p', { className: 'gg-dim', style: { margin: 0 } },
+              free.length ? '这个工作区里没有可挂的会话。' : '工作区里的会话都已经挂在这件事上了。')),
+        blankCount > 0 ? h('label', { className: 'gg-dim', style: { display: 'flex', gap: 6, fontSize: 12, alignItems: 'center' } },
+          h('input', { type: 'checkbox', checked: hideBlank, 'data-testid': 'gg-hide-blank', onChange: (event) => setHideBlank(event.target.checked) }),
+          `隐藏没说过话的空会话（${blankCount} 个）`) : null,
+        onPickTask && pickable.length ? h('label', { className: 'gg-field' }, '挂到哪个任务',
+          h('select', {
+            className: 'gg-input', value: task.id, 'data-testid': 'gg-attach-task',
+            onChange: (event) => onPickTask(event.target.value),
+          },
+            pickable.map((candidate) => h('option', { key: candidate.id, value: candidate.id }, candidate.title)))) : null,
+        h('label', { className: 'gg-field' }, '它在这件事上做什么（可空，默认会话名）',
+          h('input', { className: 'gg-input', value: label, placeholder: nameOf(chosen), onChange: (event) => setLabel(event.target.value) })),
+        h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
+          '只加一条挂载记录：不新建会话、不改会话标题、不打断正在跑的会话。子任务会话不在这个列表里。'),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', {
+            type: 'submit', className: 'gg-btn primary', 'data-testid': 'gg-attach-submit',
+            disabled: !sessionId || takenHere,
+          }, '挂上'))),
+      );
+    }
+
+    function MoveModal({ tasks, task, onCancel, onSubmit }) {
+      const [parent, setParent] = React.useState(task.parentId ?? '');
+      const descendants = new Set([task.id]);
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const candidate of tasks) {
+          if (candidate.parentId && descendants.has(candidate.parentId) && !descendants.has(candidate.id)) {
+            descendants.add(candidate.id);
+            changed = true;
+          }
+        }
+      }
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '移到',
+          onSubmit: (event) => { event.preventDefault(); onSubmit(parent === '' ? null : parent); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, `把「${task.title}」移到…`),
+        h('label', { className: 'gg-field' }, '新的父任务',
+          h('select', { className: 'gg-input', value: parent, onChange: (event) => setParent(event.target.value), autoFocus: true },
+            h('option', { value: '' }, '（成为根任务）'),
+            tasks.filter((candidate) => !descendants.has(candidate.id)).map((candidate) => h('option', { key: candidate.id, value: candidate.id },
+              `${'  '.repeat(0)}${candidate.title}`)))),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary' }, '移过去'))),
+      );
+    }
+
+    /** 加入会话 dialog reuse: the attach flow from the session bar. */
+    function WatchingModal({ sessions, todayRows, tasks, onCancel, onSubmit }) {
+      const [sessionId, setSessionId] = React.useState('');
+      const [taskId, setTaskId] = React.useState(todayRows[0]?.taskId ?? '');
+      const ordered = [...tasks].sort((left, right) => {
+        const leftRank = todayRows.findIndex((row) => row.taskId === left.id);
+        const rightRank = todayRows.findIndex((row) => row.taskId === right.id);
+        const a = leftRank < 0 ? Number.MAX_SAFE_INTEGER : leftRank;
+        const b = rightRank < 0 ? Number.MAX_SAFE_INTEGER : rightRank;
+        return a - b;
+      });
+      return h('div', { className: 'gg-modal-mask', role: 'presentation', onMouseDown: (event) => { if (event.target === event.currentTarget) onCancel(); } },
+        h('form', {
+          className: 'gg-modal', role: 'dialog', 'aria-modal': true, 'aria-label': '从工作区加入会话',
+          onSubmit: (event) => { event.preventDefault(); if (sessionId && taskId) onSubmit(sessionId, taskId); },
+          onKeyDown: (event) => { if (event.key === 'Escape') onCancel(); },
+        },
+        h('h2', null, '从工作区加入会话'),
+        h('div', { style: { display: 'flex', gap: 12 } },
+          h('label', { className: 'gg-field', style: { flex: 1 } }, '还没归任务的会话',
+            h('select', { className: 'gg-input', size: 8, style: { height: 'auto' }, value: sessionId, autoFocus: true, onChange: (event) => setSessionId(event.target.value) },
+              sessions.filter((session) => !session.attachedHere).map((session) => h('option', { key: session.sessionId, value: session.sessionId }, session.title || session.sessionId.slice(0, 12))))),
+          h('label', { className: 'gg-field', style: { flex: 1 } }, '挂到哪个任务（今天的排最前）',
+            h('select', { className: 'gg-input', size: 8, style: { height: 'auto' }, value: taskId, onChange: (event) => setTaskId(event.target.value) },
+              ordered.filter((task) => task.status !== 'done' && task.status !== 'dropped').map((task) => h('option', { key: task.id, value: task.id },
+                `${todayRows.some((row) => row.taskId === task.id) ? '★ ' : ''}${task.title}`))))),
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', onClick: onCancel }, '取消'),
+          h('button', { type: 'submit', className: 'gg-btn primary', disabled: !sessionId || !taskId }, '加入'))),
+      );
+    }
+
+    /**
+     * 加入任务… (session row menu): publish the session and open 主线 in one click.
+     * The page picks the target task and opens the attach dialog with the session
+     * already selected, so the user only confirms.
+     */
+    function SessionMenuAttach({ sessionId, displayTitle, useMenuOpenState }) {
+      const [, setMenuOpen] = useMenuOpenState();
+      return h('button', {
+        type: 'button',
+        role: 'menuitem',
+        onClick: () => {
+          setMenuOpen(false);
+          requestAttach(sessionId, displayTitle);
+          openPage();
+        },
+      }, '加入任务…');
+    }
+
+    // ---------------------------------------------------------------------------
+    // Page
+    // ---------------------------------------------------------------------------
+
+    /**
+     * The 「主线」 page.
+     *
+     * State: graphs and the open graph's tasks/links/executors, today's ordered
+     * rows, the session bar, the opened task with its timeline, and the open view.
+     */
+    function Page() {
+      const [graphs, setGraphs] = React.useState([]);
+      const [graphId, setGraphId] = React.useState(null);
+      const [tasks, setTasks] = React.useState([]);
+      const [links, setLinks] = React.useState([]);
+      const [executors, setExecutors] = React.useState([]);
+      const [events, setEvents] = React.useState({});
+      const [todayRows, setTodayRows] = React.useState([]);
+      const [bar, setBar] = React.useState(null);
+      const [inbox, setInbox] = React.useState([]);
+      const [sessions, setSessions] = React.useState([]);
+      /** Workspace records for the picker's filter (id / title / path). */
+      const [workspaces, setWorkspaces] = React.useState([]);
+      /** '' = 全部工作区 (the default). */
+      const [workspaceFilter, setWorkspaceFilter] = React.useState('');
+      const [view, setView] = React.useState('today');
+      const [selected, setSelected] = React.useState(null);
+      const [depPick, setDepPick] = React.useState(null);
+      const [error, setError] = React.useState(null);
+      const [toast, setToast] = React.useState(null);
+      const [modal, setModal] = React.useState(null);
+      const [newGraph, setNewGraph] = React.useState('');
+      /** The graph switcher menu (one chip + dropdown) is open. */
+      const [graphMenu, setGraphMenu] = React.useState(false);
+      /** The graph menu's own name filter (many graphs, one list). */
+      const [graphFilter, setGraphFilter] = React.useState('');
+      /** The capture box of 收集箱: its own field, never the 建图 input. */
+      const [captureText, setCaptureText] = React.useState('');
+      /** Today row whose inline 记一笔 is open (null: none). */
+      const [logging, setLogging] = React.useState(null);
+      /** Yesterday's task ids, for the 昨天没做完 candidate. */
+      const [yesterdayIds, setYesterdayIds] = React.useState([]);
+      const [busy, setBusy] = React.useState(false);
+      const [dropHint, setDropHint] = React.useState(null);
+      const [detail, setDetail] = React.useState({ events: [], ancestors: [], blocked: false });
+      const dragRef = React.useRef(null);
+
+      const graph = graphs.find((item) => item.id === graphId) ?? null;
+      /** Every task the page holds: the open graph's, the inbox, and today's (which may be another graph). */
+      const inventory = [...inbox, ...tasks, ...todayRows.map((row) => row.task).filter(Boolean)];
+      const selectedTask = inventory.find((task) => task.id === selected) ?? null;
+      const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
+      const candidates = candidatesOf(inventory, links, { rows: todayRows, yesterday: yesterdayIds });
+      const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
+      /** sessionId → task ids this page mounted it on (see AttachModal). */
+      const [attachedTasks, setAttachedTasks] = React.useState({});
+      /** Task the session list was loaded for (null: any task, as on first load). */
+      const [pickerTaskId, setPickerTaskId] = React.useState(null);
+
+      /** Record one (session, task) mount, and forget the stale picker marks. */
+      const rememberMount = (taskId, sessionId) => {
+        setAttachedTasks((current) => ({ ...current, [sessionId]: new Set([...(current[sessionId] ?? []), taskId]) }));
+        setSessions((list) => list.map((session) => (session.attachedHere ? { ...session, attachedHere: false } : session)));
+        setPickerTaskId(null);
+      };
+
+      /** Load the session picker for one task, remembering which task it is for. */
+      const loadPicker = React.useCallback(async (taskId) => {
+        setPickerTaskId(taskId ?? null);
+        try {
+          // The host answers `{ sessions, workspaces }`: subagent sessions are
+          // already gone (they are tool calls, not executors), rows carry DSH's
+          // own displayTitle, and the order is newest activity first.
+          const data = await call(`/sessions${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ''}`);
+          setSessions(Array.isArray(data?.sessions) ? data.sessions : (Array.isArray(data) ? data : []));
+          if (Array.isArray(data?.workspaces)) setWorkspaces(data.workspaces);
+        } catch (cause) {
+          setError(cause.message);
+        }
+      }, []);
+
+      /** Tasks of one graph, for the settle dialog (loaded on demand). */
+      const tasksFor = (id) => (id === graphId ? tasks : []);
+
+      /** Late-bound closures: graph/state values change every render. */
+      const stateRef = React.useRef({ graphId, selected, view, loadedGraphId: null });
+      stateRef.current = { ...stateRef.current, graphId, selected, view, modal, graphMenu };
+
+      /**
+       * Open a task in the drawer, loading its timeline. The drawer is an overlay:
+       * it does NOT change the view, so 今日 keeps its session bar and its order.
+       * @param {string} id - task id.
+       * @returns {Promise<void>} resolves once the drawer has its data.
+       */
+      const openTask = React.useCallback(async (id) => {
+        setSelected(id);
+        try {
+          setDetail(await call(`/tasks/${id}`));
+        } catch (cause) {
+          setError(cause.message);
+        }
+      }, []);
+
+      /**
+       * Load one graph: tasks, links, executors and events, then its session bar.
+       * The bar always reloads: it is the thing a judgement changes, and a stale
+       * bar ("still 等你" after 接受) is what the old `quiet` refresh caused.
+       * @param {string|null} id - graph.
+       * @returns {Promise<void>} resolves once loaded and announced.
+       */
+      const loadGraph = React.useCallback(async (id) => {
+        // Marked loaded only once the board is in: a request that lands meanwhile waits.
+        stateRef.current.loadedGraphId = null;
+        if (!id) {
+          setTasks([]);
+          setLinks([]);
+          setExecutors([]);
+          setEvents({});
+          return;
+        }
+        const board = await call(`/graphs/${id}/board`);
+        setTasks(board.tasks);
+        setLinks(board.links);
+        setExecutors(board.executors);
+        setEvents(board.events ?? {});
+        // The board is in: a request that waited for tasks can now be answered.
+        // (Announced before the bar loads, so the dialog opens without waiting.)
+        stateRef.current.loadedGraphId = id;
+        setBar(await call(`/sessionbar?graphId=${encodeURIComponent(id)}`));
+      }, []);
+
+      /**
+       * Re-read the open task's detail (events, upstream, and `reviewedAt` — the
+       * thing that decides 待判断). Every write ends here, so a fresh receipt or a
+       * fresh 记一笔 shows up without the user pressing 刷新.
+       * @param {string|null} [id] - task; defaults to the open one.
+       * @returns {Promise<void>} resolves once the drawer has its data.
+       */
+      const loadDetail = React.useCallback(async (id = stateRef.current.selected) => {
+        if (!id) { setDetail({ events: [], ancestors: [], blocked: false }); return; }
+        try {
+          setDetail(await call(`/tasks/${id}`));
+        } catch {
+          /* a deleted task: the next refresh clears it */
+        }
+      }, []);
+
+      React.useEffect(() => {
+        stateRef.current.selected = selected;
+        void loadDetail(selected);
+      }, [selected, loadDetail]);
+
+      /** Local `YYYY-MM-DD` for one instant in the host's day convention. */
+      const localDayOf = (at) => {
+        const d = new Date(at);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      };
+
+      /**
+       * Load everything the page shows: graphs, today (+ yesterday's leftovers,
+       * for the 昨天没做完 candidate), the inbox, both session lists, then the
+       * open graph's board and bar.
+       * @param {string|null} [id] - graph to open; omitted keeps the current one.
+       * @returns {Promise<void>} resolves when the page state is updated.
+       */
+      const refresh = React.useCallback(async (id = stateRef.current.graphId) => {
+        try {
+          const yesterday = localDayOf(Date.now() - 86_400_000);
+          const [graphList, today, inboxTasks, sessionsList, tail] = await Promise.all([
+            call('/graphs'),
+            call('/today'),
+            call('/inbox'),
+            call('/sessions').catch(() => ({ sessions: [], workspaces: [] })),
+            call(`/today?date=${encodeURIComponent(yesterday)}`).catch(() => []),
+          ]);
+          setGraphs(graphList);
+          setTodayRows(today);
+          setInbox(inboxTasks);
+          setSessions(Array.isArray(sessionsList?.sessions) ? sessionsList.sessions : []);
+          if (Array.isArray(sessionsList?.workspaces)) setWorkspaces(sessionsList.workspaces);
+          setYesterdayIds((tail ?? []).map((row) => row.taskId));
+          const ranked = [...graphList].sort((left, right) => right.updatedAt - left.updatedAt);
+          const wanted = id ?? stateRef.current.graphId;
+          const next = wanted && graphList.some((item) => item.id === wanted) ? wanted : (ranked[0]?.id ?? graphList[0]?.id ?? null);
+          stateRef.current.graphsReady = graphList.length > 0;
+          setGraphId(next);
+          await loadGraph(next);
+          // The drawer is part of the page: refresh it with everything else.
+          await loadDetail();
+          setError(null);
+        } catch (cause) {
+          setError(cause.message);
+        }
+      }, [loadGraph, loadDetail]);
+
+      React.useEffect(() => { void refresh(null); }, []);
+
+      // The graph list is loaded once on mount; DSH may hold the panel's request
+      // until the shell is interactive, so a click that lands before the first
+      // load used to be a no-op. Writes still go through the API either way.
+      React.useEffect(() => {
+        stateRef.current.refresh = refresh;
+        // Two more tries only if the first load never landed (the shell sometimes
+        // holds the panel's first request until it is interactive).
+        const retries = [2000, 6000].map((ms) => setTimeout(() => {
+          if (!stateRef.current.graphsReady) void refresh(null);
+        }, ms));
+        return () => retries.forEach(clearTimeout);
+      }, [refresh]);
+
+
+      /**
+       * Mount one session on a task. A refusal is answered where the user is
+       * looking: a repeat reopens the same dialog, which marks it and disables 挂上.
+       * @param {{id: string, title: string}} task - target task.
+       * @param {string} sessionId - session to mount.
+       * @param {string} label - optional label; empty means "use the session title".
+       * @returns {Promise<void>} resolves once the page has reacted.
+       */
+      const submitAttach = async (task, sessionId, label) => {
+        setBusy(true);
+        try {
+          await call('/executors', 'POST', { taskId: task.id, sessionId, label });
+          setToast(`已挂到「${task.title}」。`);
+          rememberMount(task.id, sessionId);
+          setSelected(task.id);
+          await refresh();
+          setError(null);
+        } catch (cause) {
+          if (cause?.code !== 'duplicate') {
+            setError(cause.message || '挂载失败');
+            return;
+          }
+          // The backend refused a repeat: reopen the dialog on the same task with
+          // the same session and `duplicate`, so it says why and keeps 挂上 disabled.
+          const title = sessions.find((session) => session.sessionId === sessionId)?.title ?? '';
+          setModal({ kind: 'attach', task, initialSessionId: sessionId, title, duplicate: true });
+          setSelected(task.id);
+          setToast(cause.message || '这个会话已经挂在这件事上了。');
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      /**
+       * Run one write, then refresh and surface the result.
+       * @param {() => Promise<any>} action - the write.
+       * @param {string} [doneText] - toast text on success.
+       * @returns {Promise<any>} the write's result.
+       */
+      const run = async (action, doneText) => {
+        setBusy(true);
+        try {
+          const result = await action();
+          await refresh();
+          setError(null);
+          if (doneText) setToast(doneText);
+          return result;
+        } catch (cause) {
+          const extra = cause.details?.cycle ? `（环：${cause.details.cycle.join(' → ')}）` : '';
+          setError(`${cause.message}${extra}`);
+          return undefined;
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      // -------------------------------------------------------------------------
+      // 加入任务… one click: a session row menu published a request; pick the
+      // target task, open the attach dialog with that session already selected.
+      // -------------------------------------------------------------------------
+      const attachRequest = React.useSyncExternalStore(attachChange, attachRequestSnapshot, attachRequestSnapshot);
+
+      /**
+       * Where an attach request should land.
+       *
+       * 今日 is the page the user arranges: take the opened task when it is listed
+       * there, else today's first row (today's order IS the priority). On the other
+       * views the drawer's task wins, else the most recently updated open task.
+       * @returns {any} the target task, or null when the graph has no open task.
+       */
+      const attachTarget = () => {
+        const pool = view === 'today' ? todayRows.map((row) => row.taskId) : null;
+        const usable = (task) => Boolean(task) && task.status !== 'done' && task.status !== 'dropped'
+          && !parkedAncestor(inventory, task.id) && (!pool || pool.includes(task.id));
+        if (usable(selectedTask)) return selectedTask;
+        if (pool) {
+          for (const taskId of pool) {
+            const task = inventory.find((candidate) => candidate.id === taskId);
+            if (usable(task)) return task;
+          }
+        }
+        return pickableTasks(inventory)[0] ?? selectedTask ?? null;
+      };
+
+      /**
+       * Open the attach dialog for one request. Only runs once a graph is loaded:
+       * a request can arrive before the page has one (a fresh mount).
+       * @param {{sessionId: string, title: string}} request - the session to attach.
+       * @returns {void}
+       */
+      const armAttach = React.useCallback((request) => {
+        const target = attachTarget();
+
+
+        if (!target) {
+          setError('这张图还没有可挂的未完成任务：先加一个任务，再从会话菜单「加入任务…」。');
+          return;
+        }
+        setSelected(target.id);
+        setModal({ kind: 'attach', task: target, initialSessionId: request.sessionId, title: request.title });
+        // Only reload when the picker really is for another task: a reload clears
+        // the "attachedHere" marks of the task it was loaded for.
+        if (pickerTaskId !== target.id) void loadPicker(target.id);
+      }, [view, todayRows, inventory, selectedTask, pickerTaskId, loadPicker]);
+
+      React.useEffect(() => {
+        // A request often arrives while the page is still mounting, before it has a
+        // graph (or even a request to read): keep it until it can be answered.
+        if (!graphId || !attachRequest) return;
+        // A known graph is not a loaded one: wait for its tasks, else the page
+        // would answer "no open task" before the board ever arrived.
+        const request = takeAttachRequest(() => stateRef.current.loadedGraphId === stateRef.current.graphId);
+        if (request) armAttach(request);
+      }, [attachRequest, graphId, armAttach]);
+
+      /**
+       * 委托 one task: load the pack (with today's sentence when it has one), then
+       * open the dialog. From a today row this is 开新会话.
+       * @param {any} task - the task to delegate.
+       * @returns {Promise<void>} resolves once the dialog is up or the error shown.
+       */
+      const startDelegate = async (task) => {
+        const row = todayRows.find((item) => item.taskId === task.id);
+        try {
+          const pack = await call(`/delegate/${task.id}?intent=${encodeURIComponent(row?.intent ?? '')}`);
+          setModal({ kind: 'delegate', task, pack });
+        } catch (cause) {
+          setError(cause.message);
+        }
+      };
+
+      /** Submit the delegate dialog: a brand-new session, or a reused one. */
+      const submitDelegate = async (task, body) => {
+        if (body.reuse) {
+          // 复用: mount the existing session, then put the pack into it. Nothing
+          // here creates, renames or copies a session.
+          setBusy(true);
+          try {
+            await call('/executors', 'POST', { taskId: task.id, sessionId: body.sessionId, label: body.label, state: 'running' });
+            const sent = await call('/delegate/send', 'POST', { taskId: task.id, sessionId: body.sessionId, pack: body.pack });
+            rememberMount(task.id, body.sessionId);
+            setToast(sent?.ok === false ? '已挂上；这条会话没能收到上下文包' : '已把上下文包发进这个会话');
+            await refresh();
+            setError(null);
+          } catch (cause) {
+            setError(cause.message);
+          } finally {
+            setBusy(false);
+          }
+          return;
+        }
+        await run(() => call(`/delegate/${task.id}`, 'POST', body), '已开新会话并投递上下文包');
+      };
+
+      /**
+       * 记一笔 from a today row: open the row's inline input, or submit the line.
+       * The first call (`entry` absent) only opens it.
+       * @param {string} taskId - today's row.
+       * @param {{text: string, logKind: string}} [entry] - the sentence.
+       * @returns {Promise<void>} resolves after the write.
+       */
+      const dayLog = async (taskId, entry) => {
+        if (!entry) { setLogging(taskId); return; }
+        await run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔');
+        setLogging(null);
+      };
+
+      /** Answer a waiting session from the bar (peek) without leaving 主线. */
+      const answerSession = async (taskId, executorId) => {
+        const task = inventory.find((candidate) => candidate.id === taskId);
+        const mount = executors.find((row) => row.id === executorId)
+          ?? barRows.find((row) => row.id === executorId);
+        setModal({ kind: 'peek', taskId, task, executor: mount });
+        // The reply needs a session; load the picker list in the background when
+        // the bar row did not carry it.
+        if (!mount?.sessionId && sessions.length === 0) await loadPicker(taskId);
+      };
+
+      const openSession = (sessionId) => {
+        if (!sessionId) return;
+        try {
+          if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
+            services.uiWorkspace.openSession(sessionId);
+            return;
+          }
+        } catch {
+          /* service unavailable */
+        }
+        setError('当前环境打不开会话；会话本身没有被改动。');
+      };
+
+      const createGraph = async (event) => {
+        event.preventDefault();
+        const name = newGraph.trim();
+        if (!name) return;
+        setBusy(true);
+        try {
+          const made = await call('/graphs', 'POST', { name });
+          setNewGraph('');
+          await refresh(made.id);
+        } catch (cause) {
+          setError(cause.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      /**
+       * Run one write and offer 撤销 on the toast. The undo is the reverse call;
+       * when it fails the error says so instead of pretending it worked.
+       * @param {() => Promise<any>} action - the write.
+       * @param {string} doneText - toast text on success.
+       * @param {(() => Promise<any>)|null} [undo] - the reverse write, or null.
+       * @param {string} [undoText] - toast text after a successful undo.
+       * @returns {Promise<any>} the write's result.
+       */
+      const runUndoable = async (action, doneText, undo, undoText = '已撤销') => {
+        const result = await run(action, doneText);
+        if (result !== undefined && undo) setToast({ text: doneText, action: { label: '撤销', run: undo, done: undoText } });
+        return result;
+      };
+
+      /** New task in the open graph (root, or under `parent`). */
+      const openCreate = (parent = null) => {
+        if (!graph) { setError('先建一张图：右上角「切换图」里可以新建。'); return; }
+        setModal({ kind: 'create', parent });
+      };
+
+      // The key handler is installed once and reads the latest closures here.
+      stateRef.current.create = openCreate;
+
+      /** Switch the open graph without dropping the current view. */
+      const switchGraph = (id) => {
+        setGraphMenu(false);
+        // Tabs are addressable while the menu is closed (the list stays in the DOM),
+        // so a click on one is a switch even when the menu never opened.
+        if (!id || id === graphId) return;
+        setSelected(null);
+        stateRef.current.graphId = id;
+        setGraphId(id);
+        void loadGraph(id);
+      };
+
+      /**
+       * Global shortcuts (HANDOFF §6: keyboard reachable). Ignored while the user
+       * is typing in a field, and while a dialog is up (that dialog owns the keys).
+       */
+      // Installed once: its body reads the live page state through `stateRef`, so a
+      // re-render (or a view/graph switch) never unmounts the listener mid-keypress.
+      React.useEffect(() => {
+        const onKey = (event) => {
+          if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+          // Esc is not a "type into a field" key: with the drawer open it closes it
+          // even when focus sits in the drawer's 记一笔 box (the box does not use it).
+          if (event.key === 'Escape') {
+            if (stateRef.current.graphMenu) { event.preventDefault(); setGraphMenu(false); return; }
+            if (stateRef.current.selected && !stateRef.current.modal) { event.preventDefault(); setSelected(null); return; }
+            return;
+          }
+          // Typing in any field wins: a focused input keeps every other key, incl. n.
+          const tag = (event.target?.tagName ?? '').toLowerCase();
+          if (tag === 'input' || tag === 'textarea' || tag === 'select' || event.target?.isContentEditable) return;
+          if (event.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+          // Any other shortcut belongs to the text field while one is focused, and to
+          // a dialog while one is up (each dialog handles its own Esc).
+          if (stateRef.current.modal) return;
+          if (event.key === 'n' || event.key === 'N') { event.preventDefault(); stateRef.current.create?.(null); return; }
+          if (event.key === '/') {
+            event.preventDefault();
+            setView('inbox');
+            setTimeout(() => document.querySelector('input[aria-label="收集一句话"]')?.focus(), 60);
+            return;
+          }
+          const digit = Number(event.key);
+          if (event.shiftKey || !(digit >= 1 && digit <= TABS.length)) return;
+          event.preventDefault();
+          setView(TABS[digit - 1].id);
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+      }, []);
+
+      /** Add a task to today, then switch to 今日. */
+      const addToToday = (taskId, position) => run(async () => {
+        await call('/today', 'POST', { taskId, ...(position ? { position } : {}) });
+      }, '已排进今天');
+
+      const moveToday = (taskId, position) => run(() => call(`/today/${taskId}/move`, 'POST', { position }));
+
+      /**
+       * Keep the sentence of one today row. Every keystroke updates the row
+       * locally (so the input never lags) and the write is debounced; a blur
+       * flushes it immediately, so clicking away never loses the sentence.
+       */
+      const intentRef = React.useRef({ timer: null, pending: new Map() });
+      const flushIntent = React.useCallback(async (taskId) => {
+        const pending = intentRef.current.pending;
+        if (!pending.has(taskId)) return;
+        const intent = pending.get(taskId);
+        pending.delete(taskId);
+        try {
+          await call(`/today/${taskId}/intent`, 'POST', { intent });
+          setTodayRows(await call('/today'));
+        } catch (cause) {
+          setError(cause.message);
+        }
+      }, []);
+      const setIntent = (taskId, intent) => {
+        setTodayRows((rows) => rows.map((row) => (row.taskId === taskId ? { ...row, intent } : row)));
+        intentRef.current.pending.set(taskId, intent);
+        if (intentRef.current.timer) clearTimeout(intentRef.current.timer);
+        intentRef.current.timer = setTimeout(() => {
+          intentRef.current.timer = null;
+          for (const id of [...intentRef.current.pending.keys()]) void flushIntent(id);
+        }, 600);
+      };
+      React.useEffect(() => () => {
+        if (intentRef.current.timer) clearTimeout(intentRef.current.timer);
+      }, []);
+
+      /**
+       * ↑↓ among siblings through the move API: up = right after the sibling above,
+       * down = right before the sibling below (the service's `after`/`before` slots).
+       * @param {any} task - the task to move.
+       * @param {'up'|'down'} direction - which row it moves past.
+       */
+      const moveSibling = (task, direction) => {
+        const siblings = childrenOf(tasks, task.parentId);
+        const at = siblings.findIndex((candidate) => candidate.id === task.id);
+        const target = direction === 'up' ? siblings[at - 1] : siblings[at + 1];
+        if (!target) return;
+        void run(() => call(`/tasks/${task.id}/move`, 'POST', {
+          parentId: task.parentId,
+          ...(direction === 'up' ? { afterTaskId: target.id } : { beforeTaskId: target.id }),
+        }), direction === 'up' ? '已上移一位' : '已下移一位');
+      };
+
+      const drag = {
+        start: (event, task) => {
+          dragRef.current = task.id;
+          try {
+            event.dataTransfer.setData('text/plain', task.id);
+            event.dataTransfer.effectAllowed = 'move';
+          } catch {
+            /* some browsers refuse custom data */
+          }
+        },
+        over: (event, task) => {
+          if (!dragRef.current || dragRef.current === task.id) return;
+          // Always allow the drop: a drop target that stops calling preventDefault
+          // (edge zone on a row already under the pointer) would cancel the drop.
+          event.preventDefault();
+          const box = event.currentTarget.getBoundingClientRect();
+          const ratio = (event.clientY - box.top) / box.height;
+          const mode = ratio < 0.28 ? 'top' : ratio > 0.72 ? 'bottom' : 'into';
+          setDropHint({ taskId: task.id, mode });
+        },
+        drop: (event, task) => {
+          const draggedId = dragRef.current;
+          dragRef.current = null;
+          setDropHint(null);
+          if (!event || !task || !draggedId || draggedId === task.id) return;
+          event.preventDefault();
+          // Read the zone from this event instead of the last rendered hint: the hint
+          // state lags one dragover behind, which used to land drops in the wrong slot.
+          const box = event.currentTarget.getBoundingClientRect();
+          const ratio = (event.clientY - box.top) / box.height;
+          const mode = ratio < 0.28 ? 'top' : ratio > 0.72 ? 'bottom' : 'into';
+          if (mode === 'into') {
+            void run(() => call(`/tasks/${draggedId}/move`, 'POST', { parentId: task.id }));
+          } else {
+            // A sibling slot: share the target's parent and sit before/after it.
+            void run(() => call(`/tasks/${draggedId}/move`, 'POST', {
+              parentId: task.parentId,
+              ...(mode === 'top' ? { beforeTaskId: task.id } : { afterTaskId: task.id }),
+            }));
+          }
+        },
+      };
+
+      const judge = (taskId, action, text) => run(async () => {
+        await call(`/tasks/${taskId}/judge`, 'POST', { action, ...(text ? { text } : {}) });
+      }, action === 'close' ? '已接受并关闭' : action === 'accept' ? '已接受' : action === 'reject' ? '已打回' : '已回复');
+
+      /**
+       * 捕获: one sentence into the inbox, no question asked (HANDOFF §3.5).
+       * It has its own field on the 收集箱 page so the 建图 input never flips meaning.
+       * @param {string} [title] - the sentence; defaults to the capture box.
+       * @returns {Promise<void>} resolves after the write.
+       */
+      const capture = async (title) => {
+        const text = String(title ?? captureText).trim();
+        if (!text) return;
+        setBusy(true);
+        try {
+          await call('/inbox', 'POST', { title: text });
+          setCaptureText('');
+          setToast('已放进收集箱');
+          await refresh();
+        } catch (cause) {
+          setError(cause.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      const currentTab = TABS.find((tab) => tab.id === view) ?? TABS[0];
+
+      /** Inbox / today counts for the tab badges. */
+      const tabCount = {
+        today: todayRows.length,
+        inbox: inbox.length,
+        tree: tasks.filter((task) => task.parentId === null && task.status !== 'done' && task.status !== 'dropped').length,
+      };
+      const sortedGraphs = [...graphs].sort((left, right) => right.updatedAt - left.updatedAt);
+
+return h('div', { className: 'gg-page' },
+        h('header', { className: 'gg-bar' },
+          h('div', { className: 'gg-brand' },
+            h(PanelIcon, { size: 18 }),
+            h('h1', { className: 'gg-title' }, '主线')),
+          h('div', { className: 'gg-tabs', role: 'tablist', 'aria-label': '视图' },
+            TABS.map((tab, tabIndex) => h('button', {
+              key: tab.id, type: 'button', role: 'tab', className: 'gg-tab',
+              'aria-selected': view === tab.id ? 'true' : 'false',
+              title: `${tab.label}（按 ${tabIndex + 1} 切换）`,
+              onClick: () => setView(tab.id),
+            },
+            h(Icon, { name: tab.icon }),
+            h('span', null, tab.label),
+            // The badge is painted by CSS (`.gg-count[data-count]`), so the tab's
+            // text content is exactly its label: never "今日23".
+            tabCount[tab.id] ? h('span', { className: 'gg-count', 'data-count': String(tabCount[tab.id]), title: `${tabCount[tab.id]} 件`, 'aria-hidden': 'true' }) : null))),
+          // The graph switcher: one chip for the open graph, every graph in a menu.
+          // The list keeps role=tab + aria-current so the page and its tests read
+          // the same roles as before; it is simply painted as a menu now.
+          h('div', { className: 'gg-graphs' },
+            h('button', {
+              type: 'button', className: 'gg-graphs-btn', 'aria-haspopup': 'true',
+              'aria-expanded': graphMenu ? 'true' : 'false',
+              'aria-label': graph ? `切换图（当前：${graph.name}）` : '切换图',
+              onClick: () => { setGraphFilter(''); setGraphMenu((open) => !open); },
+            },
+            h(Icon, { name: 'graph' }),
+            h('span', { className: 'gg-cur' }, graph ? graph.name : (graphs.length ? '选一张图' : '还没有图')),
+            h(Icon, { name: 'chevronDown', small: true })),
+            // Kept in the DOM when closed (visually hidden), so a script or a
+            // keyboard user can still address a graph by its name; aria-expanded
+            // on the button is what says whether the menu is open.
+            h('div', { className: `gg-menu${graphMenu ? '' : ' collapsed'}`, role: 'presentation' },
+              h('div', { className: 'gg-menu-h' }, h('span', null, `全部图 · ${graphs.length}`)),
+              graphs.length > 6 ? h('input', {
+                className: 'gg-input', style: { margin: '0 0 6px' }, autoFocus: true,
+                placeholder: '按名字找图…', 'aria-label': '找图', value: graphFilter,
+                onChange: (event) => setGraphFilter(event.target.value),
+              }) : null,
+              h('div', { className: 'gg-graph-tabs', role: 'tablist', 'aria-label': '图' },
+                sortedGraphs.filter((item) => !graphFilter.trim() || item.name.toLowerCase().includes(graphFilter.trim().toLowerCase())).map((item) => h('button', {
+                  key: item.id, type: 'button', role: 'tab', className: 'gg-graph-tab',
+                  'aria-current': item.id === graphId ? 'true' : 'false',
+                  onClick: () => switchGraph(item.id),
+                },
+                h('span', { className: 'gg-dot', style: { background: item.id === graphId ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l3)' } }),
+                h('span', { className: 'gg-gn' }, item.name),
+                // The "how long ago" note is painted from the attribute, so the
+                // tab's text (and its accessible name) is just the graph's name.
+                h('span', { className: 'gg-gm', 'data-time': fmtTime(item.updatedAt), title: `最近改动：${fmtTime(item.updatedAt)}` })))))),
+          // One job per field: this box only makes graphs (capture lives on its own
+          // page), and it stays on the header so a new graph is one keystroke away.
+          // An inline box, not a <form>: the key handler listens on the document and a
+          // form's implicit submission makes Enter ambiguous. Enter here = create.
+          h('div', { className: 'gg-newgraph' },
+            h('input', {
+              className: 'gg-input', placeholder: '新图名字', value: newGraph,
+              onChange: (event) => setNewGraph(event.target.value), 'aria-label': '新图名字',
+              onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void createGraph(event); } },
+            }),
+            h('button', { type: 'button', className: 'gg-btn', disabled: busy || !newGraph.trim(), onClick: (event) => void createGraph(event) }, '建图')),
+          h('span', { className: 'gg-spacer' }),
+          h(Btn, { icon: 'plus', variant: 'primary', onClick: () => openCreate(null), disabled: !graph,
+            title: '新建任务（快捷键 n）' }, '新建任务')),
+        error ? h('div', { className: 'gg-error', role: 'alert' }, h(Icon, { name: 'spark' }), h('span', null, error),
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', style: { marginLeft: 'auto' },
+            onClick: () => setError(null) }, '知道了')) : null,
+        h('div', { className: 'gg-shell' },
+          h('div', { className: 'gg-body' },
+            h('main', { className: 'gg-main' },
+              h('div', { className: 'gg-head' },
+                h('h2', { className: 'gg-h2' }, currentTab.label),
+                h('span', { className: 'gg-sub' }, view === 'today' ? '顺序就是优先级' : (graph ? graph.name : '')),
+                h('span', { style: { flex: 1 } }),
+                view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
+                h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
+              view === 'today' ? h(TodayView, {
+                rows: todayRows, tasks: inventory, links, executors, candidates, selected,
+                yesterdayCount: candidates.filter(({ why }) => why === 'carry').length,
+                onCreateTask: () => openCreate(null),
+                onGoInbox: () => setView('inbox'),
+                onOpen: openTask,
+                onMove: moveToday,
+                // 移出 is one click and reversible: the toast carries the undo back.
+                onRemove: (taskId) => void runUndoable(() => call(`/today/${taskId}`, 'DELETE'), '已移出今天',
+                  async () => { await call('/today', 'POST', { taskId }); }, '已放回今天'),
+                onIntent: setIntent,
+                onIntentCommit: (taskId) => void flushIntent(taskId),
+                onOpenSession: openSession,
+                onDelegate: (task) => void startDelegate(task),
+                onLog: (taskId, entry) => void dayLog(taskId, entry),
+                onPick: (taskId) => addToToday(taskId),
+                logFor: logging,
+                onCancelLog: () => setLogging(null),
+                onSavedLog: () => setLogging(null),
+              }) : null,
+              view === 'tree' ? h('div', null,
+                !graph ? h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
+                  h(Btn, { icon: 'plus', variant: 'primary', onClick: () => setGraphMenu(true) }, '新建一张图'))
+                  : h(TreeView, {
+                    graph, tasks, links, executors, selected,
+                    onSelect: (task) => void openTask(task.id),
+                    // The row's ↑↓ and the flyout's move targets are the page's writes.
+                    onMove: moveSibling,
+                    onReorder: (task, mode) => {
+                      if (mode === 'up') moveSibling(task, 'up');
+                      else if (mode === 'down') moveSibling(task, 'down');
+                      else setModal({ kind: 'move', task });
+                    },
+                    showMove: (task) => setModal({ kind: 'move', task }),
+                    onToggle: (task) => void run(() => call(`/tasks/${task.id}`, 'PATCH', { collapsed: !task.collapsed })),
+                    onAddChild: (task) => setModal({ kind: 'create', parent: task }),
+                    onAddToday: (task) => void addToToday(task.id),
+                    dropHint, drag,
+                    onCreateGraph: () => setGraphMenu(true),
+                    onAddRoot: () => openCreate(null),
+                  })) : null,
+              view === 'deps' ? h(DepsView, {
+                rows: todayRows, tasks: inventory, links, executors,
+                pick: depPick, setPick: setDepPick, onOpen: openTask,
+                onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
+                onCreateTask: () => openCreate(null),
+                onAddWave: (ids) => run(async () => {
+                  for (const taskId of ids) await call('/today', 'POST', { taskId });
+                }, '已把这一波排进今天'),
+              }) : null,
+              view === 'inbox' ? h('div', null,
+                h('form', {
+                  className: 'gg-capture',
+                  onSubmit: (event) => { event.preventDefault(); void capture(captureText); },
+                },
+                h(Icon, { name: 'inbox' }),
+                h('input', {
+                  className: 'gg-input', value: captureText, autoFocus: true,
+                  placeholder: '想到什么就写一句，不用现在决定归属（Enter 收下）',
+                  'aria-label': '收集一句话', onChange: (event) => setCaptureText(event.target.value),
+                }),
+                h('button', { type: 'submit', className: 'gg-btn primary', disabled: busy || !captureText.trim() }, '收下')),
+                h(InboxView, {
+                  graphTasks: inbox,
+                  graphs,
+                  onSettle: (task) => setModal({ kind: 'settle', task }),
+                  // 删掉 is a hard delete: no undo is promised, and the toast names
+                  // the row so the wrong one can be noticed immediately.
+                  onDelete: (task) => run(() => call(`/tasks/${task.id}`, 'DELETE'), `已删掉「${task.title}」`),
+                  onOpenTask: (id) => void openTask(id),
+                })) : null),
+            // 会话栏 stays on 今日 whether or not the drawer is open: that is the
+            // page where order and sessions are read together (HANDOFF §3.2).
+            view === 'today' ? h(SessionBarPanel, {
+              bar,
+              onOpen: openSession,
+              onOpenTask: openTask,
+              onPeek: (taskId, executorId) => void answerSession(taskId, executorId),
+              onWatching: () => setModal({ kind: 'watching' }),
+            }) : null,
+            selectedTask ? h(TaskDrawer, {
+              graph, tasks: inventory, task: selectedTask, links, executors,
+              events: detail.events ?? (events[selectedTask.id] ?? []),
+              receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
+              onClose: () => setSelected(null),
+              onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
+              onAttach: (task) => { setModal({ kind: 'attach', task }); void loadPicker(task.id); },
+              onOpenSession: openSession,
+              onDetach: (executor) => void run(() => call(`/executors/${executor.id}`, 'DELETE'), '已摘下'),
+              onDelegate: (task) => void startDelegate(task),
+              onOpenTask: openTask,
+              onPark: (task) => setModal({ kind: 'park', task }),
+              onUnpark: (taskId) => run(() => call(`/tasks/${taskId}/unpark`, 'POST', {}), '已恢复'),
+              onToggleStatus: () => run(() => call(`/tasks/${selectedTask.id}`, 'PATCH', { status: selectedTask.status === 'doing' ? 'todo' : 'doing' })),
+              onSetStatus: (status) => {
+                if (status === 'done') {
+                  const children = inventory.filter((task) => task.parentId === selectedTask.id
+                    && task.status !== 'done' && task.status !== 'dropped');
+                  setModal({ kind: 'close', task: selectedTask, children });
+                  return;
+                }
+                void run(() => call(`/tasks/${selectedTask.id}`, 'PATCH', { status }), '已关闭这件事');
+              },
+              onEdit: (fields) => void run(() => call(`/tasks/${selectedTask.id}`, 'PATCH', fields), '已保存'),
+              onUnlink: (linkId, title) => void run(() => call(`/links/${linkId}`, 'DELETE'), `已去掉「${title}」这一条关系`),
+              onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
+              onJudge: judge,
+              onAddToday: (taskId) => void addToToday(taskId),
+              inToday: todayRows.some((row) => row.taskId === selectedTask.id),
+              onMoveTask: (task) => setModal({ kind: 'move', task }),
+            }) : null),
+          // The footer is a hints strip, not a second action bar: while the drawer is
+          // open it already carries 加入今天 / 开新会话 / 加上游 / 移到… / 挂会话.
+          // It sits on the shell (not inside the scrolling body) so it stays put.
+          h('footer', { className: 'gg-foot' },
+            h(Icon, { name: selectedTask ? 'spark' : 'graph', small: true }),
+            h('span', { className: 'gg-dim', style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 } },
+              selectedTask
+                ? pathText(graph, inventory, selectedTask)
+                : '按 n 新建任务 · 1–4 切换视图 · / 收集一句话 · Esc 关掉抽屉'))),
+        modal?.kind === 'create' ? h(CreateTaskModal, {
+          graph, parent: modal.parent,
+          onCancel: () => setModal(null),
+          onSubmit: (title) => { const parent = modal.parent; setModal(null); void run(() => call('/tasks', 'POST', { graphId, parentId: parent?.id ?? null, title })); },
+        }) : null,
+        modal?.kind === 'settle' ? h(SettleModal, {
+          task: modal.task,
+          graphs,
+          parentOf: (id) => tasksFor(id),
+          onCancel: () => setModal(null),
+          onSubmit: (targetGraph, parentId) => {
+            const task = modal.task;
+            setModal(null);
+            void run(() => call(`/inbox/${task.id}/settle`, 'POST', { graphId: targetGraph, parentId }), '已安置');
+          },
+        }) : null,
+        modal?.kind === 'dep' ? h(DepModal, {
+          tasks: inventory, task: modal.task, kind: modal.linkKind ?? 'depends',
+          onCancel: () => setModal(null),
+          onSubmit: (toTaskId, kind) => {
+            setModal(null);
+            void run(() => call('/links', 'POST', { fromTaskId: modal.task.id, toTaskId, kind }),
+              kind === 'relates' ? '已加一条相关' : '已加为上游');
+          },
+        }) : null,
+        modal?.kind === 'park' ? h(ParkModal, {
+          task: modal.task,
+          onCancel: () => setModal(null),
+          onSubmit: ({ reason, revisitAt }) => {
+            setModal(null);
+            void run(() => call(`/tasks/${modal.task.id}/park`, 'POST', { reason, revisitAt }), '整条分支已暂停');
+          },
+        }) : null,
+        modal?.kind === 'close' ? h(CloseModal, {
+          task: modal.task, children: modal.children ?? [],
+          onCancel: () => setModal(null),
+          onSubmit: ({ conclusion, skip }) => {
+            setModal(null);
+            void run(() => call(`/tasks/${modal.task.id}`, 'PATCH', { status: 'done', conclusion: skip ? '' : conclusion }),
+              skip ? '已完成（没写结论）' : '已完成 · 结论已记下');
+          },
+        }) : null,
+        modal?.kind === 'peek' ? h(PeekModal, {
+          task: modal.task, executor: modal.executor, sessions,
+          sessionId: modal.executor?.sessionId ?? null,
+          onCancel: () => setModal(null),
+          onSubmit: ({ sessionId, text, mode }) => {
+            setModal(null);
+            void run(async () => {
+              await call('/delegate/send', 'POST', { sessionId, pack: text, mode });
+              await call(`/tasks/${modal.taskId}/judge`, 'POST', { action: 'instruct', text });
+            }, '已回复这个会话');
+          },
+        }) : null,
+        modal?.kind === 'move' ? h(MoveModal, {
+          tasks, task: modal.task,
+          onCancel: () => setModal(null),
+          onSubmit: (parentId) => { const task = modal.task; setModal(null); void run(() => call(`/tasks/${task.id}/move`, 'POST', { parentId }), '已移动'); },
+        }) : null,
+        modal?.kind === 'attach' ? h(AttachModal, {
+          // The stored task is a snapshot: follow the live row while it exists, and
+          // keep the requested task even if it has since left the open-task set.
+          task: inventory.find((candidate) => candidate.id === modal.task.id) ?? modal.task,
+          sessions,
+          workspaces,
+          // The workspace filter is page state: it is what the user picked last time,
+          // so reopening the dialog keeps it instead of resetting to 全部.
+          workspaceFilter,
+          onWorkspaceFilter: setWorkspaceFilter,
+          initialSessionId: modal.initialSessionId ?? '',
+          // The session row menu chose the session: offer the task, keep the
+          // session, and reload the picker so "already here" is judged per task.
+          onPickTask: modal.initialSessionId
+            ? (taskId) => {
+              const task = inventory.find((candidate) => candidate.id === taskId);
+              if (!task) return;
+              setModal({ ...modal, task });
+              setSelected(task.id);
+              void loadPicker(task.id);
+            }
+            // From the task drawer the task is fixed: the picker only chooses the session.
+            : null,
+          tasks: inventory,
+          attachedTasks,
+          pickerTaskId,
+          duplicate: modal.duplicate === true,
+          onCancel: () => setModal(null),
+          onSubmit: (sessionId, label) => { const task = modal.task; setModal(null); void submitAttach(task, sessionId, label); },
+        }) : null,
+        modal?.kind === 'watching' ? h(WatchingModal, {
+          sessions, todayRows, tasks: inventory,
+          onCancel: () => setModal(null),
+          onSubmit: (sessionId, taskId) => { setModal(null); void run(() => call('/executors', 'POST', { taskId, sessionId }), '已加入'); },
+        }) : null,
+        modal?.kind === 'delegate' ? h(DelegateModal, {
+          task: modal.task, pack: modal.pack, sessions,
+          onCancel: () => setModal(null),
+          onSubmit: (body) => { const task = modal.task; setModal(null); void submitDelegate(task, body); },
+        }) : null,
+        toast ? h(Toast, {
+          text: typeof toast === 'string' ? toast : toast.text,
+          action: typeof toast === 'string' ? null : toast.action,
+          onDone: () => setToast(null),
+        }) : null,
+      );
+    }
+
+    /**
+     * The page toast: one line, and an optional 撤销 that runs the reverse write.
+     * An undo toast stays a little longer, because it is meant to be clicked.
+     * @param {{text: string, action?: {label: string, run: () => Promise<void>, done: string}|null, onDone: () => void}} props - toast.
+     * @returns {any} the toast.
+     */
+    function Toast({ text, action, onDone }) {
+      React.useEffect(() => {
+        const timer = setTimeout(onDone, action ? 6000 : 2600);
+        return () => clearTimeout(timer);
+      }, [text, action, onDone]);
+      const [pending, setPending] = React.useState(false);
+      const undo = async () => {
+        if (pending) return;
+        setPending(true);
+        try {
+          await action.run();
+        } catch {
+          /* the next refresh shows the truth; the toast just closes */
+        }
+        onDone();
+      };
+      return h('div', { className: 'gg-toast', role: 'status' },
+        h('span', null, text),
+        action ? h('button', { type: 'button', disabled: pending, onClick: () => void undo() }, pending ? '撤销中…' : action.label) : null);
+    }
+
+    // ---------------------------------------------------------------------------
+    // Plugin export
+    // ---------------------------------------------------------------------------
+
+    return {
+      inject: ['slots', 'uiWorkspace'],
+      apply(ctx) {
+        ctx.effect(() => installStyles(), 'goal-graph: page stylesheet');
+        ctx.effect(() => {
+          services.uiWorkspace = ctx.get('uiWorkspace') ?? null;
+          try {
+            services.layout = ctx.get('layout') ?? null;
+          } catch {
+            services.layout = null;
+          }
+          return () => {
+            services.uiWorkspace = null;
+            services.layout = null;
+          };
+        }, 'goal-graph: client services');
+        ctx.slots.inject('sidebar', () =>
+          ctx.slots.register(
+            { name: 'sidebar.panellist', id: PAGE_KEY, order: 3, label: () => '主线' },
+            PanelIcon,
+          ),
+        );
+        ctx.slots.inject('main', function* () {
+          yield ctx.slots.register({ name: 'main', key: PAGE_KEY }, Page);
+        });
+        ctx.slots.inject('sidebar.workspaces.session.menu.item', () =>
+          ctx.slots.register(
+            { name: 'sidebar.workspaces.session.menu.item', id: 'goal-graph-attach', order: 500 },
+            SessionMenuAttach,
+          ),
+        );
+      },
+    };
+  },
+});

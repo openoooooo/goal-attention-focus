@@ -1,0 +1,23 @@
+# AGENTS.md
+
+## 测试：另起一个独立的测试 profile
+
+要测这个插件，**不要在当前正在用的那个 DSH 里测**。`client.js` 跑在浏览器里，一个渲染错误
+就能把当前页面卡死；而且重启当前 profile 会打断正在进行的对话和任务。两种情况都得等人来处理。
+
+正确做法：**起一个新的、一次性的 profile 来测，测完直接停掉。** 它有自己的 profile 目录、
+端口和进程，启停都方便，不需要人介入。比如：
+
+```bash
+DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
+```
+
+- 新 profile 在 `$DSH_HOME/profiles/<name>` 下复制一份 `goalgraph-dev` 的 `package.json`
+  和 `cordis.patch.yml`（或 `dsh web` 模板 + 本仓库的 patch），再把
+  `@local/dsh-goal-graph` 用 `link:` 指回本项目，这样测的就是正在改的代码。
+- 端口换个没人用的；浏览器脚本走 `scripts/_pw.mjs`，用 `GG_PORT` / `GG_LOG` 指到新实例。
+- 测完 `kill` 掉那个进程、删掉 profile 目录，下次从干净状态开始。
+- 纯逻辑测试（`npm test`）和 DSH 无关，随时能跑。
+
+不要 `kill` 当前实例，也不要改它的 `DSH_HOME`（你的环境里通常就有 `DSH_HOME`，启动新实例时
+要显式指定，别让它继承）。

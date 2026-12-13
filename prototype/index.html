@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>目标关系图 · 原型</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --border: #2a303b;
+    --text: #e6e9ef;
+    --text-dim: #8b94a5;
+    --accent: #4f8cff;
+    --open: #6b7688;
+    --doing: #f0a020;
+    --done: #2fb872;
+    --blocked: #e05252;
+    --edge: #3a4250;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; flex-direction: column;
+    font-size: 13px;
+  }
+
+  /* 顶栏 */
+  .topbar {
+    height: 44px; display: flex; align-items: center; gap: 12px;
+    padding: 0 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .topbar .title { font-weight: 600; font-size: 14px; }
+  .topbar .sep { width: 1px; height: 18px; background: var(--border); }
+  .btn {
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+    padding: 5px 11px; border-radius: 6px; cursor: pointer; font-size: 12px;
+    transition: .15s;
+  }
+  .btn:hover { background: #252a35; border-color: #3a4250; }
+  .btn.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.ghost { background: transparent; }
+  .spacer { flex: 1; }
+  .hint { color: var(--text-dim); font-size: 11px; }
+
+  /* 主区 */
+  .main { flex: 1; display: flex; min-height: 0; }
+
+  /* 画布 */
+  .canvas-wrap { flex: 1; position: relative; overflow: hidden; cursor: grab; }
+  .canvas-wrap.dragging { cursor: grabbing; }
+  .canvas {
+    position: absolute; top: 0; left: 0;
+    transform-origin: 0 0;
+    width: 4000px; height: 3000px;
+  }
+  svg.edges { position: absolute; top: 0; left: 0; width: 4000px; height: 3000px; overflow: visible; }
+  svg.edges path { fill: none; stroke: var(--edge); stroke-width: 2; }
+  svg.edges path.hover { stroke: var(--accent); }
+
+  /* 节点 */
+  .node {
+    position: absolute; width: 210px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 9px; cursor: default;
+    transition: border-color .15s, box-shadow .15s;
+    user-select: none;
+  }
+  .node:hover { border-color: #3f4859; }
+  .node.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(79,140,255,.25); }
+  .node .head {
+    display: flex; align-items: flex-start; gap: 7px; padding: 10px 11px 8px;
+    cursor: move;
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; margin-top: 5px; }
+  .dot.open { background: var(--open); }
+  .dot.doing { background: var(--doing); }
+  .dot.done { background: var(--done); }
+  .dot.blocked { background: var(--blocked); }
+  .node .t { font-weight: 600; font-size: 13px; line-height: 1.35; word-break: break-word; }
+  .node .body-txt {
+    padding: 0 11px 9px; color: var(--text-dim); font-size: 11.5px; line-height: 1.5;
+    max-height: 46px; overflow: hidden;
+  }
+  .node .foot {
+    display: flex; align-items: center; gap: 6px;
+    padding: 7px 11px; border-top: 1px solid var(--border);
+    font-size: 11px; color: var(--text-dim);
+  }
+  .badge {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 1px 7px; font-size: 10.5px;
+  }
+  .badge.sessions { color: #9ab4e8; border-color: #2f3b52; }
+  .ports { position: absolute; inset: 0; pointer-events: none; }
+  .port {
+    position: absolute; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--panel); border: 1.5px solid var(--edge);
+    pointer-events: auto; cursor: crosshair;
+  }
+  .port:hover { border-color: var(--accent); background: var(--accent); }
+  .port.left { left: -5px; top: 50%; margin-top: -5px; }
+  .port.right { right: -5px; top: 50%; margin-top: -5px; }
+
+  /* 右侧面板 */
+  .side {
+    width: 320px; background: var(--panel); border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .side.hidden { display: none; }
+  .side .sh { padding: 12px 14px; border-bottom: 1px solid var(--border); }
+  .side .sh .st { font-weight: 600; font-size: 13.5px; margin-bottom: 4px; }
+  .side .sh .ss { color: var(--text-dim); font-size: 11.5px; }
+  .side .sb { flex: 1; overflow-y: auto; padding: 12px 14px; }
+  .sec-title {
+    font-size: 11px; color: var(--text-dim); text-transform: uppercase;
+    letter-spacing: .5px; margin: 14px 0 8px;
+  }
+  .sec-title:first-child { margin-top: 0; }
+  .field { margin-bottom: 10px; }
+  .field label { display: block; font-size: 11px; color: var(--text-dim); margin-bottom: 4px; }
+  .field input, .field textarea, .field select {
+    width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 6px; padding: 7px 9px; font-size: 12px; font-family: inherit;
+    resize: vertical;
+  }
+  .field textarea { min-height: 70px; line-height: 1.5; }
+  .field input:focus, .field textarea:focus, .field select:focus {
+    outline: none; border-color: var(--accent);
+  }
+
+  /* 会话条目 */
+  .sess {
+    display: flex; align-items: center; gap: 8px; padding: 8px 9px;
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 7px;
+    margin-bottom: 6px;
+  }
+  .sess .info { flex: 1; min-width: 0; }
+  .sess .sn { font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sess .sm { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+  .sess select {
+    background: var(--bg); border: 1px solid var(--border); color: var(--text);
+    border-radius: 5px; font-size: 10.5px; padding: 2px 4px;
+  }
+  .sess .del { cursor: pointer; color: var(--text-dim); font-size: 14px; padding: 0 3px; }
+  .sess .del:hover { color: var(--blocked); }
+  .multi-warn {
+    background: #2b2417; border: 1px solid #5c4a1e; color: #d8b25c;
+    padding: 6px 9px; border-radius: 6px; font-size: 10.5px; margin-bottom: 8px;
+    line-height: 1.45;
+  }
+
+  /* 图例 */
+  .legend {
+    position: absolute; left: 14px; bottom: 14px;
+    background: rgba(23,26,33,.92); border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 12px; font-size: 11px; color: var(--text-dim);
+    display: flex; flex-direction: column; gap: 5px; backdrop-filter: blur(6px);
+  }
+  .legend .row { display: flex; align-items: center; gap: 6px; }
+
+  /* 缩放工具 */
+  .zoom {
+    position: absolute; right: 14px; bottom: 14px;
+    display: flex; gap: 4px; background: rgba(23,26,33,.92);
+    border: 1px solid var(--border); border-radius: 8px; padding: 4px;
+  }
+  .zoom button {
+    width: 26px; height: 26px; background: transparent; border: none; color: var(--text);
+    cursor: pointer; border-radius: 5px; font-size: 14px;
+  }
+  .zoom button:hover { background: var(--panel-2); }
+  .zoom .lvl { padding: 0 8px; display: flex; align-items: center; font-size: 11px; color: var(--text-dim); }
+
+  /* 空态 */
+  .empty-tip {
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    color: var(--text-dim); text-align: center; font-size: 13px; line-height: 1.8;
+    pointer-events: none;
+  }
+  .kbd {
+    background: var(--panel-2); border: 1px solid var(--border); border-bottom-width: 2px;
+    border-radius: 4px; padding: 1px 5px; font-size: 11px; font-family: monospace;
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <span class="title">目标关系图</span>
+  <span class="sep"></span>
+  <button class="btn" id="addNode">+ 新建节点</button>
+  <span class="sep"></span>
+  <button class="btn ghost active" id="fitView">适应视图</button>
+  <span class="sep"></span>
+  <span class="hint">双击空白处新建节点 · 从节点右侧圆点拖到另一节点连线 · 点击节点编辑</span>
+  <span class="spacer"></span>
+  <span class="hint" id="stat"></span>
+</div>
+
+<div class="main">
+  <div class="canvas-wrap" id="wrap">
+    <div class="canvas" id="canvas">
+      <svg class="edges" id="edges">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5"
+                  markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#3a4250"/>
+          </marker>
+        </defs>
+      </svg>
+      <!-- 节点由 JS 渲染 -->
+    </div>
+    <div class="empty-tip" id="emptyTip">双击空白处创建第一个节点</div>
+    <div class="legend">
+      <div class="row"><span class="dot open"></span> 未开始</div>
+      <div class="row"><span class="dot doing"></span> 进行中</div>
+      <div class="row"><span class="dot done"></span> 已完成</div>
+      <div class="row"><span class="dot blocked"></span> 阻塞</div>
+    </div>
+    <div class="zoom">
+      <button id="zoomOut">−</button>
+      <span class="lvl" id="zoomLvl">100%</span>
+      <button id="zoomIn">+</button>
+      <button id="zoomReset" title="重置">⤾</button>
+    </div>
+  </div>
+
+  <div class="side hidden" id="side">
+    <div class="sh">
+      <div class="st" id="sideTitle">节点</div>
+      <div class="ss" id="sideSub">选择一个节点查看详情</div>
+    </div>
+    <div class="sb" id="sideBody"></div>
+  </div>
+</div>
+
+<script>
+// ============ 数据模型 ============
+let state = {
+  nodes: [
+    {
+      id: 'n1', title: '做一个软件 A', body: '目标是交付一个可用的软件 A，包含需求、设计、实现三个阶段。',
+      x: 460, y: 60, status: 'doing', collapsed: false
+    },
+    {
+      id: 'n2', title: '需求梳理', body: '搞清楚要做成什么样，产出需求文档。',
+      x: 180, y: 220, status: 'doing', collapsed: false
+    },
+    {
+      id: 'n3', title: '架构设计', body: '确定技术选型与模块划分。',
+      x: 460, y: 220, status: 'open', collapsed: false
+    },
+    {
+      id: 'n4', title: '编码实现', body: '按设计实现功能。',
+      x: 740, y: 220, status: 'open', collapsed: false
+    },
+    {
+      id: 'n5', title: '1.1 用户调研', body: '访谈 10 个目标用户，产出调研结论。',
+      x: 40, y: 400, status: 'done', collapsed: false
+    },
+    {
+      id: 'n6', title: '1.2 竞品分析', body: '分析 3 个竞品的功能与定价。',
+      x: 290, y: 400, status: 'doing', collapsed: false
+    },
+    {
+      id: 'n7', title: '1.3 需求文档', body: '汇总成正式需求文档。',
+      x: 180, y: 560, status: 'open', collapsed: false
+    }
+  ],
+  edges: [
+    { id: 'e1', from: 'n1', to: 'n2' },
+    { id: 'e2', from: 'n1', to: 'n3' },
+    { id: 'e3', from: 'n1', to: 'n4' },
+    { id: 'e4', from: 'n2', to: 'n5' },
+    { id: 'e5', from: 'n2', to: 'n6' },
+    { id: 'e6', from: 'n2', to: 'n7' }
+  ],
+  // 会话绑定：多对多核心
+  links: [
+    { id: 'l1', nodeId: 'n5', sessionId: 's1', title: '用户访谈脚本设计', status: 'done' },
+    { id: 'l2', nodeId: 'n5', sessionId: 's2', title: '访谈记录整理', status: 'done' },
+    { id: 'l3', nodeId: 'n6', sessionId: 's2', title: '访谈记录整理', status: 'doing' }, // 同一会话挂两个节点
+    { id: 'l4', nodeId: 'n6', sessionId: 's3', title: '竞品功能对比表', status: 'doing' }
+  ]
+};
+state.edges = state.edges.filter((e, i, a) => a.findIndex(x => x.from === e.from && x.to === e.to) === i);
+
+// 模拟会话库（真实插件里来自 DSH）
+const sessionLib = [
+  { id: 's1', title: '用户访谈脚本设计' },
+  { id: 's2', title: '访谈记录整理' },
+  { id: 's3', title: '竞品功能对比表' },
+  { id: 's4', title: '需求文档初稿' }
+];
+
+// ============ 画布变换 ============
+let view = { x: 0, y: 0, scale: 1 };
+let selectedId = null;
+let connecting = null; // { fromId }
+let dragNode = null;
+
+const wrap = document.getElementById('wrap');
+const canvasEl = document.getElementById('canvas');
+const edgesEl = document.getElementById('edges');
+const side = document.getElementById('side');
+const sideBody = document.getElementById('sideBody');
+
+function applyView() {
+  canvasEl.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+  document.getElementById('zoomLvl').textContent = Math.round(view.scale * 100) + '%';
+}
+
+// ============ 渲染 ============
+function nodeById(id) { return state.nodes.find(n => n.id === id); }
+function linksOf(nodeId) { return state.links.filter(l => l.nodeId === nodeId); }
+
+function render() {
+  // 清掉旧节点
+  canvasEl.querySelectorAll('.node').forEach(el => el.remove());
+
+  state.nodes.forEach(n => {
+    const el = document.createElement('div');
+    el.className = 'node' + (selectedId === n.id ? ' selected' : '');
+    el.style.left = n.x + 'px';
+    el.style.top = n.y + 'px';
+    el.dataset.id = n.id;
+
+    const ls = linksOf(n.id);
+    const doneCount = ls.filter(l => l.status === 'done').length;
+
+    el.innerHTML = `
+      <div class="head">
+        <span class="dot ${n.status}"></span>
+        <span class="t">${escapeHtml(n.title)}</span>
+      </div>
+      <div class="body-txt">${escapeHtml(n.body || '')}</div>
+      <div class="foot">
+        <span class="badge sessions">${ls.length} 个会话</span>
+        ${ls.length ? `<span>${doneCount}/${ls.length} 完成</span>` : ''}
+      </div>
+      <div class="ports">
+        <div class="port left" data-port="in"></div>
+        <div class="port right" data-port="out"></div>
+      </div>
+    `;
+
+    el.addEventListener('mousedown', onNodeDown);
+    canvasEl.appendChild(el);
+  });
+
+  renderEdges();
+  updateEmptyTip();
+  updateStat();
+}
+
+function nodeH(id) {
+  const el = canvasEl.querySelector(`.node[data-id="${id}"]`);
+  return el ? el.offsetHeight : 100;
+}
+const NODE_W = 210;
+
+function renderEdges() {
+  // 只移除 path，保留 <defs> 里的箭头定义
+  edgesEl.querySelectorAll('path:not(defs path)').forEach(p => {
+    if (!p.closest('defs')) p.remove();
+  });
+  state.edges.forEach(e => {
+    const a = nodeById(e.from), b = nodeById(e.to);
+    if (!a || !b) return;
+    if (a.collapsed) return;
+
+    const ah = nodeH(a.id), bh = nodeH(b.id);
+    // 端口在节点左右边缘中部
+    const ax = a.x + NODE_W, ay = a.y + ah / 2;
+    const bx = b.x,          by = b.y + bh / 2;
+
+    let d;
+    if (bx >= ax) {
+      // 目标在右侧：标准 S 形曲线
+      const dx = Math.max(50, (bx - ax) * 0.5);
+      d = `M ${ax} ${ay} C ${ax + dx} ${ay}, ${bx - dx} ${by}, ${bx} ${by}`;
+    } else {
+      // 目标在左侧：贴着两者下方绕行，只用一个小间距
+      const midY = Math.max(a.y + ah, b.y + bh) + 26;
+      d = `M ${ax} ${ay} C ${ax + 26} ${ay + 40}, ${ax + 26} ${midY}, ${(ax + bx) / 2} ${midY} `
+        + `C ${bx - 26} ${midY}, ${bx - 26} ${by + 40}, ${bx} ${by}`;
+    }
+
+    const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    p.setAttribute('d', d);
+    p.setAttribute('marker-end', 'url(#arrow)');
+    p.dataset.id = e.id;
+    edgesEl.appendChild(p);
+  });
+}
+
+function updateEmptyTip() {
+  document.getElementById('emptyTip').style.display = state.nodes.length ? 'none' : 'block';
+}
+
+function updateStat() {
+  const nc = state.nodes.length, ec = state.edges.length, lc = state.links.length;
+  document.getElementById('stat').textContent = `${nc} 节点 · ${ec} 连线 · ${lc} 会话绑定`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ============ 侧栏 ============
+function openSide(nodeId) {
+  const n = nodeById(nodeId);
+  if (!n) return;
+  side.classList.remove('hidden');
+  document.getElementById('sideTitle').textContent = n.title;
+  document.getElementById('sideSub').textContent = `节点 ${n.id}`;
+
+  const ls = linksOf(n.id);
+  const sessionOptions = sessionLib.map(s => `<option value="${s.id}">${escapeHtml(s.title)}</option>`).join('');
+
+  // 找出这些会话还挂在哪些其他节点
+  const multi = {};
+  ls.forEach(l => {
+    const others = state.links.filter(x => x.sessionId === l.sessionId && x.nodeId !== n.id);
+    if (others.length) multi[l.sessionId] = others;
+  });
+
+  sideBody.innerHTML = `
+    <div class="sec-title">节点内容</div>
+    <div class="field">
+      <label>标题</label>
+      <input id="fTitle" value="${escapeHtml(n.title)}">
+    </div>
+    <div class="field">
+      <label>正文</label>
+      <textarea id="fBody">${escapeHtml(n.body || '')}</textarea>
+    </div>
+    <div class="field">
+      <label>节点状态</label>
+      <select id="fStatus">
+        <option value="open" ${n.status === 'open' ? 'selected' : ''}>未开始</option>
+        <option value="doing" ${n.status === 'doing' ? 'selected' : ''}>进行中</option>
+        <option value="done" ${n.status === 'done' ? 'selected' : ''}>已完成</option>
+        <option value="blocked" ${n.status === 'blocked' ? 'selected' : ''}>阻塞</option>
+      </select>
+    </div>
+
+    <div class="sec-title">关联会话（${ls.length}）</div>
+    ${Object.keys(multi).length ? `<div class="multi-warn">⚡ 有 ${Object.keys(multi).length} 个会话同时关联了其他节点，改动状态只影响本条绑定。</div>` : ''}
+    <div id="sessionList">
+      ${ls.length ? ls.map(l => {
+        const others = state.links.filter(x => x.sessionId === l.sessionId && x.nodeId !== n.id);
+        const ownerNames = others.map(o => {
+          const on = nodeById(o.nodeId);
+          return on ? on.title : o.nodeId;
+        });
+        return `
+        <div class="sess" data-link="${l.id}">
+          <div class="info">
+            <div class="sn">${escapeHtml(l.title)}</div>
+            <div class="sm">${others.length ? `↗ 也挂在：${ownerNames.map(escapeHtml).join('、')}` : '仅此节点'}</div>
+          </div>
+          <select class="lstatus" data-link="${l.id}">
+            <option value="todo" ${l.status === 'todo' ? 'selected' : ''}>待开始</option>
+            <option value="doing" ${l.status === 'doing' ? 'selected' : ''}>进行中</option>
+            <option value="done" ${l.status === 'done' ? 'selected' : ''}>已完成</option>
+            <option value="archived" ${l.status === 'archived' ? 'selected' : ''}>归档</option>
+          </select>
+          <span class="del" data-link="${l.id}" title="解除绑定">×</span>
+        </div>`;
+      }).join('') : '<div style="color:var(--text-dim);font-size:11.5px;padding:6px 0">还没有关联会话</div>'}
+    </div>
+    <div class="field" style="margin-top:8px">
+      <label>关联一个已有会话</label>
+      <div style="display:flex;gap:6px">
+        <select id="pickSession" style="flex:1">${sessionOptions}</select>
+        <button class="btn" id="doLink">关联</button>
+      </div>
+    </div>
+    <div style="color:var(--text-dim);font-size:10.5px;line-height:1.5;margin-top:6px">
+      同一会话可以关联到多个节点，不会复制会话本身。
+    </div>
+  `;
+
+  // 绑定事件
+  document.getElementById('fTitle').oninput = e => { n.title = e.target.value; refreshNodeTitle(n); };
+  document.getElementById('fBody').oninput = e => { n.body = e.target.value; refreshNodeBody(n); };
+  document.getElementById('fStatus').onchange = e => { n.status = e.target.value; render(); openSide(n.id); };
+
+  sideBody.querySelectorAll('.lstatus').forEach(sel => {
+    sel.onchange = e => {
+      const l = state.links.find(x => x.id === sel.dataset.link);
+      if (l) { l.status = e.target.value; render(); openSide(n.id); }
+    };
+  });
+  sideBody.querySelectorAll('.del').forEach(d => {
+    d.onclick = () => {
+      state.links = state.links.filter(x => x.id !== d.dataset.link);
+      render(); openSide(n.id);
+    };
+  });
+  const doLink = document.getElementById('doLink');
+  if (doLink) doLink.onclick = () => {
+    const sid = document.getElementById('pickSession').value;
+    const s = sessionLib.find(x => x.id === sid);
+    if (!s) return;
+    if (ls.some(l => l.sessionId === sid)) return;
+    state.links.push({ id: 'l' + Date.now(), nodeId: n.id, sessionId: sid, title: s.title, status: 'todo' });
+    render(); openSide(n.id);
+  };
+}
+
+function refreshNodeTitle(n) {
+  const el = canvasEl.querySelector(`.node[data-id="${n.id}"] .t`);
+  if (el) el.textContent = n.title;
+  document.getElementById('sideTitle').textContent = n.title;
+}
+function refreshNodeBody(n) {
+  const el = canvasEl.querySelector(`.node[data-id="${n.id}"] .body-txt`);
+  if (el) el.textContent = n.body;
+}
+
+function closeSide() {
+  side.classList.add('hidden');
+  selectedId = null;
+  render();
+}
+
+// ============ 交互：节点拖拽 ============
+function onNodeDown(e) {
+  if (e.target.classList.contains('port')) {
+    e.stopPropagation();
+    if (e.target.dataset.port === 'out') {
+      const id = e.target.closest('.node').dataset.id;
+      connecting = { fromId: id };
+      e.preventDefault();
+    }
+    return;
+  }
+  const el = e.target.closest('.node');
+  const id = el.dataset.id;
+  selectedId = id;
+  render();
+  openSide(id);
+
+  if (e.target.closest('.head')) {
+    const n = nodeById(id);
+    dragNode = { id, startX: e.clientX, startY: e.clientY, ox: n.x, oy: n.y };
+    e.preventDefault();
+  }
+}
+
+document.addEventListener('mousemove', e => {
+  if (dragNode) {
+    const n = nodeById(dragNode.id);
+    n.x = dragNode.ox + (e.clientX - dragNode.startX) / view.scale;
+    n.y = dragNode.oy + (e.clientY - dragNode.startY) / view.scale;
+    const el = canvasEl.querySelector(`.node[data-id="${n.id}"]`);
+    if (el) { el.style.left = n.x + 'px'; el.style.top = n.y + 'px'; }
+    renderEdges();
+  }
+});
+
+document.addEventListener('mouseup', e => {
+  if (dragNode) { dragNode = null; return; }
+  if (connecting) {
+    const target = e.target.closest && e.target.closest('.node');
+    if (target && target.dataset.id !== connecting.fromId) {
+      const toId = target.dataset.id;
+      const exists = state.edges.some(x => x.from === connecting.fromId && x.to === toId);
+      if (!exists) {
+        state.edges.push({ id: 'e' + Date.now(), from: connecting.fromId, to: toId });
+        render();
+      }
+    }
+    connecting = null;
+  }
+});
+
+// ============ 交互：画布平移/缩放 ============
+let panning = null;
+wrap.addEventListener('mousedown', e => {
+  if (e.target === wrap || e.target === canvasEl || e.target === edgesEl) {
+    panning = { x: e.clientX, y: e.clientY, vx: view.x, vy: view.y };
+    wrap.classList.add('dragging');
+    if (e.target === wrap || e.target === canvasEl) {
+      if (selectedId) closeSide();
+    }
+  }
+});
+document.addEventListener('mousemove', e => {
+  if (panning) {
+    view.x = panning.vx + (e.clientX - panning.x);
+    view.y = panning.vy + (e.clientY - panning.y);
+    applyView();
+  }
+});
+document.addEventListener('mouseup', () => { panning = null; wrap.classList.remove('dragging'); });
+
+wrap.addEventListener('wheel', e => {
+  e.preventDefault();
+  const rect = wrap.getBoundingClientRect();
+  const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  const oldScale = view.scale;
+  const factor = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+  let newScale = oldScale * factor;
+  newScale = Math.min(2.5, Math.max(0.2, newScale));
+  view.x = mx - (mx - view.x) * (newScale / oldScale);
+  view.y = my - (my - view.y) * (newScale / oldScale);
+  view.scale = newScale;
+  applyView();
+}, { passive: false });
+
+// 双击空白新建
+wrap.addEventListener('dblclick', e => {
+  if (e.target.closest('.node')) return;
+  const rect = wrap.getBoundingClientRect();
+  const x = (e.clientX - rect.left - view.x) / view.scale;
+  const y = (e.clientY - rect.top - view.y) / view.scale;
+  const id = 'n' + Date.now();
+  state.nodes.push({ id, title: '新节点', body: '', x: x - 105, y: y - 20, status: 'open', collapsed: false });
+  render();
+  selectedId = id;
+  render();
+  openSide(id);
+  setTimeout(() => {
+    const inp = document.getElementById('fTitle');
+    if (inp) { inp.focus(); inp.select(); }
+  }, 0);
+});
+
+// 顶部按钮
+document.getElementById('addNode').onclick = () => {
+  const rect = wrap.getBoundingClientRect();
+  const x = (rect.width / 2 - view.x) / view.scale;
+  const y = (rect.height / 3 - view.y) / view.scale;
+  const id = 'n' + Date.now();
+  state.nodes.push({ id, title: '新节点', body: '', x: x - 105, y, status: 'open', collapsed: false });
+  render();
+  selectedId = id;
+  render();
+  openSide(id);
+};
+
+document.getElementById('fitView').onclick = () => {
+  if (!state.nodes.length) return;
+  const minX = Math.min(...state.nodes.map(n => n.x));
+  const minY = Math.min(...state.nodes.map(n => n.y));
+  const maxX = Math.max(...state.nodes.map(n => n.x + 210));
+  const maxY = Math.max(...state.nodes.map(n => n.y + 120));
+  const rect = wrap.getBoundingClientRect();
+  const pad = 60;
+  const sx = (rect.width - pad * 2) / (maxX - minX);
+  const sy = (rect.height - pad * 2) / (maxY - minY);
+  view.scale = Math.min(1.4, Math.max(0.2, Math.min(sx, sy)));
+  view.x = pad - minX * view.scale;
+  view.y = pad - minY * view.scale;
+  applyView();
+};
+
+document.getElementById('zoomIn').onclick = () => { view.scale = Math.min(2.5, view.scale * 1.2); applyView(); };
+document.getElementById('zoomOut').onclick = () => { view.scale = Math.max(0.2, view.scale / 1.2); applyView(); };
+document.getElementById('zoomReset').onclick = () => { view.scale = 1; applyView(); };
+
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') { connecting = null; closeSide(); }
+});
+
+// ============ 启动 ============
+render();
+applyView();
+document.getElementById('fitView').click();
+</script>
+</body>
+</html>

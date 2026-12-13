@@ -1,0 +1,36 @@
+# ---------- 依赖 ----------
+node_modules/
+.pnpm-store/
+
+# ---------- 验证产物 ----------
+# scripts/*.mjs 每次跑都会把截图写到这里（scripts/_pw.mjs 的 SHOTS），全是临时证据
+.shots/
+# Playwright CLI 在 prototype/ 下留下的 page/console 快照
+.playwright-cli/
+*.log
+
+# ---------- 本地 harness / 技能 ----------
+# 第三方技能源码（mattpocock/skills 固定版本副本），由 .agents/skills 软链接引用
+.dsh/vendor/
+# 个人技能入口：指向 .dsh/vendor/ 的相对链接，各人按需自己装
+.agents/skills/
+
+# ---------- 编辑器 / 系统 ----------
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# ---------- 运行时本地数据 ----------
+# DSH 域数据落在 profile 里，这里兜住可能被误写到项目内的状态文件
+data/
+*.local.json
+
+# ---------- 临时 / 备份 ----------
+*.bak
+*.bak.*
+*.tmp
+temp/
+tmp/
