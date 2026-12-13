@@ -2127,6 +2127,7 @@ window.__ModuleLoader__.load({
       const [depPick, setDepPick] = React.useState(null);
       const [error, setError] = React.useState(null);
       const [toast, setToast] = React.useState(null);
+      const dismissToast = React.useCallback(() => setToast(null), []);
       const [modal, setModal] = React.useState(null);
       const [newGraph, setNewGraph] = React.useState('');
       /** The header's 建图 input: the one place that always makes a graph. */
@@ -3187,10 +3188,12 @@ return h('div', { className: 'gg-page' },
           onCancel: () => setModal(null),
           onSubmit: (body) => { const task = modal.task; setModal(null); void submitDelegate(task, body); },
         }) : null,
+        // `dismissToast` is stable: a fresh arrow per render would re-arm the
+        // toast's countdown, so the box never closes while the page re-renders.
         toast ? h(Toast, {
           text: typeof toast === 'string' ? toast : toast.text,
           action: typeof toast === 'string' ? null : toast.action,
-          onDone: () => setToast(null),
+          onDone: dismissToast,
         }) : null,
       );
     }
@@ -3202,10 +3205,12 @@ return h('div', { className: 'gg-page' },
      * @returns {any} the toast.
      */
     function Toast({ text, action, onDone }) {
+      // Keyed on the text, not on the handler: a re-render must not restart the
+      // countdown (the box would never close while the page keeps re-rendering).
       React.useEffect(() => {
         const timer = setTimeout(onDone, action ? 6000 : 2600);
         return () => clearTimeout(timer);
-      }, [text, action, onDone]);
+      }, [text, action]);
       const [pending, setPending] = React.useState(false);
       const undo = async () => {
         if (pending) return;

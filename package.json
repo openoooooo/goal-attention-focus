@@ -1,6 +1,6 @@
 {
   "name": "@local/goal-attention-focus",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Goal attention focus for DSH: graphs, task tree, dependencies and executors.",
   "type": "module",
   "main": "./index.mjs",
