@@ -16,23 +16,38 @@ description: 把 goal-attention-focus 仓库的改动发布成新版本，更新
 | `~/dsh_plugin/stable-goal-attention-focus` | **worktree**，内容固定在某个 tag | **DSH profile 实际加载它** | ❌ 只读使用，只切版本 |
 | `~/dsh_agent_workspaces/goal-attention-focus` | Superagent 的专用克隆 | agent 干活 | ❌ 人不要碰 |
 
-profile 里是这么写的（`DSH_HOME/profiles/<name>/package.json`）：
+profile 里是这么写的（`<某个 DSH_HOME>/profiles/<name>/package.json`）。
+下面的路径要用你查到的真实 DSH_HOME 替换，**本文件里不写死任何 DSH_HOME**：
 
 ```json
 "@local/goal-attention-focus": "link:/home/zzz/dsh_plugin/stable-goal-attention-focus"
 ```
 
+工作目录、正在跑的 profile、别的 DSH_HOME —— 这三者是**独立**的。
+“当前 profile”只由运行时决定：先按上面的方法枚举运行中的进程，
+不要因为环境里有个 `DSH_HOME` 就默认它是用户在用的那个。
+
 `link:` 只能指向**目录**，指不了 tag。所以 stable 是一个 **`git worktree`**：
 同一个仓库的另一个检出，`HEAD` 停在某个 tag 上。DSH 读它的时候完全不知道 git 的存在，
 只看目录里的 `package.json` 和 `index.mjs`。
 
-**哪些 profile 加载了它**（当前 3 个）：
+**哪些 profile 加载了它**：没有固定答案，也不要猜一个 `DSH_HOME` 去查。
+本机同时存在多个 `DSH_HOME`（各自一套 profile），哪个装了、哪个在跑，随时会变。
+先枚举出来：
 
 ```bash
+# 1. 从正在跑的 dsh 进程看它在哪个 DSH_HOME、什么端口
+ps -eo pid,args | grep "dsh web" | grep -v grep
+for pid in $(pgrep -f "dsh web"); do
+  printf '%s ' "$pid"; tr '\0' '\n' < /proc/$pid/environ | grep '^DSH_HOME=' || echo "(unset)"
+done
+
+# 2. 在这些 DSH_HOME 里找谁 link 了 stable
 grep -l "stable-goal-attention-focus" \
-  /home/zzz/dsh_env/work02/profiles/*/package.json \
-  /home/zzz/dsh_env-gg/profiles/*/package.json 2>/dev/null | grep -v '\.bak'
+  /path/to/any/DSH_HOME/profiles/*/package.json 2>/dev/null | grep -v '\.bak'
 ```
+
+工作目录和任一进程的 `DSH_HOME` 都可以不一样；**“当前 profile”永远是运行时事实，不是路径常量。**
 
 ## 发布流程
 
@@ -88,22 +103,26 @@ git status --short           # 必须为空；有改动说明有人在 stable �
 
 ### 5. 重启 DSH 让它生效
 
-profile 的模块加载发生在启动时，**改文件不会热更新插件本体**。重启加载了它的 profile：
+profile 的模块加载发生在启动时，**改文件不会热更新插件本体**。要重启哪一份，
+取决于**用户此刻在用哪个实例**——从运行中的进程现场读，不要套用任何固定路径或端口：
 
 ```bash
-# 你正在用的（8030）
-DSH_HOME=/home/zzz/dsh_env/work02 dsh web --host 127.0.0.1 --port 8030 --no-open --trusted-host <原来的参数>
+# 找出每个 dsh web 进程的 DSH_HOME、端口、原有启动参数
+ps -eo pid,args | grep "dsh web" | grep -v grep
 ```
 
+重启命令要**原样复刻**该进程的 `DSH_HOME` 和全部参数（`--host` / `--port` /
+`--trusted-host` / `--public-url` …）；漏了哪个参数，重启出来的就不是同一个实例。
+
 重启会中断进行中的会话，**挑时间做，不要替用户擅自重启**。
-如果只是想让用户自己去重启，就告诉他"重启后生效"。
+如果只是想让用户自己去重启，就告诉他"重启后生效"，并把上面查到的确切命令给他。
 
 ### 6. 验证
 
 ```bash
-# 侧栏应出现「主线」入口；或者直接打 API：
-# 打开 http://127.0.0.1:8030/?token=<日志里的 token> 拿 cookie，然后：
-curl -sS -b <cookie> "http://127.0.0.1:8030/goal-graph/api/graphs"
+# 侧栏应出现「主线」入口；或者直接打 API（端口用第 5 步查到的那个）：
+# 打开 http://127.0.0.1:<port>/?token=<日志里的 token> 拿 cookie，然后：
+curl -sS -b <cookie> "http://127.0.0.1:<port>/goal-graph/api/graphs"
 # 期望 {"ok":true,"data":[...]}
 ```
 
@@ -111,13 +130,17 @@ curl -sS -b <cookie> "http://127.0.0.1:8030/goal-graph/api/graphs"
 测完停掉并删目录：
 
 ```bash
-TESTHOME=/home/zzz/dsh_env/relcheck && rm -rf "$TESTHOME" && mkdir -p "$TESTHOME/profiles/relcheck"
-printf '{\n "name":"p","private":true,\n "dependencies":{"@local/goal-attention-focus":"link:/home/zzz/dsh_plugin/stable-goal-attention-focus"},\n "dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-web-app","@local/goal-attention-focus"]}}\n}\n' > "$TESTHOME/profiles/relcheck/package.json"
+TESTHOME=$(mktemp -d) && mkdir -p "$TESTHOME/profiles/relcheck"   # 一次性，别写死路径
+printf '{\n "name":"p","private":true,\n "dependencies":{"@local/goal-attention-focus":"link:/home/zzz/dsh_plugin/stable-goal-attention-focus","@deepseek-ai/dsh-storage-domain":"<和主 profile 同版本>"},\n "dsh":{"profile":{"bundles":["@deepseek-ai/dsh-base","@deepseek-ai/dsh-web-app","@local/goal-attention-focus"]}}\n}\n' > "$TESTHOME/profiles/relcheck/package.json"
 printf '[]\n' > "$TESTHOME/profiles/relcheck/cordis.patch.yml"
 cd ~/dsh_plugin/goal-attention-focus && DSH_HOME="$TESTHOME" dsh plugin --profile relcheck install
-DSH_HOME="$TESTHOME" dsh --profile relcheck --no-open --port 8052   # 另开
+DSH_HOME="$TESTHOME" dsh --profile relcheck --no-open --port <挑一个没人用的>   # 另开
 # 验证后：停进程、rm -rf "$TESTHOME"
 ```
+
+> `@deepseek-ai/dsh-storage-domain` 不能省：`host/deps.mjs` 要从 Harness 安装目录
+> 解析它，而 profile 默认 `autoInstallPeers: false`，不显式装就会报
+> `cannot resolve @deepseek-ai/dsh-storage-domain`。版本和 DSH 本体对齐。
 
 ## 回滚
 
@@ -149,6 +172,8 @@ git tag -a v0.1.2 -m "v0.1.2: 回滚 ..." && git push origin v0.1.2
 | profile 说找不到 `@local/goal-attention-focus` | 软链或 `package.json` 里的 link 路径不对 | 检查 `<profile>/node_modules/@local/goal-attention-focus` 指向 stable，且 `package.json` 里 `link:` 路径一致 |
 | 重启了但没变化 | 改的不是 stable，或没重启 | `git describe` 确认 stable 在正确的 tag |
 | 切了 tag 但 DSH 加载的还是旧代码 | 没重启，或重启的是别的 profile | 确认端口、确认 `DSH_HOME` |
+| 插件加载时报 `dsh-goal-graph: cannot resolve @deepseek-ai/dsh-storage-domain` | profile 是 `autoInstallPeers: false`，Harness 包没装进 profile 的 `node_modules` | 在**该 profile** 里 `dsh plugin --profile <name> install @deepseek-ai/dsh-storage-domain@<和 DSH 同版本>`，然后重启 |
+| 以为装到了“当前 profile”，其实装到了另一个 | 照文档里的固定 `DSH_HOME` 操作，和用户实际在用的实例不是同一个 | 以 `ps` + `/proc/<pid>/environ` 查到的为准；装完确认目标 profile 的 `node_modules/@local/...` 指向 stable |
 
 ## 边界
 
