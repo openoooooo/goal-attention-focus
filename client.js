@@ -2124,6 +2124,8 @@ window.__ModuleLoader__.load({
       const [workspaceFilter, setWorkspaceFilter] = React.useState('');
       const [view, setView] = React.useState('today');
       const [selected, setSelected] = React.useState(null);
+      /** The graph list has landed: an empty list means "no graph", not "still loading". */
+      const [graphsLoaded, setGraphsLoaded] = React.useState(false);
       const [depPick, setDepPick] = React.useState(null);
       const [error, setError] = React.useState(null);
       const [toast, setToast] = React.useState(null);
@@ -2228,9 +2230,10 @@ window.__ModuleLoader__.load({
        * The bar always reloads: it is the thing a judgement changes, and a stale
        * bar ("still 等你" after 接受) is what the old `quiet` refresh caused.
        * @param {string|null} id - graph.
+       * @param {() => boolean} [isCurrent] - whether this load still owns the page.
        * @returns {Promise<void>} resolves once loaded and announced.
        */
-      const loadGraph = React.useCallback(async (id) => {
+      const loadGraph = React.useCallback(async (id, isCurrent = () => true) => {
         // Marked loaded only once the board is in: a request that lands meanwhile waits.
         stateRef.current.loadedGraphId = null;
         if (!id) {
@@ -2241,6 +2244,9 @@ window.__ModuleLoader__.load({
           return;
         }
         const board = await call(`/graphs/${id}/board`);
+        // A newer refresh/switch owns the page: its graph must not be overwritten
+        // by a board that was requested earlier (the stale-response race).
+        if (!isCurrent()) return;
         setTasks(board.tasks);
         setLinks(board.links);
         setExecutors(board.executors);
@@ -2252,6 +2258,7 @@ window.__ModuleLoader__.load({
         // `setBar(promise)` would store the promise (our own POSTs resolve to
         // `undefined`, which would blank the bar the same way).
         const barData = await call(`/sessionbar?graphId=${encodeURIComponent(id)}`);
+        if (!isCurrent()) return;
         setBar(barData ?? null);
       }, []);
 
@@ -2300,42 +2307,56 @@ window.__ModuleLoader__.load({
         return json.data;
       }, []);
 
+      /** Newest refresh wins: an older response must not repaint the page. */
+      const refreshSeq = React.useRef(0);
+
       /**
-       * Load everything the page shows: graphs, today with 下一步 (+ yesterday's
-       * leftovers, for the 昨天没做完 candidate), the inbox, both session lists,
-       * then the open graph's board and bar.
+       * Load the page's own state: graphs, today with 下一步 (+ yesterday's
+       * leftovers), the inbox, then the open graph's board and bar.
+       *
+       * The session list is deliberately absent: on a large home folding every
+       * session's title reads the whole corpus, so the graph must not wait for
+       * it, nor pay for it again on every retry. The attach/delegate dialogs
+       * load the list through `loadPicker` when they open.
        * @param {string|null} [id] - graph to open; omitted keeps the current one.
        * @returns {Promise<void>} resolves when the page state is updated.
        */
       const refresh = React.useCallback(async (id = stateRef.current.graphId) => {
+        const seq = refreshSeq.current + 1;
+        refreshSeq.current = seq;
+        const isCurrent = () => seq === refreshSeq.current;
         try {
           const yesterday = localDayOf(Date.now() - 86_400_000);
-          const [graphList, , inboxTasks, sessionsList, tail] = await Promise.all([
+          const [graphList, , inboxTasks, tail] = await Promise.all([
             call('/graphs'),
             // Today first: its sweep (unfinished earlier days → today) must land
             // before the open graph's board is read, or the board's first paint
             // could miss the carried tasks.
             todayCall(),
             call('/inbox'),
-            call('/sessions').catch(() => ({ sessions: [], workspaces: [] })),
             call(`/today?date=${encodeURIComponent(yesterday)}`).catch(() => []),
           ]);
+          // A newer refresh owns the page now: its graph list is the truth.
+          if (!isCurrent()) return;
           setGraphs(graphList);
+          setGraphsLoaded(true);
           setInbox(inboxTasks);
-          setSessions(Array.isArray(sessionsList?.sessions) ? sessionsList.sessions : []);
-          if (Array.isArray(sessionsList?.workspaces)) setWorkspaces(sessionsList.workspaces);
           setYesterdayIds((tail ?? []).map((row) => row.taskId));
           const ranked = [...graphList].sort((left, right) => right.updatedAt - left.updatedAt);
           const wanted = id ?? stateRef.current.graphId;
           const next = wanted && graphList.some((item) => item.id === wanted) ? wanted : (ranked[0]?.id ?? graphList[0]?.id ?? null);
-          stateRef.current.graphsReady = graphList.length > 0;
+          // The list landed, empty or not: the timers below are only for a load
+          // that never arrived, never for "this home has no graph".
+          stateRef.current.graphsLoaded = true;
           setGraphId(next);
-          await loadGraph(next);
+          await loadGraph(next, isCurrent);
+          if (!isCurrent()) return;
           // The drawer is part of the page: refresh it with everything else.
           await loadDetail();
+          if (!isCurrent()) return;
           setError(null);
         } catch (cause) {
-          setError(cause.message);
+          if (isCurrent()) setError(cause.message);
         }
       }, [todayCall, loadGraph, loadDetail]);
 
@@ -2349,7 +2370,7 @@ window.__ModuleLoader__.load({
         // Two more tries only if the first load never landed (the shell sometimes
         // holds the panel's first request until it is interactive).
         const retries = [2000, 6000].map((ms) => setTimeout(() => {
-          if (!stateRef.current.graphsReady) void refresh(null);
+          if (!stateRef.current.graphsLoaded) void refresh(null);
         }, ms));
         return () => retries.forEach(clearTimeout);
       }, [refresh]);
@@ -2480,6 +2501,9 @@ window.__ModuleLoader__.load({
         const row = todayRows.find((item) => item.taskId === task.id);
         try {
           const pack = await call(`/delegate/${task.id}?intent=${encodeURIComponent(row?.intent ?? '')}`);
+          // The dialog's 复用 list is the session list, which the page no longer
+          // reads on every refresh: load it here (scoped to this task) instead.
+          if (sessions.length === 0 || pickerTaskId !== task.id) void loadPicker(task.id);
           setModal({ kind: 'delegate', task, pack });
         } catch (cause) {
           setError(cause.message);
@@ -2883,7 +2907,7 @@ return h('div', { className: 'gg-page' },
               },
             },
             h(Icon, { name: 'graph' }),
-            h('span', { className: 'gg-cur' }, graph ? graph.name : (graphs.length ? '选一张图' : '还没有图')),
+            h('span', { className: 'gg-cur' }, graph ? graph.name : (graphsLoaded ? (graphs.length ? '选一张图' : '还没有图') : '读取中…')),
             h(Icon, { name: 'chevronDown', small: true })),
             // Kept in the DOM when closed (visually hidden), so a script or a
             // keyboard user can still address a graph by its name; aria-expanded
@@ -2976,16 +3000,21 @@ return h('div', { className: 'gg-page' },
                 onSavedLog: () => setLogging(null),
               }) : null,
               view === 'tree' ? h('div', null,
-                !graph ? h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
-                  // Same road as the header box: ask for the name on the page, where
-                  // the user is looking (the header box is the other road to 建图).
-                  h('div', { className: 'gg-firstgraph' },
-                    h('input', {
-                      className: 'gg-input', autoFocus: true, 'aria-label': '新图名字', placeholder: '给这张图起个名字，比如「产品上线」',
-                      value: newGraph, onChange: (event) => setNewGraph(event.target.value),
-                      onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void createGraph(event); } },
-                    }),
-                    h(Btn, { icon: 'plus', variant: 'primary', onClick: (event) => void createGraph(event), disabled: busy || !newGraph.trim() }, '建图')))
+                !graph
+                  // An unloaded list is not an empty home: showing 「还没有图」 here
+                  // is what invited a second graph (and then a refresh storm).
+                  ? (graphsLoaded
+                    ? h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
+                      // Same road as the header box: ask for the name on the page, where
+                      // the user is looking (the header box is the other road to 建图).
+                      h('div', { className: 'gg-firstgraph' },
+                        h('input', {
+                          className: 'gg-input', autoFocus: true, 'aria-label': '新图名字', placeholder: '给这张图起个名字，比如「产品上线」',
+                          value: newGraph, onChange: (event) => setNewGraph(event.target.value),
+                          onKeyDown: (event) => { if (event.key === 'Enter') { event.preventDefault(); void createGraph(event); } },
+                        }),
+                        h(Btn, { icon: 'plus', variant: 'primary', onClick: (event) => void createGraph(event), disabled: busy || !newGraph.trim() }, '建图')))
+                    : h('div', { className: 'gg-empty compact' }, h('span', { className: 'gg-dim' }, '正在读取图列表…')))
                   : h(TreeView, {
                     graph, tasks, links, executors, selected,
                     onSelect: (task) => void openTask(task.id),
@@ -3045,7 +3074,11 @@ return h('div', { className: 'gg-page' },
               onOpen: openSession,
               onOpenTask: openTask,
               onPeek: (taskId, executorId) => void answerSession(taskId, executorId),
-              onWatching: () => setModal({ kind: 'watching' }),
+              onWatching: () => {
+                setModal({ kind: 'watching' });
+                // The dialog lists sessions; the page no longer preloads them.
+                if (sessions.length === 0) void loadPicker(null);
+              },
             }) : null,
             selectedTask ? h(TaskDrawer, {
               graph, tasks: inventory, task: selectedTask, links, executors,

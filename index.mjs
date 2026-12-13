@@ -19,6 +19,7 @@ import { DelegateService } from './host/delegate.mjs';
 import { ParkService } from './host/park.mjs';
 import { registerTaskTools } from './host/tool-registrar.mjs';
 import { createApiHandler, API_PATH } from './host/routes.mjs';
+import { createTitleReader } from './host/session-titles.mjs';
 
 export const name = 'goal-attention-focus';
 
@@ -43,7 +44,7 @@ export function apply(ctx, config) {
   let listSessions = async () => [];
   let listWorkspaces = () => [];
   /** Session title reader; the session list itself carries no title. */
-  let titleOf = async () => undefined;
+  let titlesOf = async () => new Map();
   ctx.inject(['sessionController'], (sessionCtx) => {
     sessionController = sessionCtx.sessionController;
     listSessions = async () => {
@@ -62,19 +63,13 @@ export function apply(ctx, config) {
     };
   });
   // Titles live in the session log, never in the session list. `sessionQuery`
-  // folds a title from a cold or live session on demand.
+  // folds them for the whole page in one bounded observation: one read per id
+  // fanned out over every session could hold the corpus in memory and OOM the
+  // host (see host/session-titles.mjs).
   ctx.inject(['sessionQuery'], (queryCtx) => {
-    const query = queryCtx.sessionQuery;
-    titleOf = async (sessionId) => {
-      try {
-        const snapshot = await query.readTitle(sessionId);
-        return snapshot?.title ?? undefined;
-      } catch {
-        return undefined;
-      }
-    };
+    titlesOf = createTitleReader(queryCtx.sessionQuery);
     return () => {
-      titleOf = () => undefined;
+      titlesOf = async () => new Map();
     };
   });
   ctx.inject(['workspaceRegistry'], (workspaceCtx) => {
@@ -144,15 +139,11 @@ export function apply(ctx, config) {
       const service = new GoalGraphService({ core, run, focus });
       service.metaTable = () => days.table('meta');
       /**
-       * Titles for a batch of sessions; one concurrent fold per session, in parallel.
+       * Titles for a batch of sessions, folded with the reader's bounded work.
        * @param {string[]} sessionIds - DSH session ids.
        * @returns {Promise<Map<string, string>>} id → title (absent when none).
        */
-      const titlesFor = async (sessionIds) => {
-        const unique = [...new Set(sessionIds)];
-        const pairs = await Promise.all(unique.map(async (sessionId) => [sessionId, await titleOf(sessionId)]));
-        return new Map(pairs.filter(([, title]) => typeof title === 'string' && title !== ''));
-      };
+      const titlesFor = (sessionIds) => titlesOf(sessionIds);
       // Late-bound closures: these services activate after this effect, so
       // capturing the current bindings would freeze the empty defaults.
       const executors = new ExecutorService(service, {

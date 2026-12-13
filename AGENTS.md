@@ -19,6 +19,9 @@ DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
   `@deepseek-ai/dsh-base`、`@deepseek-ai/dsh-web-app`、`@local/goal-attention-focus`：
   实测带上别的客户端插件（例如 `dsh-context`）主线的浏览器半不会加载，见 issue #7。
 - 端口换个没人用的；浏览器脚本走 `scripts/_pw.mjs`，用 `GG_PORT` / `GG_LOG` 指到新实例。
+- 首次运行建图 / 会话列表很慢时的页面行为，用真实浏览器回归：
+  `GG_PORT=<端口> GG_LOG=<启动日志> node scripts/_gg-oom-browser.mjs`。它要一个**还没有图**的一次性
+  profile；用 `GG_ONLY=list|create` 只跑其中一段。修 issue #8 之前两段都红。
 - 测完 `kill` 掉那个进程、删掉 profile 目录，下次从干净状态开始。
 - 纯逻辑测试（`npm test`）和 DSH 无关，随时能跑。
 
