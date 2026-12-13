@@ -16,10 +16,13 @@ const DAY = '2026-12-12';
 let clock = 1_700_000_000_000;
 const now = () => (clock += 1000);
 
-function make() {
+function make({ day = DAY } = {}) {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now });
-  const focus = new FocusService(service, { today: () => DAY });
+  service.metaTable = () => domains.days.table('meta');
+  const clock = { day };
+  const focus = new FocusService(service, { today: () => clock.day, now });
+  service.focusService = focus;
   const receipts = new ReceiptService(service);
   const executors = new ExecutorService(service, {
     listSessions: async () => [{ sessionId: 's1', updatedAt: 5, running: true, blank: false }],
@@ -28,7 +31,7 @@ function make() {
   });
   const bar = new SessionBar(service, executors, receipts);
   const park = new ParkService(service);
-  return { service, focus, receipts, executors, bar, park, domains };
+  return { service, focus, receipts, executors, bar, park, domains, clock };
 }
 
 async function twoTasks(service) {
@@ -38,7 +41,7 @@ async function twoTasks(service) {
   return { graph, a, b };
 }
 
-test('today is an ordered list with 主要/次要 by position and no cap', async () => {
+test('today is an ordered list (§4): new rows land at order 1, drag renumbers 1..n', async () => {
   const { service, focus } = make();
   const { a, b } = await twoTasks(service);
   const c = await service.createTask({ graphId: service.requireTask(a.id).graphId, title: 'C' });
@@ -46,10 +49,13 @@ test('today is an ordered list with 主要/次要 by position and no cap', async
   await focus.add({ taskId: b.id });
   await focus.add({ taskId: c.id });
   const rows = await focus.list();
-  assert.deepEqual(rows.map((row) => [row.order, row.taskId]), [[1, a.id], [2, b.id], [3, c.id]]);
+  // Every new row joins at `order = 1`; equal orders fall back to the title.
+  assert.deepEqual(rows.map((row) => [row.order, row.taskId]), [[1, a.id], [1, b.id], [1, c.id]]);
   await focus.move(b.id, { position: 1 });
-  assert.deepEqual((await focus.list()).map((row) => row.taskId), [b.id, a.id, c.id]);
-  assert.equal((await focus.list())[1].intent, '推到 A');
+  const after = await focus.list();
+  assert.deepEqual(after.map((row) => [row.order, row.taskId]), [[3, b.id], [2, a.id], [1, c.id]]);
+  assert.equal(after[1].intent, '推到 A', "the sentence belongs to the day's slot");
+  assert.equal(after.every((row) => row.pushed === false), true);
 });
 
 test('today refuses terminal tasks and duplicates', async () => {

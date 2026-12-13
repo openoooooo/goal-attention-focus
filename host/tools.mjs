@@ -108,12 +108,18 @@ export function buildAgentTools({ graph, focus, executors, receipts }) {
     },
     {
       name: 'focus_today_get',
-      description: '读今天的顺序（1 是主要，2 次要，其余其次）。',
+      description: '读今天的顺序（1 在最前；order 越大越靠前）与这件事今天推到哪一步。',
       parameters: {},
       output: { schema: { type: 'object' }, render: (_args, value) => text(value) },
       async execute() {
         const rows = await focus.list();
-        return rows.map((row) => ({ order: row.order, title: row.task?.title ?? row.taskId, intent: row.intent, state: row.state }));
+        return rows.map((row) => ({
+          order: row.order,
+          title: row.task?.title ?? row.taskId,
+          intent: row.intent,
+          pushed: row.pushed,
+          blocked: row.blocked,
+        }));
       },
     },
   ];

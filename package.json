@@ -40,6 +40,6 @@
   },
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "verify": "node scripts/step1-smoke.mjs && node scripts/step3.mjs && node scripts/step4.mjs && node scripts/step5.mjs && node scripts/step6.mjs && node scripts/step7.mjs && node scripts/step8.mjs && node scripts/step9.mjs && node scripts/step10.mjs && node scripts/step11.mjs && node scripts/step12-interaction.mjs"
+    "verify": "node scripts/step1-smoke.mjs && node scripts/step3.mjs && node scripts/step4.mjs && node scripts/step5.mjs && node scripts/step6.mjs && node scripts/step7.mjs && node scripts/step8.mjs && node scripts/step9.mjs && node scripts/step10.mjs && node scripts/step11.mjs && node scripts/step12-interaction.mjs && node scripts/step13-execution-model.mjs && node scripts/step13b-carry.mjs && node scripts/step13c-startat.mjs"
   }
 }

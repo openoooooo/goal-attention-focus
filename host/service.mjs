@@ -12,6 +12,10 @@
  *   4. `depends` has no self-loop and no cycle; the refusal names the cycle.
  *   5. `(taskId, sessionId)` is unique per session attachment.
  *   6. a `log` event requires non-empty text.
+ *
+ * Execution-model hooks live in `host/focus.mjs`; this class only calls them
+ * (closing / deleting a task) and carries the small `meta` table the focus
+ * layer uses for its 上次扫描 watermark.
  */
 import { ApiError, newId, localDay, between, needString, optString } from './util.mjs';
 
@@ -35,6 +39,10 @@ export class GoalGraphService {
     this.run = run;
     this.focus = focus;
     this.now = now;
+    /** The execution layer (host/focus.mjs), attached by the composition. */
+    this.focusService = undefined;
+    /** Resolves the `meta` table (opened with `days`); set by the composition. */
+    this.metaTable = undefined;
   }
 
   // -- tables ---------------------------------------------------------------
@@ -44,8 +52,11 @@ export class GoalGraphService {
   get links() { return this.core.table('task_links'); }
   get executors() { return this.run.table('executors'); }
   get events() { return this.run.table('events'); }
-  get focuses() { return this.focus.table('focus'); }
+  get slots() { return this.focus.table('slots'); }
+  get queueRows() { return this.focus.table('queue_rows'); }
   get people() { return this.focus.table('people'); }
+  /** Small key/value facts (e.g. `focus.lastSeen`); see `domains-days.mjs`. */
+  get meta() { return this.metaTable?.() ?? undefined; }
 
   // -- health ---------------------------------------------------------------
 
@@ -56,9 +67,64 @@ export class GoalGraphService {
       domains: [
         { name: 'maingraph_core', graphs: this.graphs.size, tasks: this.tasks.size, links: this.links.size },
         { name: 'maingraph_run', executors: this.executors.size, events: this.events.size },
-        { name: 'maingraph_focus', focus: this.focuses.size, people: this.people.size },
+        {
+          name: 'maingraph_focus',
+          slots: this.slots.size,
+          queueRows: this.queueRows.size,
+          next: this.focusService ? this.focusService.queueOf('next').length : 0,
+          lastSeen: this.focusService ? this.focusService.seenDay : null,
+          people: this.people.size,
+        },
       ],
     };
+  }
+
+  /**
+   * Attach the execution layer and let it run its carry sweep once at start-up
+   * (EXECUTION-MODEL §3: 启动 / 打开页面扫描). A sweep failure is logged, never
+   * fatal: the graph must stay usable.
+   * @param {import('./focus.mjs').FocusService} focusService - the execution layer.
+   * @param {{scan?: boolean}} [opts] - whether to sweep now.
+   * @returns {Promise<void>} resolves after the sweep.
+   */
+  async attachFocus(focusService, { scan = true } = {}) {
+    this.focusService = focusService;
+    if (!scan) return;
+    try {
+      const result = await focusService.scan();
+      if (result.added.length) console.info(`[goal-graph] carry: ${result.added.length} 件收进今天（上次 ${result.from ?? '—'}）`);
+    } catch (error) {
+      console.warn(`[goal-graph] carry scan failed: ${String(error?.message ?? error)}`);
+    }
+  }
+
+  /**
+   * Read one stored day fact (`meta` table).
+   * @param {string} key - e.g. `focus.lastSeen`.
+   * @returns {Promise<string|null>} the value or null.
+   */
+  async storedDay(key) {
+    try {
+      const row = this.meta?.get(key);
+      return typeof row?.value === 'string' ? row.value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Store one day fact; storage failures are logged, the in-memory value stays.
+   * @param {string} key - e.g. `focus.lastSeen`.
+   * @param {string} value - `YYYY-MM-DD`.
+   * @returns {Promise<void>} resolves after the write attempt.
+   */
+  async storeDay(key, value) {
+    try {
+      if (!this.meta) return;
+      await this.meta.put(key, { key, value, updatedAt: this.now() });
+    } catch (error) {
+      console.warn(`[goal-graph] meta write failed (${key}): ${String(error?.message ?? error)}`);
+    }
   }
 
   // -- graphs ---------------------------------------------------------------
@@ -278,6 +344,15 @@ export class GoalGraphService {
     }
     if (input?.title !== undefined) next.title = needString(input, 'title', { max: 500 });
     if (input?.collapsed !== undefined) next.collapsed = Boolean(input.collapsed);
+    // The date fields (EXECUTION-MODEL §2.1): `startAt` is also where a `start`
+    // slot comes from (§3), so the write happens in the same action as the edit.
+    for (const field of ['startAt', 'dueAt', 'revisitAt']) {
+      if (input?.[field] === undefined) continue;
+      const value = input[field];
+      if (value !== null && !Number.isFinite(value)) throw new ApiError('invalid', `字段 ${field} 必须是时间戳或 null`);
+      next[field] = value;
+    }
+    const startChanged = next.startAt !== task.startAt;
 
     if (input?.status !== undefined) {
       const status = input.status;
@@ -293,33 +368,20 @@ export class GoalGraphService {
         await this.tasks.put(id, next);
         await this.appendEvent(id, 'status', { actor: 'human', at, text: status });
         await this.appendEvent(id, 'close', { actor: 'human', at, text: next.conclusion || status });
-        await this.closeFocus(id, at, next.status);
+        await this.focusService?.onTaskClosed(id);
         return publicTask(next);
       }
       if (status !== task.status) {
         next.status = status;
         await this.tasks.put(id, next);
         await this.appendEvent(id, 'status', { actor: 'human', at, text: status });
+        if (startChanged) await this.focusService?.onStartAt(id, next.startAt ?? null);
         return publicTask(next);
       }
     }
     await this.tasks.put(id, next);
+    if (startChanged) await this.focusService?.onStartAt(id, next.startAt ?? null);
     return publicTask(next);
-  }
-
-  /**
-   * Settle every open focus row of a task: `done` and `dropped` remove it from
-   * the day's ordered list (a closed task cannot be reordered or picked).
-   * @param {string} taskId - the closed task.
-   * @param {number} at - close instant.
-   * @param {string} status - `done` or `dropped`.
-   */
-  async closeFocus(taskId, at, status) {
-    void at;
-    void status;
-    for (const [key, row] of this.focuses.entries()) {
-      if (row.taskId === taskId && row.state === 'planned') await this.focuses.delete(key);
-    }
   }
 
   /**
@@ -405,8 +467,7 @@ export class GoalGraphService {
     await this.executors.deleteMany(execs.map((e) => e.id));
     const events = records(this.events).filter((e) => e.taskId === id);
     await this.events.deleteMany(events.map((e) => e.id));
-    const focus = [...this.focuses.entries()].filter(([, f]) => f.taskId === id);
-    await this.focuses.deleteMany(focus.map(([k]) => k));
+    await this.focusService?.onTaskDeleted(id);
     await this.tasks.delete(id);
     return { deleted: [id] };
   }

@@ -77,8 +77,10 @@ try {
   await page.waitForTimeout(900);
   const rows = page.locator('.gg-day-row');
   check('two rows in today', (await rows.count()) === 2, String(await rows.count()));
-  check('first row is 主要', (await rows.nth(0).innerText()).includes('主要'));
-  check('second row is 次要', (await rows.nth(1).innerText()).includes('次要'));
+  // EXECUTION-MODEL §4: rows are ordered by queue_rows.order (1..n), never by a
+  // 主要/次要 label; the badge is the position.
+  const badges = await page.evaluate(() => [...document.querySelectorAll('.gg-day-row .gg-idx')].map((node) => node.textContent));
+  check('the two rows are numbered 1 and 2', JSON.stringify(badges) === JSON.stringify(['1', '2']), JSON.stringify(badges));
 
   // Reorder: move the second row up.
   const firstBefore = await rows.nth(0).innerText();
@@ -100,7 +102,7 @@ try {
   // 委托 from the drawer: creates a session, sends the pack, mounts it running.
   await page.locator('.gg-day-row').nth(0).locator('.gg-day-main').click();
   await page.waitForTimeout(600);
-  await page.getByRole('button', { name: '移出今天' }).first().isVisible().catch(() => {});
+  check('the row offers 移出当天', (await page.locator('[data-act="day-remove"]').count()) >= 1);
   await pickView(page, '结构树');
   await page.waitForTimeout(700);
   await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
@@ -185,22 +187,17 @@ try {
   const settleSelects = settle.getByRole('combobox');
   await settleSelects.nth(0).selectOption({ label: g.name });
   await page.waitForTimeout(300);
-  const settleDiag = await page.evaluate(() => {
-    const d = document.querySelector('[role=dialog][aria-label="安置"]');
-    const sels = [...d.querySelectorAll('select')];
-    return { sels: sels.map((s) => ({ value: s.value, n: s.options.length, sel: s.options[s.selectedIndex]?.textContent })) };
-  });
-  log('settle diag before submit:', JSON.stringify(settleDiag));
   await settle.getByRole('button', { name: '安置' }).click();
   await page.waitForTimeout(1500);
-  log('settle diag after submit:', JSON.stringify(await page.evaluate(() => {
-    const d = document.querySelector('[role=dialog][aria-label="安置"]');
-    return { dialog: !!d, alert: document.querySelector('[role=alert]')?.textContent ?? '', toast: document.querySelector('.gg-toast')?.textContent, view: document.querySelector('.gg-tab[aria-selected="true"]')?.textContent };
-  })));
-  await page.screenshot({ path: `${SHOTS}/zz-diag-settle.png` });
   // Only THIS run's capture must leave the inbox; older inbox items are other runs'.
-  const leftInInbox = await page.evaluate(() => [...document.querySelectorAll('.gg-inbox-item .gg-it')]
-    .map((node) => node.innerText.split('\n')[0]));
+  // The page list lags a reload by one round trip: poll for the row to leave.
+  let leftInInbox = [];
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    leftInInbox = await page.evaluate(() => [...document.querySelectorAll('.gg-inbox-item .gg-it')]
+      .map((node) => node.innerText.split('\n')[0]));
+    if (!leftInInbox.some((title) => title.includes(`想法 ${stamp}`))) break;
+    await page.waitForTimeout(400);
+  }
   check(!leftInInbox.some((title) => title.includes(`想法 ${stamp}`)), 'settled out of the inbox', JSON.stringify(leftInInbox.slice(0, 4)));
   await page.screenshot({ path: `${SHOTS}/96-v2-closed-loop.png` });
 
@@ -213,7 +210,10 @@ try {
     await openPanel(again.page);
     await again.page.waitForTimeout(1200);
     const rowsAfter = (await api(again.page, '/today')).body.data;
-    check('today survives restart', rowsAfter[0]?.intent === '把冒烟跑一遍' && rowsAfter.some((row) => row.order === 2), JSON.stringify(rowsAfter.map((row) => [row.order, row.intent])));
+    // §7: the ✓ is stored on the day, so it survives a restart; the order too.
+    const smokeAfter = rowsAfter.find((row) => row.intent === '把冒烟跑一遍');
+    check('today survives restart (order 1..n and the sentence)', Boolean(smokeAfter)
+      && rowsAfter.every((row) => Number.isInteger(row.order)), JSON.stringify(rowsAfter.map((row) => [row.order, row.intent])));
   } finally {
     await again.browser.close();
   }

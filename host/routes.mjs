@@ -108,6 +108,8 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
 
   if (head === 'graphs') {
     if (parts.length === 1 && method === 'GET') return { data: service.listGraphs() };
+    // Creating a graph must land in the page's cache synchronously: the record is in
+    // before the response is built (a dynamic import would return before it exists).
     if (parts.length === 1 && method === 'POST') return { data: await service.createGraph(body) };
     if (parts.length === 2 && method === 'PATCH') return { data: await service.updateGraph(id, body) };
   }
@@ -177,13 +179,37 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
     if (parts.length === 3 && action === 'settle' && method === 'POST') return { data: await service.settleTask(id, body) };
   }
 
+  // -- execution model (docs/EXECUTION-MODEL.md §12): today / next ------------
+  // Both lists are projections (§2.4): GET /today sweeps unfinished earlier days
+  // into today first (once per calendar day), then assembles today's order.
   if (head === 'today') {
     const focus = required(extras.focus, '今日服务');
-    if (parts.length === 1 && method === 'GET') return { data: await focus.list(url.searchParams.get('date') ?? undefined) };
+    if (parts.length === 1 && method === 'GET') {
+      const date = url.searchParams.get('date') ?? undefined;
+      if (date === undefined) await focus.scan();
+      return {
+        data: date === undefined ? await focus.list() : focus.dayList(focus.readDay(date)),
+        ...(date === undefined ? { next: await focus.next(), blocked: focus.blockedToday() } : {}),
+      };
+    }
     if (parts.length === 1 && method === 'POST') return { data: await focus.add(body) };
     if (parts.length === 3 && action === 'intent' && method === 'POST') return { data: await focus.setIntent(id, body) };
+    if (parts.length === 3 && action === 'pushed' && method === 'POST') return { data: await focus.setPushed(id, body) };
     if (parts.length === 3 && action === 'move' && method === 'POST') return { data: await focus.move(id, body) };
-    if (parts.length === 2 && method === 'DELETE') return { data: await focus.remove(id, body) };
+    if (parts.length === 2 && method === 'DELETE') {
+      // `?date=` names the day; the body (`{date}`) is the other spelling.
+      const date = url.searchParams.get('date') ?? body?.date;
+      return { data: await focus.remove(id, { date }) };
+    }
+  }
+
+  if (head === 'next') {
+    const focus = required(extras.focus, '下一步服务');
+    if (parts.length === 1 && method === 'GET') return { data: await focus.next() };
+    if (parts.length === 1 && method === 'POST') return { data: await focus.addNext(body) };
+    if (parts.length === 2 && method === 'DELETE') return { data: await focus.removeNext(id) };
+    if (parts.length === 3 && action === 'schedule' && method === 'POST') return { data: await focus.scheduleNext(id, body) };
+    if (parts.length === 3 && action === 'move' && method === 'POST') return { data: await focus.moveNext(id, body) };
   }
 
   if (head === 'sessionbar' && parts.length === 1 && method === 'GET') {

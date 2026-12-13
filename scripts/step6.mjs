@@ -37,7 +37,9 @@ const pickView = async (page, label) => {
 };
 
 
-const SESSIONS = '/home/zzz/dsh_env-gg/sessions/--home-zzz-gg-workspace--';
+// The instance under test owns its sessions: point GG_HOME at it (step9 does the same).
+const GG_HOME = process.env.GG_HOME || '/home/zzz/dsh_env-gg';
+const SESSIONS = `${GG_HOME}/sessions/--home-zzz-gg-workspace--`;
 
 const api = async (page, path, method = 'GET', body) => page.evaluate(async ([p, m, b]) => {
   const r = await fetch(new URL(`goal-graph/api${p}`, document.baseURI), {
@@ -111,12 +113,6 @@ try {
     // of spending 30 s inside Playwright's retry loop.
     const visible = await select.evaluate((node, value) => [...node.options].some((option) => option.value === value), sessionId);
     log(`attach picker: ${await select.evaluate((node) => node.options.length)} sessions, target visible=${visible}`);
-    log('DIAG', JSON.stringify(await page.evaluate(() => {
-      const d = document.querySelector('[role=dialog][aria-label="挂一个会话"]');
-      const s = d?.querySelector('[data-testid="gg-attach-session"]');
-      return { inner: s ? s.options.length : 'no-select', close: d?.innerText.slice(0, 120).replace(/\n/g, '|') };
-    })));
-    await page.screenshot({ path: `${SHOTS}/zz-diag-step6.png` });
     if (visible) await select.selectOption(sessionId);
     await dialog.getByRole('textbox').fill('跑联调');
     await dialog.getByRole('button', { name: '挂上' }).click();

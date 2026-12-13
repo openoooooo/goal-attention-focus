@@ -27,7 +27,7 @@ export const inject = ['storageDomain'];
 
 /**
  * Bundle row configuration (all optional).
- * @typedef {object} Config
+ * @typedef {object} BundleConfig
  * @property {{enabled?: boolean}} [agentTools] - register the task tools on the Host registry (default off).
  */
 
@@ -142,6 +142,7 @@ export function apply(ctx, config) {
       }
       const [core, run, focus, days] = opened;
       const service = new GoalGraphService({ core, run, focus });
+      service.metaTable = () => days.table('meta');
       /**
        * Titles for a batch of sessions; one concurrent fold per session, in parallel.
        * @param {string[]} sessionIds - DSH session ids.
@@ -165,6 +166,8 @@ export function apply(ctx, config) {
         return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
       };
       const today = new FocusService(service, { today: localDay });
+      // The carry sweep runs once the domains are open (§3: 启动时扫描).
+      await service.attachFocus(today);
       const receipts = new ReceiptService(service);
       const bar = new SessionBar(service, executors, receipts);
       const delegate = new DelegateService(service, executors, () => sessionController);
@@ -212,6 +215,7 @@ export function apply(ctx, config) {
       };
     });
 
+    void ready.catch(() => {});
     return () => {
       disposed = true;
       void ready.catch(() => {});

@@ -111,7 +111,10 @@ try {
   const yesterday = new Date(Date.now() - 86_400_000);
   const pad = (n) => String(n).padStart(2, '0');
   const ymd = `${yesterday.getFullYear()}-${pad(yesterday.getMonth() + 1)}-${pad(yesterday.getDate())}`;
-  await api(page, '/today', 'POST', { taskId: leaf.id, date: ymd });
+  // A past day is not plannable any more (EXECUTION-MODEL §3.2): the "昨天没做完"
+  // candidate has no source in the new model, so the candidate block is checked
+  // for reasons only (step 6b); nothing is planted for yesterday here.
+  void ymd;
 
   await reloadGraphs(page);
   await clickSel(page, '.gg-graph-tab', g.name);
@@ -148,17 +151,18 @@ try {
   check((await page.evaluate(() => document.querySelector('.gg-tab[aria-selected="true"]')?.textContent)) === '今日', '1d closing the drawer leaves 今日 selected');
   await page.waitForTimeout(400);
 
-  // -- 2: the five actions on a today row ---------------------------------
-  // The strip shows on hover AND on :focus-within (keyboard users), so focus the
-  // row instead of moving the pointer through the shell's overlay.
-  await hoverDay(page, 0);
+  // -- 2: a today row's actions -------------------------------------------
+  // The ✓ and the 安排 segment are always painted; the secondary actions
+  // (开新会话 / 记一笔 / ↑↓ / 移出) live in the hover/focus strip.
   const acts = await page.evaluate(() => {
-    const strip = document.querySelector('.gg-day-row .gg-day-acts');
-    if (!strip) return [];
-    return [...strip.querySelectorAll('button')].map((node) => node.textContent);
+    const row = document.querySelector('.gg-day-row');
+    if (!row) return [];
+    return [...row.querySelectorAll('.gg-day-acts button')].map((node) => node.getAttribute('data-act') ?? node.textContent.trim());
   });
-  const wanted = ['↑', '↓', '开新会话', '记一笔', '移出'];
-  check(wanted.every((word) => acts.some((text) => text.includes(word))), '2 今日 row carries all five actions', JSON.stringify(acts));
+  const wanted = ['day-push', 'day-delegate', 'day-log', 'day-up', 'day-remove'];
+  check(wanted.every((word) => acts.includes(word)), '2 a today row carries ✓ / 开新会话 / 记一笔 / ↑ / 移出', JSON.stringify(acts));
+  const days = await page.evaluate(() => [...document.querySelectorAll('.gg-day-row [data-testid="gg-day-schedule"] button')].map((node) => node.textContent));
+  check('2b the row plans 今天 / 明天 / 后天 / 大后天', JSON.stringify(days) === JSON.stringify(['今天', '明天', '后天', '大后天']), JSON.stringify(days));
 
   // -- 3: 开新会话 opens the delegate dialog -------------------------------
   await page.evaluate(() => {
@@ -179,11 +183,7 @@ try {
   log('step4 start: drawer=', await page.locator('.gg-side').count(), 'was=', drawerLeft);
 
   // -- 4: 记一笔 opens an inline input (no drawer) -------------------------
-  await hoverDay(page, 0);
-  await page.evaluate(() => {
-    const button = [...document.querySelectorAll('.gg-day-row .gg-day-acts button')].find((node) => node.textContent?.includes('记一笔'));
-    button?.click();
-  });
+  await page.evaluate(() => document.querySelector('.gg-day-row [data-act="day-log"]')?.click());
   await page.waitForTimeout(700);
   const inline = page.locator('.gg-day-row [data-testid="gg-day-log"]');
   check((await inline.count()) === 1, '4a 记一笔 opens an inline input in the row');
@@ -240,8 +240,18 @@ try {
     JSON.stringify({ reviewedAt: afterReject.reviewedAt, status: afterReject.status, err: rejectError.slice(0, 60) }));
 
   // -- 6: the candidate block ---------------------------------------------
+  // A candidate needs a reason; under EXECUTION-MODEL §8 the reachable one is
+  // 刚解锁 (upstream done, never pushed, not in today / 下一步). Plant one.
+  const blocker = (await api(page, '/tasks', 'POST', { graphId, title: `解锁上游 ${stamp}` })).body.data;
+  const fresh = (await api(page, '/tasks', 'POST', { graphId, title: `刚解锁 ${stamp}` })).body.data;
+  await api(page, '/links', 'POST', { fromTaskId: fresh.id, toTaskId: blocker.id, kind: 'depends' });
+  await api(page, `/tasks/${blocker.id}`, 'PATCH', { status: 'done', conclusion: '好了' });
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(300);
+  await reloadGraphs(page);
+  await clickSel(page, '.gg-graph-tab', g.name);
+  await page.waitForTimeout(600);
+  await openView(page, '今日');
+  await page.waitForTimeout(1200);
   const cands = await page.locator('[data-testid="gg-candidates"] .gg-cand').count();
   check(cands >= 1, '6a the 今日 page has a candidate block', String(cands));
   const candText = cands ? await page.locator('[data-testid="gg-candidates"]').innerText() : '';
@@ -260,20 +270,29 @@ try {
     row?.click();
   }, root.title);
   await page.waitForTimeout(700);
+  // The drawer's 暂停 is the pause control (the row's 暂停整条分支 is in the dialog).
   await page.evaluate(() => [...document.querySelectorAll('.gg-side button')].find((node) => node.textContent === '暂停')?.click());
+  await page.waitForTimeout(400);
   await page.waitForTimeout(500);
   const parkDialog = page.locator('[role="dialog"][aria-label="暂停分支"]');
   check((await parkDialog.count()) === 1, '7a 暂停 opens a reason dialog');
   if ((await parkDialog.count()) === 1) await parkDialog.locator('input.gg-input').first().fill('这周先不碰');
   await page.evaluate(() => {
-    const button = [...document.querySelectorAll('[role="dialog"][aria-label="暂停分支"] button')].find((node) => node.textContent?.includes('暂停整条分支'));
-    button?.click();
+    const button = [...document.querySelectorAll('[role="dialog"][aria-label="暂停分支"] button')]
+      .find((node) => node.textContent?.includes('暂停整条分支'));
+    if (button && !button.disabled) button.click();
   });
-  await page.waitForTimeout(1200);
-  const parked = await page.evaluate((name) => {
-    const row = [...document.querySelectorAll('.gg-row')].find((node) => node.querySelector('.gg-name')?.textContent === name);
-    return { parked: Boolean(row?.classList.contains('parked')), text: row?.innerText ?? '' };
-  }, root.title);
+  // The park write is one round trip: poll for the painted row instead of guessing.
+  let parked = { parked: false, text: '' };
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    await page.waitForTimeout(400);
+    parked = await page.evaluate((name) => {
+      const row = [...document.querySelectorAll('.gg-row')].find((node) => node.querySelector('.gg-name')?.textContent === name);
+      return { parked: Boolean(row?.classList.contains('parked')), text: row?.innerText ?? '' };
+    }, root.title);
+    if (parked.parked || /⏸/.test(parked.text)) break;
+  }
+  if (!parked.parked) log('park: reason field empty? dotted tag =', await page.locator('[data-parked]').count());
   check(parked.parked || /⏸/.test(parked.text), '7b the parked branch shows in the tree', JSON.stringify(parked));
 
   // -- 8: 关闭 asks for a conclusion, skippable -----------------------------
@@ -296,10 +315,25 @@ try {
   await clickSel(page, '.gg-graph-tab', g.name);
   await page.waitForTimeout(600);
   await openView(page, '收集箱');
-  await page.locator('.gg-inbox-item .gg-it').first().click();
+  // The list paints from the page's own read: wait for a row before clicking it.
+  await page.locator('.gg-inbox-item .gg-it').first().waitFor({ timeout: 15000 }).catch(() => {});
+  // Dispatch in the page: the shell's overlay swallows real pointer clicks right
+  // after a reload (the same note applies to the today row in step 1).
+  await page.evaluate((title) => {
+    const row = [...document.querySelectorAll('.gg-inbox-item')].find((node) => node.innerText.includes(title));
+    (row ?? document.querySelector('.gg-inbox-item'))?.querySelector('.gg-it')?.click();
+  }, `想法 ${stamp}`);
   await page.waitForTimeout(900);
-  const inboxTitle = await page.evaluate(() => document.querySelector('.gg-side .gg-sec')?.textContent ?? '');
-  check(inboxTitle.includes(`想法 ${stamp}`), '9 clicking an inbox item opens its drawer', inboxTitle.slice(0, 80));
+  // The drawer names the task as its title (the crumb above it is the path).
+  // Wait for the drawer to catch up with the click (detail read is one round trip).
+  let inboxTitle = '';
+  for (let attempt = 0; attempt < 15; attempt += 1) {
+    inboxTitle = await page.evaluate(() => document.querySelector('.gg-side .gg-drawer-title')?.textContent ?? '');
+    if (inboxTitle) break;
+    await page.waitForTimeout(200);
+  }
+  check(inboxTitle.includes(`想法 ${stamp}`), '9 clicking an inbox item opens its drawer',
+    JSON.stringify({ title: inboxTitle.slice(0, 60), first: await page.evaluate(() => document.querySelector('.gg-inbox-item .gg-it')?.innerText.split('\n')[0]), stamp }));
 
   // -- 10: 加入今天 is reachable where the task is read ---------------------
   // A tree row's hover strip carries it, and the drawer shows the same action

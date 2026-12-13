@@ -50,9 +50,13 @@ try {
 
   // Create a graph with API (the node creation itself is step 3), then exercise the tree via the page.
   const name = `结构树 ${new Date().toISOString().slice(11, 19)}`;
+  // The graph list is read once on mount; let that first read land before creating,
+  // or the create's own refresh can be superseded by the late first load.
+  await page.locator('.gg-graph-tab').first().waitFor({ timeout: 15000 }).catch(() => {});
   await page.getByRole('textbox', { name: '新图名字' }).fill(name);
   await page.getByRole('button', { name: '建图' }).click();
   await page.waitForTimeout(1200);
+  await page.locator('.gg-graph-tab', { hasText: name }).first().waitFor({ timeout: 15000 }).catch(() => {});
   check('graph tab created via UI', (await page.getByRole('tab', { name }).count()) === 1);
   await pickGraph(page, name);
   await page.waitForTimeout(600);
@@ -107,8 +111,29 @@ try {
   check('progress after done', after.includes('1/2'), after.replace(/\n/g, ' '));
 
   // Locked: 孙：冒烟 waits on 孙：接口? add a real dependency 孙：冒烟 → 孙：接口 through the modal.
-  const tasksResp = await api(page, `/graphs/${(await api(page, '/graphs')).body.data.find((g) => g.name === name).id}/tasks`);
-  const byTitle = Object.fromEntries(tasksResp.body.data.map((t) => [t.title, t]));
+  // The page switched graphs during this run: ask for THIS one by name.
+  let graphById = null;
+  for (let attempt = 0; attempt < 12 && !graphById; attempt += 1) {
+    graphById = (await api(page, '/graphs')).body.data.find((g) => g.name === name);
+    if (!graphById) await page.waitForTimeout(400);
+  }
+  if (!graphById) log(`step5: graph ${name} is not in /graphs`);
+  let tasksResp = await api(page, `/graphs/${graphById?.id}/tasks`);
+  // The read can land before the first task is committed (or return an empty list):
+  // poll until the graph really has its three tasks.
+  for (let attempt = 0; attempt < 15 && (tasksResp.body?.data ?? []).length < 3; attempt += 1) {
+    await page.waitForTimeout(400);
+    tasksResp = await api(page, `/graphs/${graphById?.id}/tasks`);
+  }
+  if (!tasksResp.body?.data) {
+    // The host reads the graph on demand; give it a moment before blaming the data.
+    for (let attempt = 0; attempt < 10 && !tasksResp.body?.data; attempt += 1) {
+      await page.waitForTimeout(500);
+      tasksResp = await api(page, `/graphs/${graphById?.id}/tasks`);
+    }
+    log('step5: task list status', tasksResp.status, JSON.stringify(tasksResp.body).slice(0, 160));
+  }
+  const byTitle = Object.fromEntries((tasksResp.body?.data ?? []).map((t) => [t.title, t]));
   await page.locator('.gg-row', { hasText: '孙：冒烟' }).first().click();
   await page.getByRole('button', { name: '加上游' }).click();
   await page.getByRole('dialog').getByRole('combobox').selectOption(byTitle['孙：接口'].id);
@@ -144,9 +169,13 @@ try {
   await page.locator('.gg-row', { hasText: '父：登录' }).first().getByRole('button', { name: '收起' }).click();
   await page.waitForTimeout(800);
   await reopen(page);
-  await pickGraph(page, name);
+  // The graph list is loaded asynchronously after a reload: wait for THIS graph's
+  // tab before picking it (without the wait, the pick silently misses and the page
+  // lands on whatever the host marks most recent).
+  await page.locator('.gg-graph-tab', { hasText: name }).first().waitFor({ timeout: 15000 }).catch(() => {});
+  const picked = await pickGraph(page, name);
   await page.waitForTimeout(900);
-  check('collapse persisted across reload', (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0);
+  check('collapse persisted across reload', picked && (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0);
 
   await page.screenshot({ path: `${SHOTS}/31-tree.png` });
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)/.test(f));

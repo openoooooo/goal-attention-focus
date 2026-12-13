@@ -145,20 +145,45 @@ export const runDomain = defineDomain({
 });
 
 // ---------------------------------------------------------------------------
-// maingraph_focus: focus / people
+// maingraph_focus: slots / queue_rows / people
 // ---------------------------------------------------------------------------
 
-const FocusRecord = z.object({
+/**
+ * One execution day of one task (EXECUTION-MODEL §2.2). A task may have several:
+ * "this task is to be worked on these days". The sentence `intent` belongs to
+ * that day only, never to the task. No order and no state: order lives in
+ * `queue_rows`, `done`/`dropped` lives on the task.
+ */
+const SlotRecord = z.object({
   id: z.string().min(1),
-  /** `YYYY-MM-DD` local day. */
-  date: z.string(),
   taskId: z.string().min(1),
-  /** Where this task is being pushed today. */
+  /** `YYYY-MM-DD` local day. */
+  day: z.string().min(10),
+  /** Where *that day* pushes this task to ("联调通，跑通 3 条用例"). */
   intent: z.string(),
-  /** Today's priority: 1 first. Unique per (date, order) by API-level reassignment. */
+  /**
+   * Why the day exists: `start` (the start date pointed at it), `carry` (an
+   * unfinished earlier day rolled over), `manual` (加入今天), `plan` (排到某天).
+   */
+  source: z.enum(['start', 'carry', 'manual', 'plan']),
+  /** Whether the day really pushed the task (the ✓). Cancellable; not a log. */
+  pushed: z.boolean(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
+
+/**
+ * One order within one queue (EXECUTION-MODEL §2.3): `next` is the standby
+ * queue, a `YYYY-MM-DD` is that day's list. A task has at most one row per
+ * queue, and may sit in several queues (today and 后天 at once).
+ */
+const QueueRowRecord = z.object({
+  id: z.string().min(1),
+  /** `next`, or a `YYYY-MM-DD` day. */
+  queue: z.string().min(1),
+  taskId: z.string().min(1),
+  /** Position inside the queue: bigger is earlier, `1` is the lowest. */
   order: z.number().int().positive(),
-  state: z.enum(['planned', 'done', 'dropped']),
-  source: z.enum(['carry', 'pick', 'manual', 'review']),
   createdAt: z.number(),
 });
 
@@ -169,11 +194,22 @@ const PersonRecord = z.object({
   note: z.string(),
 });
 
+/**
+ * The execution-model domain: `slots` (execution days) + `queue_rows` (order per
+ * queue), replacing the v0.1 `focus` table — EXECUTION-MODEL §11.
+ *
+ * There is no migration and no version bump: the old rows are simply not part of
+ * this store. A data directory still holding the v0.1 `focus` table is deleted
+ * once, by hand, with `scripts/reset-focus-store.mjs`, and the project starts
+ * again from an empty store (EXECUTION-MODEL §14).
+ */
 export const focusDomain = defineDomain({
   name: 'maingraph_focus',
   version: 1,
   tables: {
-    focus: domainTable(FocusRecord),
+    slots: domainTable(SlotRecord),
+    queue_rows: domainTable(QueueRowRecord),
+    /** Kept for compatibility: nothing writes or reads it in v0.1. */
     people: domainTable(PersonRecord),
   },
 });

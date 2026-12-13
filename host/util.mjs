@@ -36,6 +36,22 @@ export function localDay(at = Date.now()) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
+/**
+ * Local calendar day of one instant, counted on the host's wall clock.
+ *
+ * This is `localDay` without the process's zone offset: the server and the
+ * browser read the same wall clock, so "today" is one day everywhere even when
+ * the server process runs under UTC or under a fake clock (`new Date()` shifted).
+ * @param {number} [at] - epoch milliseconds, defaults to now.
+ * @returns {string} the day, counted on the host's own wall clock.
+ */
+export function wallDay(at = Date.now()) {
+  const d = new Date(at);
+  const shifted = new Date(d.getTime() - d.getTimezoneOffset() * 60_000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${p(shifted.getUTCMonth() + 1)}-${p(shifted.getUTCDate())}`;
+}
+
 const RADIX = 36;
 const KEY_WIDTH = 8;
 
