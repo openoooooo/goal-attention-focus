@@ -176,6 +176,18 @@ test('one session on several tasks is judged per mount, not per session', async 
   assert.equal(listed.counts.running, 1);
 });
 
+test('several sessions in one graph are judged by each one\'s own live state', async () => {
+  const { service, executors, bar } = make({ sessions: [sessionRow('s-run', true), sessionRow('s-idle', false)] });
+  const { graph, a, b } = await twoTasks(service);
+  await executors.attach(a.id, { sessionId: 's-run' });
+  await executors.attach(b.id, { sessionId: 's-idle' });
+  const listed = await bar.list({ graphId: graph.id });
+  assert.equal(rowIn(listed, 'running', a.id).liveRunning, true);
+  assert.equal(rowIn(listed, 'idle', b.id).liveRunning, false);
+  assert.equal(listed.counts.running, 1);
+  assert.equal(listed.counts.idle, 1);
+});
+
 test('a session that is gone from the live list is 空闲, never an error or a stuck 在跑', async () => {
   const { service, executors, bar, live } = make({ sessions: [sessionRow('s1', true)] });
   const { graph, a } = await twoTasks(service);
