@@ -1,4 +1,4 @@
-# dsh-goal-graph（v0.1 骨架）
+# goal-attention-focus（v0.1 骨架）
 
 DSH 本地插件：**图 / 任务树 / 依赖 / 执行者**。侧栏入口叫「主线」，整页应用。
 
