@@ -110,7 +110,10 @@ export class DelegateService {
       sessionId: created.sessionId,
       label: input.label ?? `委托：${task.title}`.slice(0, 40),
       intent: input.intent ?? '',
-      state: 'running',
+      // No `state: 'running'` here: running is read from the Host session list
+      // every time the bar is built, so this mount shows 在跑 only while the
+      // session really is, and falls back to 空闲 once it stops. Persisting
+      // running would outlive the turn and leave the bar stuck on 在跑.
     });
     await this.service.appendEvent(taskId, 'delegate', {
       actor: 'human',

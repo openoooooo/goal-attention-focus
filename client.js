@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     React = require('react');
     h = React.createElement;
     /** Live client services captured by `apply`. */
-    const services = { uiWorkspace: null, layout: null };
+    const services = { uiWorkspace: null, layout: null, sessions: null };
 
     const PAGE_KEY = 'goal-graph';
     const API = 'goal-graph/api';
@@ -2208,7 +2208,7 @@ window.__ModuleLoader__.load({
 
       /** Late-bound closures: graph/state values change every render. */
       const stateRef = React.useRef({ graphId, selected, view, loadedGraphId: null });
-      stateRef.current = { ...stateRef.current, graphId, selected, view, modal, graphMenu };
+      stateRef.current = { ...stateRef.current, graphId, selected, view, modal, graphMenu, barRows };
 
       /**
        * Open a task in the drawer, loading its timeline. The drawer is an overlay:
@@ -2222,6 +2222,49 @@ window.__ModuleLoader__.load({
           setDetail(await call(`/tasks/${id}`));
         } catch (cause) {
           setError(cause.message);
+        }
+      }, []);
+
+      /**
+       * Reload ONLY the session bar — never `/today`, `/graphs` or the board.
+       * The bar is the one thing that changes while the page sits still (a
+       * session starts or stops), so its refresh must not drag the whole page
+       * with it (issue #10).
+       *
+       * Single-flight by construction: a tick that lands while a read is in
+       * flight only records that one more read is wanted, so requests can never
+       * stack. `id` is read again for the queued read, so switching graphs
+       * mid-flight fetches the graph the page is on now.
+       * @param {string|null} [id] - graph; defaults to the open one.
+       * @returns {Promise<void>} resolves once this call's read (or queueing) is done.
+       */
+      const barFlight = React.useRef({ busy: false, queued: null });
+      const loadBar = React.useCallback(async (id = stateRef.current.graphId) => {
+        if (!id) return;
+        const flight = barFlight.current;
+        if (flight.busy) { flight.queued = id; return; }
+        flight.busy = true;
+        let target = id;
+        try {
+          while (target) {
+            const requested = target;
+            target = null;
+            try {
+              const data = await call(`/sessionbar?graphId=${encodeURIComponent(requested)}`);
+              // A response for a graph the page has left must not repaint the bar.
+              if (stateRef.current.graphId === requested) {
+                // Row objects are rebuilt on every read; an unchanged bar would
+                // otherwise re-render the page every tick.
+                setBar((current) => (JSON.stringify(current) === JSON.stringify(data) ? current : (data ?? null)));
+              }
+            } catch {
+              /* keep the last bar; the next tick retries (never a 500/blank bar) */
+            }
+            target = flight.queued;
+            flight.queued = null;
+          }
+        } finally {
+          flight.busy = false;
         }
       }, []);
 
@@ -2257,10 +2300,8 @@ window.__ModuleLoader__.load({
         // State is set from explicit values only: `call()` resolves to `data`, and
         // `setBar(promise)` would store the promise (our own POSTs resolve to
         // `undefined`, which would blank the bar the same way).
-        const barData = await call(`/sessionbar?graphId=${encodeURIComponent(id)}`);
-        if (!isCurrent()) return;
-        setBar(barData ?? null);
-      }, []);
+        await loadBar(id);
+      }, [loadBar]);
 
       /**
        * Re-read the open task's detail (events, upstream, and `reviewedAt` — the
@@ -2374,6 +2415,72 @@ window.__ModuleLoader__.load({
         }, ms));
         return () => retries.forEach(clearTimeout);
       }, [refresh]);
+
+      /**
+       * Keep the session bar live (issue #10).
+       *
+       * Two sources, one read: big/unchanged state never gets re-pulled. The DSH
+       * client session list is the same source the native sidebar reads, and its
+       * `running` changes refresh the bar at once; a bounded poll covers what the
+       * subscription cannot (a receipt written by a tool, another tab, a session
+       * the list no longer carries). Both only call `loadBar`, never `refresh`.
+       *
+       * Polling stops while `document.hidden`; a visible page reads at most one
+       * request at a time (`loadBar` is single-flight).
+       */
+      React.useEffect(() => {
+        // The page runs in a browser; a markup harness without the Page
+        // Visibility API has no hidden state to respect and nothing to poll for.
+        if (typeof document.addEventListener !== 'function' || typeof document.hidden !== 'boolean') return undefined;
+        let unsubscribe = null;
+        /**
+         * Mounted session ids plus their live running bit. Any other session-list
+         * change (title, metadata) must not trigger a bar read.
+         * @param {any} sessions - the DSH client `sessions` service.
+         * @returns {string} comparable signature.
+         */
+        const signature = (sessions) => {
+          const list = sessions?.list?.getSnapshot?.();
+          if (!list?.byId) return '';
+          const ids = Array.isArray(list.ids) ? list.ids : null;
+          return (stateRef.current.barRows ?? []).map((row) => {
+            if (!row.sessionId) return '-';
+            const present = ids ? ids.includes(row.sessionId) : Boolean(list.byId[row.sessionId]);
+            return `${row.sessionId}:${present ? (list.byId[row.sessionId]?.running === true ? 1 : 0) : 'x'}`;
+          }).join('|');
+        };
+        let lastSignature = '';
+        const ensureSubscription = () => {
+          if (unsubscribe) return;
+          const sessions = services.sessions;
+          if (!sessions?.list?.subscribe) return;
+          lastSignature = signature(sessions);
+          unsubscribe = sessions.list.subscribe(() => {
+            const next = signature(sessions);
+            if (next === lastSignature) return;
+            lastSignature = next;
+            if (!document.hidden) void loadBar();
+          });
+        };
+        const tick = () => {
+          if (document.hidden) return;
+          ensureSubscription();
+          void loadBar();
+        };
+        // The service may activate after this page mounts; the next tick picks it up.
+        tick();
+        const timer = setInterval(tick, 3000);
+        const onVisible = () => {
+          // A tab that comes back into view catches up immediately, then resumes.
+          if (!document.hidden) tick();
+        };
+        document.addEventListener('visibilitychange', onVisible);
+        return () => {
+          clearInterval(timer);
+          document.removeEventListener('visibilitychange', onVisible);
+          if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+        };
+      }, [loadBar]);
 
 
       /**
@@ -3280,6 +3387,13 @@ return h('div', { className: 'gg-page' },
             services.layout = null;
           };
         }, 'goal-graph: client services');
+        // The native sidebar's session catalog is the same live state source:
+        // its `running` subscription refreshes the bar without polling. Optional:
+        // a profile without the sessions service falls back to the bounded poll.
+        ctx.inject(['sessions'], (sessionCtx) => {
+          services.sessions = sessionCtx.sessions;
+          return () => { services.sessions = null; };
+        });
         ctx.slots.inject('sidebar', () =>
           ctx.slots.register(
             { name: 'sidebar.panellist', id: PAGE_KEY, order: 3, label: () => '主线' },
