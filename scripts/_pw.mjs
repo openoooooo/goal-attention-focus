@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 
 export const PORT = Number(process.env.GG_PORT || 8040);
 export const BASE = `http://127.0.0.1:${PORT}`;
-export const SHOTS = '/home/zzz/dsh_plugin/dsh-goal-graph/.shots';
+export const SHOTS = '/home/zzz/dsh_plugin/goal-attention-focus/.shots';
 export const LOG = process.env.GG_LOG || '/tmp/gg-dsh.log';
 
 export const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);

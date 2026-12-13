@@ -36,7 +36,7 @@ const stop = async (port) => {
 const startToday = async () => {
   const { execSync } = await import('node:child_process');
   execSync(`ss -ltnp 'sport = :${TODAY_PORT}' | grep -o 'pid=[0-9]*' | cut -d= -f2 | xargs -r kill`, { stdio: 'pipe' });
-  execSync('sleep 2 && bash /home/zzz/dsh_plugin/dsh-goal-graph/scripts/_gg-start.sh', {
+  execSync('sleep 2 && bash /home/zzz/dsh_plugin/goal-attention-focus/scripts/_gg-start.sh', {
     stdio: 'pipe',
     env: {
       ...process.env,

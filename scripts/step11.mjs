@@ -203,7 +203,7 @@ try {
 
   // Restart: today's order and the graph survive.
   const { execSync } = await import('node:child_process');
-  execSync('bash /home/zzz/dsh_plugin/dsh-goal-graph/scripts/restart-verification.sh', { stdio: 'inherit' });
+  execSync('bash /home/zzz/dsh_plugin/goal-attention-focus/scripts/restart-verification.sh', { stdio: 'inherit' });
   const again = await open();
   try {
     await goto(again.page);
