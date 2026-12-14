@@ -42,7 +42,10 @@ test('picker lists every session, newest first, with workspace titles', async ()
   assert.equal(rows[1].blank, true);
   assert.equal(rows[0].running, true);
   // The workspace list travels with the rows so the dialog can filter by it.
-  assert.deepEqual(workspaces.map((item) => item.id), ['ws1', 'ws2']);
+  assert.deepEqual(workspaces, [
+    { id: 'ws1', title: '工作一', path: '/w1' },
+    { id: 'ws2', title: '工作二', path: '/w2' },
+  ]);
 });
 
 test('picker reads the controller list result whether array or wrapper', async () => {
@@ -76,6 +79,36 @@ test('an unknown session id is flagged orphaned, and label falls back to its tit
 test('picker reports a failure instead of an empty list', async () => {
   const { executors } = make({ listSessions: async () => { throw new Error('boom'); } });
   await assert.rejects(executors.workspaceSessions(), { code: 'sessions-unavailable' });
+});
+
+test('the workspace list reads the registry only, with the picker\'s title rules', () => {
+  let sessionReads = 0;
+  let titleReads = 0;
+  const { executors } = make({
+    listSessions: async () => { sessionReads += 1; return SESSIONS; },
+    titlesFor: async () => { titleReads += 1; return new Map(); },
+    listWorkspaces: () => [
+      { id: 'ws1', title: '工作一', path: '/w1' },
+      { id: 'ws2', title: '', path: '/repos/工作二' },
+      { id: 'ws3', path: '/srv/三号' },
+      { id: 'ws4', title: '', path: '' },
+    ],
+  });
+  // Title falls back to the path's basename, then the id; path is passed as-is.
+  assert.deepEqual(executors.workspaceList(), [
+    { id: 'ws1', title: '工作一', path: '/w1' },
+    { id: 'ws2', title: '工作二', path: '/repos/工作二' },
+    { id: 'ws3', title: '三号', path: '/srv/三号' },
+    { id: 'ws4', title: 'ws4', path: '' },
+  ]);
+  // A dropdown must never pay for the session list or its title folding.
+  assert.equal(sessionReads, 0);
+  assert.equal(titleReads, 0);
+});
+
+test('an unreadable registry is reported as such instead of an empty picker', () => {
+  const { executors } = make({ listWorkspaces: () => { throw new Error('registry down'); } });
+  assert.throws(() => executors.workspaceList(), { code: 'workspaces-unavailable', message: /registry down/ });
 });
 
 test('subagent sessions are never offered as executors', async () => {

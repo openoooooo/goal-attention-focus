@@ -11,6 +11,7 @@
  * keep validating when a field is added later.
  */
 import { loadHostDeps } from './deps.mjs';
+import { EVENT_KIND } from './events.mjs';
 
 /*
  * The plugin package declares no runtime dependencies of its own: the Harness
@@ -26,14 +27,8 @@ export const TASK_STATUS = ['todo', 'doing', 'done', 'dropped'];
 
 const TaskStatus = z.enum(TASK_STATUS);
 
-/** events.kind — append-only vocabulary (HANDOFF §4.1). */
-export const EVENT_KIND = [
-  'created', 'status', 'close',
-  'attach', 'detach', 'delegate',
-  'log', 'answer', 'accept', 'reject',
-  'receipt', 'park', 'unpark',
-  'focus_add', 'note',
-];
+/** events.kind — append-only vocabulary (HANDOFF §4.1), declared in events.mjs. */
+export { EVENT_KIND };
 
 // ---------------------------------------------------------------------------
 // maingraph_core: graphs / tasks / task_links

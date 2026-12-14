@@ -158,6 +158,25 @@ test('delegation creates a session, sends the pack, mounts it, and writes delega
   assert.equal(service.requireTask(a.id).touchDays, 1);
 });
 
+test('delegation passes the chosen workspace to the Host create call, and omits the default', async () => {
+  const { service, executors } = make();
+  const { a } = await twoTasks(service);
+  const created = [];
+  const controller = {
+    async create(request) {
+      created.push(request);
+      return { sessionId: `session-${created.length}` };
+    },
+    async prompt() { return { accepted: true }; },
+  };
+  const delegate = new DelegateService(service, executors, () => controller);
+  await delegate.run(a.id, { label: '选工作区', workspaceId: 'ws1' });
+  await delegate.run(a.id, { label: '用默认', workspaceId: '' });
+  assert.deepEqual(created, [{ workspaceId: 'ws1' }, {}]);
+  // Both mounts exist; the placement only ever reached `create`.
+  assert.equal(executors.ofTask(a.id).length, 2);
+});
+
 test('agent tools move only their own mount and cannot close a task', async () => {
   const { service, focus, receipts, executors } = make();
   const { a } = await twoTasks(service);

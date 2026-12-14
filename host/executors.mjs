@@ -199,6 +199,31 @@ export class ExecutorService {
   }
 
   /**
+   * The registered workspaces in the one shape the page reads: id, title, path.
+   *
+   * Used by the session picker's workspace filter AND by 新建会话's target picker,
+   * so both follow the same title/path rules. This reads the workspace registry
+   * only — never the session list or its titles (issue #8: folding every session
+   * title for a dropdown can OOM the host).
+   * @returns {Array<{id: string, title: string, path: string}>} workspace rows.
+   */
+  workspaceList() {
+    let workspaces;
+    try {
+      workspaces = this.listWorkspaces() ?? [];
+    } catch (error) {
+      throw new ApiError('workspaces-unavailable', `读不到工作区：${error?.message ?? error}`);
+    }
+    return workspaces.map((workspace) => ({
+      id: workspace.id,
+      // A workspace without a title is named by its path's basename, then its id:
+      // a bare uuid in a picker is useless.
+      title: workspace.title || String(workspace.path ?? '').split(/[\\/]/).filter(Boolean).at(-1) || workspace.id,
+      path: workspace.path ?? '',
+    }));
+  }
+
+  /**
    * Sessions a person may mount, each with what the picker needs to be usable.
    *
    * Subagent sessions (DSH `origin: 'subagent'`, or any row carrying a parent)
@@ -214,24 +239,18 @@ export class ExecutorService {
    */
   async workspaceSessions(taskId) {
     let sessions = [];
-    let workspaces = [];
     try {
       sessions = await this.listSessions();
-      workspaces = this.listWorkspaces() ?? [];
     } catch (error) {
       throw new ApiError('sessions-unavailable', `读不到会话列表：${error?.message ?? error}`);
     }
+    // The filter rows and 新建会话's target rows are the same workspace records.
+    const workspaceList = this.workspaceList();
     const attached = new Set();
     for (const [, executor] of this.executors.entries()) {
       if (executor.sessionId && (!taskId || executor.taskId === taskId)) attached.add(executor.sessionId);
     }
     const titles = await this.titlesFor(sessions.map((session) => session.sessionId));
-    /** Workspace list for the filter: id, title and path, newest first is the page's job. */
-    const workspaceList = workspaces.map((workspace) => ({
-      id: workspace.id,
-      title: workspace.title || String(workspace.path ?? '').split(/[\\/]/).filter(Boolean).at(-1) || workspace.id,
-      path: workspace.path ?? '',
-    }));
     const byPath = new Map(workspaceList.map((workspace) => [workspace.path, workspace]));
     /**
      * The workspace a cwd belongs to: an exact match, else the deepest registered
