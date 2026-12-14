@@ -291,9 +291,15 @@ async function checkViewport(page, width, height, fixture) {
   // --- 任务抽屉 -----------------------------------------------------------
   await openView(page, '今日');
   await top(page);
-  await page.locator('.gg-day-main').first().click();
+  await page.locator(`.gg-day-row[data-task-id="${fixture.taskIds[2]}"] .gg-day-main`).click();
   const drawer = page.locator('.gg-side');
   await drawer.waitFor({ timeout: 5000 });
+  // The drawer covers the phone sheet, but its scope still follows the task.
+  assert.equal(await page.locator('[data-testid="gg-session-scope-task"]').getAttribute('aria-pressed'), 'true', `${width}: bar does not default to 这个任务`);
+  if (fixture.hasSession) {
+    assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 1, `${width}: task scope lists another task`);
+    assert.match(await page.locator('.gg-side [data-testid="gg-exec-status"]').first().innerText(), /空闲/, `${width}: drawer status`);
+  }
   await insideViewport(page, drawer, `${width}: task drawer`, { minWidth: width - 1, minHeight: height - 1 });
   const drawerClose = drawer.locator('.gg-drawer-head button[aria-label="关闭"]');
   await insideViewport(page, drawerClose, `${width}: drawer close`, { minWidth: 44, minHeight: 44 });

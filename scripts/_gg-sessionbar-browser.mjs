@@ -99,6 +99,8 @@ async function main() {
     assert.ok(graph?.id, 'create a graph');
     const task = (await api(page, '/tasks', 'POST', { graphId: graph.id, title: '写一封说明' })).json?.data;
     assert.ok(task?.id, 'create a task');
+    // Today is where the chip is read; the attach flow refreshes the page after mounting.
+    await api(page, '/today', 'POST', { taskId: task.id });
 
     // The panel lists graphs once on mount: reload so the new graph is current.
     await page.reload({ waitUntil: 'domcontentloaded' });
@@ -117,27 +119,36 @@ async function main() {
     await page.locator('.gg-page').waitFor({ timeout: 12000 });
     await page.waitForTimeout(1200);
     await page.getByRole('button', { name: '＋ 加入会话', exact: true }).click();
-    const dialog = page.getByRole('dialog', { name: '从工作区加入会话' });
+    const dialog = page.getByRole('dialog', { name: '添加执行者' });
     await dialog.waitFor();
-    const sessionSelect = dialog.locator('select').nth(0);
-    await until('the running session in the picker', async () => {
-      const options = await sessionSelect.locator('option').evaluateAll((nodes) => nodes.map((node) => ({ value: node.value, text: node.textContent })));
-      const found = options.find((option) => (option.text ?? '').includes(token));
-      if (found) await sessionSelect.selectOption(found.value);
-      return Boolean(found);
-    });
-    const taskSelect = dialog.locator('select').nth(1);
-    const taskOptions = await taskSelect.locator('option').evaluateAll((nodes) => nodes.map((node) => ({ value: node.value, text: node.textContent })));
-    const taskOption = taskOptions.find((option) => (option.text ?? '').includes('写一封说明'));
+    // The picker is a listbox of real session rows, and the task select is the
+    // dialog's own (issue #13): click the row by its title, then add.
+    const sessionRow = dialog.locator('[data-testid="gg-session-row"]', { hasText: token });
+    await sessionRow.waitFor({ timeout: 12000 });
+    await sessionRow.click();
+    const taskSelect = dialog.locator('[data-testid="gg-add-task"]');
+    const taskOption = (await taskSelect.locator('option').evaluateAll((nodes) => nodes.map((node) => ({ value: node.value, text: node.textContent }))))
+      .find((option) => (option.text ?? '').includes('写一封说明'));
     assert.ok(taskOption, 'the created task is selectable');
     await taskSelect.selectOption(taskOption.value);
-    await dialog.getByRole('button', { name: '加入', exact: true }).click();
+    await dialog.locator('[data-testid="gg-executor-submit"]').click();
     log('mounted while running');
 
     // 3. The bug's core assertion: it is 在跑, not 空闲, right away.
     const appeared = await until('在跑 after mounting a running session', () => hasGroup(page, '在跑 · 1'), { timeout: 5000 });
     log(`PASS 在跑 appeared after ${appeared}ms`);
     console.log('BAR>>>\n' + await barText(page));
+    // The bug was here: the chip and the drawer showed the mount's persisted
+    // `idle` while the bar knew it was running. Both must read the bar's group.
+    const chip = page.locator(`.gg-day-row[data-task-id="${task.id}"] [data-testid="gg-exec-status"]`);
+    await chip.waitFor({ timeout: 5000 });
+    assert.match(await chip.innerText(), /在跑/, 'today chip shows 在跑');
+    assert.match(await page.locator('.gg-side [data-testid="gg-exec-status"]').innerText(), /在跑/, 'drawer shows 在跑');
+    assert.equal(await page.locator('[data-testid="gg-session-scope-task"]').getAttribute('aria-pressed'), 'true', 'an opened task starts on 这个任务');
+    assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 1, 'task scope lists only this task');
+    const liveBar = (await api(page, `/sessionbar?graphId=${graph.id}`)).json?.data;
+    const mountedSession = liveBar.groups.running[0];
+    assert.equal(mountedSession?.state, 'idle', 'the mount still stores idle: the display came from live running');
     await page.screenshot({ path: `${SHOTS}/after-running.png` });
 
     // Let the attach-triggered full refresh settle; afterwards only the bar reads.
@@ -150,6 +161,8 @@ async function main() {
       return text.includes('空闲 · 1') && !text.includes('在跑 · 1');
     }, { timeout: 40000, every: 250 });
     log(`PASS 空闲 after ${stopped}ms`);
+    assert.match(await chip.innerText(), /空闲/, 'the chip follows the turn back to 空闲');
+    assert.match(await page.locator('.gg-side [data-testid="gg-exec-status"]').innerText(), /空闲/, 'the drawer follows too');
     console.log('BAR>>>\n' + await barText(page));
     await page.screenshot({ path: `${SHOTS}/after-idle.png` });
 
@@ -199,6 +212,22 @@ async function main() {
     await sleep(9000);
     assert.ok(counts.maxInflight <= 1, `bar requests stack: max in flight ${counts.maxInflight}`);
     slowBar = 0;
+
+    // 全部 vs 这个任务: a second task carrying the same session must not appear
+    // in the scoped list, and closing the drawer returns the bar to 全部.
+    const second = (await api(page, '/tasks', 'POST', { graphId: graph.id, title: '第二个任务' })).json?.data;
+    await api(page, '/executors', 'POST', { taskId: second.id, sessionId: mountedSession.sessionId, label: '同一会话另一处' });
+    await page.locator('[data-testid="gg-session-scope-all"]').click();
+    await until('全部 lists both mounts', async () => (await page.locator('.gg-bar-sessions .gg-srow').count()) === 2, { timeout: 8000 });
+    await page.locator('[data-testid="gg-session-scope-task"]').click();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 1, '这个任务 hides the other task mount');
+    await page.locator('[data-testid="gg-session-scope-all"]').click();
+    await page.screenshot({ path: `${SHOTS}/after-scope-all.png` });
+    await page.locator('.gg-side button[aria-label="关闭"]').click();
+    await page.waitForTimeout(500);
+    assert.equal(await page.locator('[data-testid="gg-session-scope-all"]').count(), 0, 'no scope toggle without an open task');
+    assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 2, 'closing the drawer returns to 全部');
 
     assert.deepEqual(failures.filter((item) => !/404/.test(item)), [], 'the page reported no errors');
     log(`PASS issue #10 browser regression (bar reads=${counts.sessionbar}, max in flight=${counts.maxInflight}, session ${token})`);

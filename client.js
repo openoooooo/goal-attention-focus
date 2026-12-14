@@ -54,7 +54,30 @@ window.__ModuleLoader__.load({
 
     const STATUS_LABEL = { todo: '未开始', doing: '进行中', done: '已完成', dropped: '已关闭' };
     const GROUP_LABEL = { waiting: '等你', running: '在跑', idle: '空闲' };
-    const EXEC_STATE_LABEL = { running: '在跑', waiting: '等你', failed: '失败', idle: '空闲' };
+
+    /**
+     * One executor's display group, by the Host's `groupOf()` rule: receipt or a
+     * declared waiting/failed → 等你, then live running → 在跑, else 空闲. The bar
+     * row is the source; without one, the persisted state is the fallback.
+     */
+    function execGroupOf(executor, groupsById) {
+      const group = groupsById?.get(executor.id);
+      if (group) return group;
+      if (executor.state === 'waiting' || executor.state === 'failed') return 'waiting';
+      return executor.state === 'running' ? 'running' : 'idle';
+    }
+
+    /** The bar's groups as one executor-id → group map (receipt-only rows skipped). */
+    function execGroupsOf(bar) {
+      const map = new Map();
+      for (const group of ['waiting', 'running', 'idle']) {
+        for (const row of bar?.groups?.[group] ?? []) if (row.sessionId) map.set(row.id, group);
+      }
+      return map;
+    }
+
+    /** The dot class for one group (the bar's own colours). */
+    const groupDot = (group) => (group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done');
     /** Why a row is offered in the candidate block (HANDOFF §5.1: every candidate says why). */
     const CAND_WHY = { carry: '昨天没做完', unlocked: '刚解锁', stale: '3 天没推' };
     const EVENT_LABEL = {
@@ -527,6 +550,7 @@ window.__ModuleLoader__.load({
     .gg-bar-body{display:flex;flex-direction:column;gap:14px;min-height:0}
     .gg-bar-h{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:0}
     .gg-bar-h .gg-h2{font-size:13px}
+    .gg-scope{display:flex;align-items:center;margin:-6px 0 0}.gg-scope .gg-seg{padding:2px}
     .gg-bar-cal{padding:12px;border-radius:12px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
     .gg-group{margin:0}
     .gg-group h4{margin:0 0 4px;padding:0 8px;font-size:11px;font-weight:500;color:var(--dsw-alias-label-tertiary);letter-spacing:.04em}
@@ -965,7 +989,7 @@ window.__ModuleLoader__.load({
      * one of them; `intent` belongs to this day, `✓` is `slot.pushed`.
      */
     function TodayView({
-      rows, nextRows, blockedRows, nextOpen, onToggleNext, tasks, links, executors, candidates, selected,
+      rows, nextRows, blockedRows, nextOpen, onToggleNext, tasks, links, executors, execGroups, candidates, selected,
       onOpen, onMove, onRemove, onIntent, onIntentCommit, onPushed, onSchedule, dayPlans,
       onNextAdd, onNextRemove, onNextMove, onScheduleNext,
       onOpenSession, onDelegate, onLog, onPick, logFor, onCancelLog, onSavedLog,
@@ -979,13 +1003,14 @@ window.__ModuleLoader__.load({
       const dayRow = (row, index) => {
         const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
         if (!task) return null;
-        const mine = executors.filter((executor) => executor.taskId === task.id);
+        const mine = executors.filter((executor) => executor.taskId === task.id)
+          .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
         const blocked = row.blocked ?? isBlocked(links, tasks, task.id);
         const logging = logFor === task.id;
         // A human never contributes to 在跑 / 等你: those describe a session.
-        const sessionsHere = mine.filter((executor) => executor.kind !== 'human');
-        const running = sessionsHere.some((executor) => executor.state === 'running');
-        const waiting = sessionsHere.some((executor) => executor.state === 'waiting');
+        const sessionsHere = mine.filter(({ executor }) => executor.kind !== 'human');
+        const running = sessionsHere.some(({ group }) => group === 'running');
+        const waiting = sessionsHere.some(({ group }) => group === 'waiting');
         const className = `gg-day-row ${index === 0 ? 'first' : ''} ${row.pushed ? 'pushed' : ''}`
           + ` ${blocked ? 'locked' : ''} ${task.id === selected ? 'sel' : ''}`
           + ` ${task.id === movedId ? 'moved' : ''}`;
@@ -1015,7 +1040,7 @@ window.__ModuleLoader__.load({
               onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
             })),
           mine.length
-            ? h('div', { className: 'gg-chips' }, mine.map((executor) => executor.kind === 'human'
+            ? h('div', { className: 'gg-chips' }, mine.map(({ executor, group }) => executor.kind === 'human'
               ? h('button', {
                 key: executor.id, type: 'button', className: 'gg-chip', 'data-testid': 'gg-day-human',
                 title: `${executor.label} · 人${executor.note ? ` · ${executor.note}` : ''}`,
@@ -1024,12 +1049,12 @@ window.__ModuleLoader__.load({
               }, h('span', { 'aria-hidden': 'true' }, '👤'), executor.label || '人')
               : h('button', {
                 key: executor.id, type: 'button', className: 'gg-chip',
-                title: `${executor.label} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`,
+                title: `${executor.label} · ${GROUP_LABEL[group]}`,
                 onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
               },
-              h('span', { className: `gg-dot ${executor.state === 'running' ? 'doing' : executor.state === 'waiting' ? 'todo' : 'done'}` }),
+              h('span', { className: `gg-dot ${groupDot(group)}` }),
               h(Icon, { name: 'message', small: true }),
-              `${executor.label || '会话'} · ${EXEC_STATE_LABEL[executor.state] ?? executor.state}`)))
+              h('span', { 'data-testid': 'gg-exec-status', 'data-group': group }, `${executor.label || '会话'} · ${GROUP_LABEL[group]}`))))
             : null,
           logging ? h(DayLogForm, { task, onCancel: onCancelLog, onSaved: onSavedLog, onSubmit: (entry) => onLog(task.id, entry) }) : null),
           h('div', { className: 'gg-day-side' },
@@ -1371,7 +1396,7 @@ window.__ModuleLoader__.load({
      * useful before anything is in today — the old version only listed today's
      * rows and said "今天还没有任务" on day one.
      */
-    function DepsView({ rows, tasks, links, executors, pick, setPick, onOpen, onAddWave, onAddNext, onAddLink, onCreateTask }) {
+    function DepsView({ rows, tasks, links, executors, execGroups, pick, setPick, onOpen, onAddWave, onAddNext, onAddLink, onCreateTask }) {
       const open = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       const todayIds = rows.map((row) => row.taskId);
       const usable = open.filter((task) => !parkedAncestor(tasks, task.id));
@@ -1474,17 +1499,18 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gg-card' }, h('h3', null, '这条链上的执行者'),
             (() => {
               const chain = new Set([task.id, ...upstream.map((item) => item.id), ...downstream.map((item) => item.id)]);
-              const mine = executors.filter((executor) => chain.has(executor.taskId));
-              return mine.length ? mine.map((executor) => h('div', { key: executor.id, className: 'gg-kv' },
+              const mine = executors.filter((executor) => chain.has(executor.taskId))
+                .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
+              return mine.length ? mine.map(({ executor, group }) => h('div', { key: executor.id, className: 'gg-kv' },
                 executor.kind === 'human'
                   ? h(React.Fragment, null,
                     h('span', { 'aria-hidden': 'true' }, '👤'),
                     h('b', { className: 'gg-exec-label' }, executor.label),
                     h('span', { className: 'gg-dim' }, '人'))
                   : h(React.Fragment, null,
-                    h('span', { className: 'gg-dot', style: { background: executor.state === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
+                    h('span', { className: 'gg-dot', style: { background: group === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
                     h('b', { className: 'gg-exec-label' }, executor.label),
-                    h('span', { className: 'gg-dim' }, EXEC_STATE_LABEL[executor.state] ?? executor.state))))
+                    h('span', { className: 'gg-dim', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group]))))
                 : h('span', { className: 'gg-dim' }, '这条链上还没有执行者');
             })())),
       );
@@ -1643,7 +1669,7 @@ window.__ModuleLoader__.load({
      * receipt can be judged without leaving the day's order (HANDOFF §3.6).
      */
     function TaskDrawer({
-      graph, tasks, task, links, executors, events, receiptEvents, onClose, onLog, onAddExecutor,
+      graph, tasks, task, links, executors, execGroups, events, receiptEvents, onClose, onLog, onAddExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onAddNext, inNext, onMoveTask,
     }) {
@@ -1658,7 +1684,8 @@ window.__ModuleLoader__.load({
       const relates = links.filter((link) => link.kind === 'relates' && (link.fromTaskId === task.id || link.toTaskId === task.id))
         .map((link) => ({ link, task: tasks.find((candidate) => candidate.id === (link.fromTaskId === task.id ? link.toTaskId : link.fromTaskId)) }))
         .filter((row) => row.task);
-      const mine = executors.filter((executor) => executor.taskId === task.id);
+      const mine = executors.filter((executor) => executor.taskId === task.id)
+        .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
       const receipt = pendingReceipt(task, receiptEvents);
       const park = parkedAncestor(tasks, task.id);
       const open = task.status !== 'done' && task.status !== 'dropped';
@@ -1738,7 +1765,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-card', 'data-testid': 'gg-executors' },
           h('h3', null, `执行者 ${mine.length}`),
           mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有执行者：可以加一个人，或交给一个会话')
-            : mine.map((executor) => executor.kind === 'human'
+            : mine.map(({ executor, group }) => executor.kind === 'human'
               // A human is only a name on the task: no status, no session, no 打开.
               ? h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-human' },
                 h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, '👤'),
@@ -1751,7 +1778,7 @@ window.__ModuleLoader__.load({
                 h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
                 h('div', { className: 'gg-exec-meta' },
                   h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
-                  h('span', { className: 'gg-exec-sub' }, EXEC_STATE_LABEL[executor.state] ?? executor.state)),
+                  h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group])),
                 executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
                 h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
                   executor.sessionId && !executor.orphaned
@@ -1812,18 +1839,24 @@ window.__ModuleLoader__.load({
      * Rows are real buttons; the action button sits on the right and stops the
      * row's own handler, so the two paths never disagree.
      */
-    function SessionBarPanel({ bar, onOpen, onOpenTask, onPeek, onWatching }) {
+    function SessionBarPanel({ bar, focusTask, scope, onScope, onOpen, onOpenTask, onPeek, onWatching }) {
       // Phone-only: the bar starts as one strip at the bottom and expands into a
       // sheet. Desktop ignores both (the toggle is display:none there).
       const [open, setOpen] = React.useState(false);
+      const focusId = focusTask?.id ?? null;
+      // Scope is a display filter only: 全部 keeps the graph-wide list untouched,
+      // and the bar's own auto-refresh keeps feeding both views.
+      const taskScope = Boolean(focusId) && scope === 'task';
       if (!bar) return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' }, h('div', { className: 'gg-dim' }, '读取会话…'));
       const groups = ['waiting', 'running', 'idle'];
-      const counts = Object.fromEntries(groups.map((group) => [group, bar.groups[group]?.length ?? 0]));
+      const shown = Object.fromEntries(groups.map((group) => [group,
+        (bar.groups[group] ?? []).filter((row) => !taskScope || row.taskId === focusId)]));
+      const counts = Object.fromEntries(groups.map((group) => [group, shown[group].length]));
       const total = groups.reduce((sum, group) => sum + counts[group], 0);
       const summary = total === 0
         ? '暂无执行者'
         : (counts.running || counts.waiting
-          ? [counts.running ? `${counts.running} 在跑` : '', counts.waiting ? `${counts.waiting} 等你` : ''].filter(Boolean).join(' · ')
+          ? [counts.running ? `${counts.running} 在跑` : '', counts.waiting ? `${counts.waiting} 等你` : '', counts.idle ? `${counts.idle} 空闲` : ''].filter(Boolean).join(' · ')
           : '全部空闲');
       return h('aside', { className: `gg-bar-sessions${open ? ' open' : ''}`, 'aria-label': '会话', 'data-open': open ? 'true' : 'false' },
         h('button', {
@@ -1833,7 +1866,7 @@ window.__ModuleLoader__.load({
         },
         h('span', { className: 'gg-st' }, '会话'),
         total ? h('span', { className: 'gg-sc' }, String(total)) : null,
-        h('span', { className: 'gg-ss' }, summary),
+        h('span', { className: 'gg-ss', 'data-testid': 'gg-session-summary' }, summary),
         h(Icon, { name: 'chevronDown', small: true })),
         h('div', { className: 'gg-bar-body', id: 'gg-sessions-body' },
           h('div', { className: 'gg-bar-h' },
@@ -1842,15 +1875,31 @@ window.__ModuleLoader__.load({
             h('span', { style: { flex: 1 } }),
             h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话，添加为任务的执行者',
               onClick: onWatching }, '＋ 加入会话')),
+          // A drawer's task is the bar's scope: opening/switching one starts on
+          // 这个任务, and the whole graph stays one click away until it closes.
+          focusId ? h('div', { className: 'gg-scope', role: 'group', 'aria-label': '会话范围' },
+            h('div', { className: 'gg-seg' },
+              [['task', '这个任务', `只看「${focusTask.title}」的执行者`], ['all', '全部', '看整张图的所有会话']]
+                .map(([value, label, title]) => h('button', {
+                  key: value, type: 'button', className: 'gg-seg-b', 'data-testid': `gg-session-scope-${value}`,
+                  'aria-pressed': (value === 'task') === taskScope ? 'true' : 'false',
+                  title, onClick: () => onScope(value),
+                }, label)))) : null,
           total === 0
-            ? h('div', { className: 'gg-bar-cal' },
-              h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
-              h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
-              h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。'))
+            ? h('div', { className: 'gg-bar-cal', 'data-testid': 'gg-session-empty' },
+              taskScope
+                ? h(React.Fragment, null,
+                  h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, `「${focusTask.title}」还没有执行者`),
+                  h('div', null, '把这个任务交给一个会话，或加一个人；它们会出现在「在跑」「等你」或「空闲」里。'),
+                  h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-session-empty-add', onClick: onWatching }, '＋ 添加执行者'))
+                : h(React.Fragment, null,
+                  h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
+                  h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
+                  h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。')))
             : null,
           groups.map((group) => (counts[group] ? h('section', { key: group, className: 'gg-group' },
             h('h4', null, `${GROUP_LABEL[group]} · ${counts[group]}`),
-            bar.groups[group].map((row) => {
+            shown[group].map((row) => {
               const action = row.receipt ? 'look' : group === 'waiting' ? 'answer' : 'open';
               const run = () => {
                 if (action === 'look') return onOpenTask(row.taskId);
@@ -1862,7 +1911,7 @@ window.__ModuleLoader__.load({
                 'data-testid': 'gg-srow',
                 onClick: run,
               },
-              h('span', { className: `gg-dot ${group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done'}` }),
+              h('span', { className: `gg-dot ${groupDot(group)}` }),
               h('div', { className: 'gg-sm' },
                 h('div', { className: 'gg-l' }, row.label || row.sessionId),
                 h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
@@ -2489,6 +2538,16 @@ window.__ModuleLoader__.load({
       const newWorkspacesLoading = React.useRef(false);
       const [view, setView] = React.useState('today');
       const [selected, setSelected] = React.useState(null);
+      /**
+       * Which task the session bar's manual scope belongs to. Opening or switching
+       * a task derives 这个任务 (no stale choice carries over); closing the drawer
+       * drops it, so the bar is 全部 again and a manual 全部 lasts one task only.
+       */
+      const [scopePick, setScopePick] = React.useState({ taskId: null, scope: 'all' });
+      const sessionScope = selected ? (scopePick.taskId === selected ? scopePick.scope : 'task') : 'all';
+      React.useEffect(() => {
+        if (!selected) setScopePick({ taskId: null, scope: 'all' });
+      }, [selected]);
       /** The graph list has landed: an empty list means "no graph", not "still loading". */
       const [graphsLoaded, setGraphsLoaded] = React.useState(false);
       const [depPick, setDepPick] = React.useState(null);
@@ -2541,6 +2600,7 @@ window.__ModuleLoader__.load({
       const inventory = [...new Map(heldTasks.map((task) => [task.id, task])).values()];
       const selectedTask = inventory.find((task) => task.id === selected) ?? null;
       const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
+      const execGroups = React.useMemo(() => execGroupsOf(bar), [bar]); // executor id → bar group
       const candidates = candidatesOf(inventory, links, { rows: todayRows, next: nextRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       /** Task the session picker list was loaded for (null: none yet). */
@@ -2945,12 +3005,17 @@ window.__ModuleLoader__.load({
       /** ＋ 交给 Agent on a today row: the same dialog, already on 新建会话. */
       const openNewSession = (task) => openAddExecutor(task, { mode: 'new' });
 
-      /** ＋ 加入会话 on the bar: Agent / existing, today's first open task first. */
+      /** ＋ 加入会话 on the bar: the task the bar shows, else today's first open task. */
       const openSessionBarAdd = () => {
         let target = null;
-        for (const row of todayRows) {
+        const usable = (task) => Boolean(task) && task.status !== 'done' && task.status !== 'dropped'
+          && !parkedAncestor(inventory, task.id);
+        // A task-scoped bar adds to the task it is showing, even when that task is
+        // not in today. Only the graph-wide view keeps today's first open task.
+        if (sessionScope === 'task' && usable(selectedTask)) target = selectedTask;
+        for (const row of target ? [] : todayRows) {
           const task = inventory.find((candidate) => candidate.id === row.taskId);
-          if (task && task.status !== 'done' && task.status !== 'dropped' && !parkedAncestor(inventory, task.id)) {
+          if (usable(task)) {
             target = task;
             break;
           }
@@ -3556,7 +3621,7 @@ return h('div', { className: 'gg-page' },
                 view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
-                rows: todayRows, nextRows, blockedRows, nextOpen, tasks: inventory, links, executors, candidates, selected,
+                rows: todayRows, nextRows, blockedRows, nextOpen, tasks: inventory, links, executors, execGroups, candidates, selected,
                 onToggleNext: () => setNextOpen((open) => !open),
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
@@ -3626,7 +3691,7 @@ return h('div', { className: 'gg-page' },
                     onAddRoot: () => openCreate(null),
                   })) : null,
               view === 'deps' ? h(DepsView, {
-                rows: todayRows, tasks: inventory, links, executors,
+                rows: todayRows, tasks: inventory, links, executors, execGroups,
                 pick: depPick, setPick: setDepPick, onOpen: openTask,
                 onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
                 onCreateTask: () => openCreate(null),
@@ -3662,13 +3727,16 @@ return h('div', { className: 'gg-page' },
             // page where order and sessions are read together (HANDOFF §3.2).
             view === 'today' ? h(SessionBarPanel, {
               bar,
+              focusTask: selectedTask,
+              scope: sessionScope,
+              onScope: (next) => setScopePick({ taskId: selected, scope: next }),
               onOpen: openSession,
               onOpenTask: openTask,
               onPeek: (taskId, executorId) => void answerSession(taskId, executorId),
               onWatching: openSessionBarAdd,
             }) : null,
             selectedTask ? h(TaskDrawer, {
-              graph, tasks: inventory, task: selectedTask, links, executors,
+              graph, tasks: inventory, task: selectedTask, links, executors, execGroups,
               events: detail.events ?? (events[selectedTask.id] ?? []),
               receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
               onClose: () => setSelected(null),
