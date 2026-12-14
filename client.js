@@ -283,6 +283,8 @@ window.__ModuleLoader__.load({
     .gg-newgraph{display:flex;gap:6px;align-items:center;flex:none}
     .gg-newgraph .gg-input{width:148px;height:30px;background:transparent;border-color:var(--dsw-alias-border-l2)}
     .gg-newgraph .gg-input{flex:1}
+    /* Phone-only disclosure for the 建图 box; desktop keeps the box inline. */
+    .gg-newgraph-toggle{display:none}
     .gg-spacer{flex:1}
     /* ---- controls ------------------------------------------------------- */
     .gg-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:30px;padding:0 12px;border-radius:9px;border:1px solid var(--dsw-alias-border-l3);background:var(--dsw-alias-button-elevated-fill);color:var(--dsw-alias-label-primary);font:inherit;white-space:nowrap;cursor:pointer;transition:background .15s,border-color .15s,box-shadow .15s}
@@ -332,6 +334,8 @@ window.__ModuleLoader__.load({
     .gg-tag.warn{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
     .gg-tag.lock{color:var(--dsw-alias-label-tertiary);border-style:dashed}
     .gg-tag .gg-ico{width:12px;height:12px}
+    /* "deeper than the visible indent" hint, printed on phones only. */
+    .gg-deep{display:none}
     /* ---- empty states & tips ------------------------------------------- */
     .gg-empty{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;padding:48px 24px;border-radius:var(--dsw-radius-lg);border:1px dashed var(--dsw-alias-border-l3);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
     .gg-empty .gg-ei{display:grid;place-items:center;width:44px;height:44px;border-radius:50%;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-tertiary);box-shadow:var(--dsw-shadow-lv1)}
@@ -460,7 +464,7 @@ window.__ModuleLoader__.load({
     .gg-dayfoot{display:flex;gap:14px;margin-top:14px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
     /* ---- 结构树 --------------------------------------------------------- */
     .gg-tree{border-radius:14px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);padding:6px;overflow:hidden}
-    .gg-row{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;border-radius:8px;cursor:pointer;position:relative}
+    .gg-row{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;padding-left:calc(8px + var(--gg-depth, 0) * 18px);border-radius:8px;cursor:pointer;position:relative}
     .gg-row:hover{background:var(--dsw-alias-interactive-bg-hover)}
     .gg-row.sel{background:var(--dsw-alias-bg-multi-select);box-shadow:inset 2px 0 0 var(--dsw-alias-state-business-primary)}
     .gg-row.dragover-top::before,.gg-row.dragover-bottom::after{content:"";position:absolute;left:8px;right:8px;height:2px;background:var(--dsw-alias-state-business-primary);border-radius:2px;box-shadow:0 0 0 2px var(--dsw-alias-bg-base);z-index:1}
@@ -518,6 +522,9 @@ window.__ModuleLoader__.load({
     .gg-split .gg-spacer{flex:1}
     /* ---- session bar ---------------------------------------------------- */
     .gg-bar-sessions{width:300px;flex:none;border-left:1px solid var(--dsw-alias-border-l2);overflow:auto;padding:16px;background:var(--dsw-alias-bg-base);display:flex;flex-direction:column;gap:14px}
+    /* Phone sheet: the toggle is the only visible row while collapsed. */
+    .gg-sessions-toggle{display:none}
+    .gg-bar-body{display:flex;flex-direction:column;gap:14px;min-height:0}
     .gg-bar-h{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary);margin:0}
     .gg-bar-h .gg-h2{font-size:13px}
     .gg-bar-cal{padding:12px;border-radius:12px;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary)}
@@ -573,6 +580,127 @@ window.__ModuleLoader__.load({
     .gg-inbox-item .gg-tag{flex:none}
     @media (max-width:1440px){.gg-deps-layout{grid-template-columns:220px minmax(0,1fr) 280px}.gg-side{width:340px}.gg-bar-sessions{width:272px}}
     @media (max-width:1240px){.gg-deps-layout{grid-template-columns:minmax(0,1fr)}.gg-dep-list{max-height:none;flex-direction:row;flex-wrap:wrap}.gg-deps-side{display:grid;grid-template-columns:1fr 1fr;gap:10px}.gg-day-acts .gg-btn .lbl{display:none}}
+    /* ---- phone (<= 760px) ------------------------------------------------
+       One column: no side-by-side session column, no hover-only actions, and
+       every view stays inside the viewport. Desktop rules above are untouched. */
+    @media (max-width:760px){
+      .gg-page{overflow:hidden}
+      /* Header: icon brand + graph chip + 新图 + 新建任务, then a scrollable tab row. */
+      .gg-bar{height:auto;min-height:0;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:8px 12px}
+      .gg-brand{order:1;margin-right:0}
+      .gg-title{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+      .gg-graphs{order:2;flex:1 1 120px;min-width:0}
+      .gg-graphs-btn{max-width:100%;height:44px}
+      .gg-graphs-btn .gg-cur{max-width:100%}
+      .gg-menu{min-width:min(280px,calc(100vw - 24px));max-width:calc(100vw - 24px)}
+      .gg-newgraph-toggle{order:3;display:inline-flex;min-height:44px;padding:0 10px;gap:4px}
+      .gg-bar>.gg-btn.primary{order:4;width:44px;height:44px;padding:0;font-size:0;gap:0}
+      .gg-tabs{order:5;flex:1 1 100%;width:100%;max-width:100%;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;justify-content:flex-start}
+      .gg-tabs::-webkit-scrollbar{display:none}
+      .gg-tab{flex:none;height:40px;padding:0 10px}
+      .gg-newgraph{order:6;display:none;flex:1 1 100%;width:100%;gap:6px}
+      .gg-newgraph.open{display:flex}
+      .gg-newgraph .gg-input{flex:1 1 auto;width:auto;height:44px;font-size:16px}
+      .gg-newgraph .gg-btn{flex:none;height:44px}
+      .gg-spacer{display:none}
+      .gg-body{flex-direction:column;min-width:0}
+      .gg-main{flex:1 1 auto;width:100%;padding:12px 12px 96px;overflow-x:hidden;overscroll-behavior:contain}
+      .gg-head{margin-bottom:12px;flex-wrap:wrap;align-items:center;gap:8px}
+      .gg-head .gg-h2{font-size:18px}
+      .gg-head .gg-sub{flex:1 1 0;padding-bottom:0}
+      .gg-head .gg-btn{height:44px}
+      .gg-error{margin:10px 12px 0}
+      .gg-today{gap:8px}
+      .gg-today>.gg-sec,.gg-sec{flex-wrap:wrap}
+      .gg-dayswitch{max-width:100%;overflow-x:auto;flex:0 1 auto}
+      .gg-day-row{padding:12px;gap:8px 10px}
+      .gg-day-main{flex:1 1 calc(100% - 40px);min-width:0}
+      .gg-day-row .gg-idx{width:24px;height:24px;margin-top:0}
+      .gg-day-row .gg-day-title{gap:6px}
+      /* A long title wraps over at most three lines; it never squeezes to one char. */
+      .gg-day-row .gg-day-name{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;overflow-wrap:anywhere}
+      .gg-day-side{order:2;flex:1 0 auto;align-items:flex-start;margin-left:0;min-width:0;flex-direction:row;gap:8px}
+      .gg-day-acts{order:5;margin-top:4px;gap:6px}
+      .gg-day-acts .gg-btn{height:44px;padding:0 10px}
+      .gg-btn.pusht{height:44px}
+      .gg-seg-b{height:40px;padding:0 10px}
+      .gg-more{opacity:1}
+      .gg-acts{opacity:1}
+      .gg-cands{grid-template-columns:minmax(0,1fr)}
+      .gg-evening{align-items:flex-start;flex-wrap:wrap}
+      .gg-next-row{flex-wrap:wrap;padding:6px}
+      .gg-next-main{flex:1 1 100%;height:36px}
+      .gg-next-acts{flex-wrap:wrap;justify-content:flex-end}
+      /* Tree rows: title on its own two-line block, meta below, actions on a
+         full-width touch toolbar (no hover needed). */
+      .gg-tree{padding:4px;overflow:hidden}
+      .gg-row{height:auto;min-height:44px;flex-wrap:wrap;gap:2px 8px;padding:8px 6px 8px calc(6px + min(var(--gg-depth, 0), 3) * 16px);align-content:center}
+      .gg-row .gg-caret{width:28px;height:28px}
+      .gg-row .gg-name{flex:1 1 calc(100% - 64px);white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.4;font-size:14px;overflow-wrap:anywhere}
+      .gg-row .gg-acts{order:10;flex:0 1 auto;margin-left:0;justify-content:flex-start;flex-wrap:wrap;gap:4px;padding-top:2px}
+      .gg-row .gg-acts .gg-btn{width:auto;min-width:44px;height:44px;padding:0 9px}
+      .gg-row .gg-acts .gg-btn.wide{width:auto;padding:0 9px}
+      .gg-row .gg-deep{display:inline-flex}
+      .gg-row .gg-bar-meter{width:44px}
+      .gg-tree-foot{flex-wrap:wrap}
+      /* Dependencies: a single column of full-width cards. */
+      .gg-deps-layout{grid-template-columns:minmax(0,1fr);gap:12px}
+      .gg-dep-list{max-height:none;flex-direction:column;flex-wrap:nowrap}
+      .gg-dep-item{height:44px}
+      .gg-deps-side{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+      .gg-dep-node{flex-wrap:wrap}
+      .gg-capture{flex-wrap:wrap}
+      .gg-inbox-item{flex-wrap:wrap}
+      .gg-inbox-item .gg-acts{margin-left:auto}
+      .gg-foot{display:none}
+      /* Drawer: a full-screen page with a pinned close row. */
+      .gg-side{position:fixed;inset:0;z-index:50;width:100%;max-width:none;border-left:0;padding:0 14px calc(20px + env(safe-area-inset-bottom));overflow:auto;overscroll-behavior:contain;background:var(--dsw-alias-bg-base)}
+      .gg-drawer-head{position:sticky;top:0;z-index:2;margin:0 -14px 12px;padding:10px 12px 8px;background:var(--dsw-alias-bg-base);border-bottom:1px solid var(--dsw-alias-border-l1)}
+      .gg-drawer-head .gg-crumb{font-size:12px}
+      .gg-drawer-head .gg-btn{width:44px;height:44px;padding:0}
+      .gg-drawer-title{font-size:18px;line-height:1.35;margin-top:8px}
+      /* 16px fields need room: let 周期's two date boxes size to the content. */
+      .gg-kv{flex-wrap:wrap!important}
+      .gg-kv input[type=date]{width:auto!important;flex:1 1 140px!important;min-width:0}
+      .gg-split{flex-wrap:wrap}
+      .gg-split .gg-btn{height:44px}
+      /* 会话: a collapsed bottom strip; tapping it opens a bottom sheet. */
+      .gg-bar-sessions{position:fixed;left:0;right:0;bottom:0;z-index:45;width:auto;max-height:72vh;max-height:72dvh;padding:4px 12px calc(8px + env(safe-area-inset-bottom));border-left:0;border-top:1px solid var(--dsw-alias-border-l2);border-radius:16px 16px 0 0;box-shadow:0 -10px 30px rgb(0 0 0 / 14%);background:var(--dsw-alias-bg-base);overflow:hidden;gap:0}
+      .gg-bar-sessions.open{overflow:auto;max-height:72vh;max-height:72dvh}
+      .gg-sessions-toggle{display:flex;position:sticky;top:0;z-index:1;align-items:center;gap:8px;width:100%;min-height:48px;padding:0 2px;border:0;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer;text-align:left}
+      .gg-sessions-toggle .gg-st{font-weight:600}
+      .gg-sessions-toggle .gg-sc{min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--dsw-alias-bg-layer-3);color:var(--dsw-alias-label-secondary);font-size:11px;line-height:18px;text-align:center;font-variant-numeric:tabular-nums}
+      .gg-sessions-toggle .gg-ss{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-secondary);font-size:12px}
+      .gg-sessions-toggle .gg-ico{margin-left:auto;transition:transform .15s}
+      .gg-bar-sessions:not(.open) .gg-sessions-toggle .gg-ico{transform:rotate(180deg)}
+      .gg-bar-sessions:not(.open) .gg-bar-body{display:none}
+      .gg-bar-sessions.open .gg-bar-body{display:flex;overflow:auto;min-height:0;padding-bottom:4px}
+      .gg-bar-sessions .gg-bar-h .gg-h2,.gg-bar-sessions .gg-bar-h .gg-count{display:none}
+      .gg-bar-sessions .gg-srow{min-height:44px;padding:8px 6px}
+      .gg-bar-sessions .gg-srow .gg-btn{height:44px}
+      .gg-bar-cal{padding:10px}
+      /* Dialogs: inside the viewport, inner scroll, sticky footer, 16px fields. */
+      .gg-modal-mask{display:flex;align-items:center;justify-content:center;padding:12px}
+      .gg-modal,.gg-modal.add-executor{width:100%;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);padding:16px;border-radius:14px}
+      .gg-modal h2{font-size:16px;margin-bottom:12px}
+      /* 16px fields: iOS refuses to zoom the page on focus below that size. */
+      .gg-input,.gg-intent input{font-size:16px}
+      .gg-modal .gg-input,.gg-modal textarea.gg-input,.gg-modal select.gg-input,.gg-modal input[type=date]{font-size:16px}
+      .gg-modal .gg-scroll{overscroll-behavior:contain}
+      .gg-footer{position:sticky;bottom:0;z-index:1;gap:8px;margin-top:12px;padding:12px 0 calc(4px + env(safe-area-inset-bottom));background:var(--dsw-alias-bg-base)}
+      .gg-footer .gg-btn{height:44px;flex:1}
+      .gg-picker-top{flex-wrap:wrap}
+      .gg-picker-ws{width:100%}
+      .gg-session-list{max-height:38vh;max-height:38dvh}
+      .gg-add-kinds .gg-btn,.gg-add-modes .gg-btn{height:44px}
+      /* Every real .gg-btn is a touch target on a phone (iOS/Android guidelines). */
+      .gg-page .gg-btn{min-height:44px}
+      .gg-toast{max-width:calc(100vw - 24px);bottom:calc(72px + env(safe-area-inset-bottom))}
+    }
+    @media (hover:none),(pointer:coarse){
+      .gg-more,.gg-acts{opacity:1}
+      .gg-day-row:hover .gg-more,.gg-row:hover .gg-acts{opacity:1}
+    }
     `;
     /**
      * Inject the page stylesheet once per module materialization.
@@ -869,7 +997,7 @@ window.__ModuleLoader__.load({
           },
           h('div', { className: 'gg-day-title' },
             h('span', { className: `gg-dot ${task.status}` }),
-            h('span', null, task.title),
+            h('span', { className: 'gg-day-name' }, task.title),
             blocked ? h('span', { className: 'gg-tag lock', 'data-testid': 'gg-day-blocked' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
             running ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'play', small: true }), '在跑') : null,
             waiting ? h('span', { className: 'gg-tag warn' }, '等你') : null),
@@ -915,6 +1043,7 @@ window.__ModuleLoader__.load({
             h('button', {
               type: 'button', className: `gg-btn pusht${row.pushed ? ' on' : ''}`, 'data-act': 'day-push',
               'aria-pressed': row.pushed ? 'true' : 'false', 'data-testid': 'gg-day-push',
+              'aria-label': row.pushed ? '今天已推动，再点取消' : '推动',
               title: row.pushed ? '今天推动了这件事（再点一次取消）' : '今天推动了这件事',
               onClick: (event) => { event.stopPropagation(); onPushed(task.id, !row.pushed); },
             }, h(Icon, { name: 'check', small: true }), h('span', { className: 'lbl' }, '推动')),
@@ -935,20 +1064,20 @@ window.__ModuleLoader__.load({
               }, offset === 0 ? '今天' : dayWord(offset));
             })),
             h('span', { className: 'gg-more' },
-              h(Btn, { icon: 'play', variant: 'primary', 'data-act': 'day-delegate',
+              h(Btn, { icon: 'play', variant: 'primary', 'data-act': 'day-delegate', 'aria-label': '交给 Agent',
                 onClick: (event) => { event.stopPropagation(); onDelegate(task); } }, '交给 Agent'),
-              h(Btn, { icon: 'note', 'data-act': 'day-log',
+              h(Btn, { icon: 'note', 'data-act': 'day-log', 'aria-label': '记一笔',
                 onClick: (event) => { event.stopPropagation(); onLog(task.id); } }, '记一笔')),
             h('span', { style: { flex: 1 } }),
             h('span', { className: 'gg-more' },
-              h(Btn, { icon: 'up', variant: 'ghost', 'data-act': 'day-up', title: '上移一位', disabled: index === 0,
+              h(Btn, { icon: 'up', variant: 'ghost', 'data-act': 'day-up', title: '上移一位', 'aria-label': '上移一位', disabled: index === 0,
                 onClick: (event) => { event.stopPropagation(); onMove(task.id, index); } }, '↑ 上移'),
               index < rows.length - 1
-                ? h(Btn, { icon: 'down', variant: 'ghost', 'data-act': 'day-down', title: '下移一位',
+                ? h(Btn, { icon: 'down', variant: 'ghost', 'data-act': 'day-down', title: '下移一位', 'aria-label': '下移一位',
                   onClick: (event) => { event.stopPropagation(); onMove(task.id, index + 2); } }, '↓ 下移')
                 : null,
               h(Btn, { icon: 'close', variant: 'ghost danger', 'data-act': 'day-remove', title: '从今天拿掉（任务本身还在，可撤销）',
-                onClick: (event) => { event.stopPropagation(); onRemove(task.id); } }, '移出当天'))));
+                'aria-label': '移出当天', onClick: (event) => { event.stopPropagation(); onRemove(task.id); } }, '移出当天'))));
       };
 
       /** The live evening prompt: today's rows that were not pushed. */
@@ -1124,7 +1253,9 @@ window.__ModuleLoader__.load({
       return h(React.Fragment, null,
         h('div', {
           className: `gg-row ${task.status} ${selected ? 'sel' : ''} ${park ? 'parked' : ''} ${dropHint ? `dragover-${dropHint}` : ''}`,
-          style: { paddingLeft: 8 + depth * 18 },
+          // CSS caps the phone indent at three levels; the badge says the level
+          // is deeper instead of pushing the title off screen.
+          style: { '--gg-depth': depth },
           'data-depth': depth,
           onClick: () => onSelect(task),
           role: 'treeitem',
@@ -1160,6 +1291,7 @@ window.__ModuleLoader__.load({
         }, hasKids ? (expanded ? h(Icon, { name: 'chevronDown', small: true }) : h(Icon, { name: 'chevronRight', small: true })) : ''),
         h('span', { className: `gg-dot ${task.status}`, title: STATUS_LABEL[task.status] }),
         h('span', { className: 'gg-name' }, task.title),
+        depth > 3 ? h('span', { className: 'gg-tag gg-deep', title: `第 ${depth + 1} 层（窄屏缩进到此为止）` }, '更深') : null,
         parkedOnly(task, park) ? h('span', { className: 'gg-tag', 'data-parked': String(park.days) }, h(Icon, { name: 'pause', small: true }), '⏸', `${park.days} 天`) : null,
         blocked ? h('span', { className: 'gg-tag lock', title: '上游未完成', 'data-testid': 'lock' },
           h(Icon, { name: 'lock', small: true }), '等上游') : null,
@@ -1175,17 +1307,17 @@ window.__ModuleLoader__.load({
             disabled: index === 0, onClick: (event) => { event.stopPropagation(); onMove(task, 'up'); } }, '↑'),
           h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '下移一位', 'aria-label': '下移一位', 'data-act': 'move-down',
             disabled: index === siblings.length - 1, onClick: (event) => { event.stopPropagation(); onMove(task, 'down'); } }, '↓'),
-          h('button', { type: 'button', className: 'gg-btn tiny ghost wide', title: '在这件事下面加一件事', 'data-act': 'add-child',
+          h('button', { type: 'button', className: 'gg-btn tiny ghost wide', title: '在这件事下面加一件事', 'aria-label': '加子任务', 'data-act': 'add-child',
             onClick: (event) => { event.stopPropagation(); onAddChild(task); } },
           h(Icon, { name: 'plus', small: true }), h('span', { className: 'lbl' }, '子任务')),
           // Hover reachable 加入今天: the footer button exists, but a row action is
           // where a person looks while reading the tree.
-          h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-today', title: '加进今天的顺序',
+          h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-today', title: '加进今天的顺序', 'aria-label': '加入今天',
             onClick: (event) => { event.stopPropagation(); onAddToday?.(task); } },
           h(Icon, { name: 'today', small: true }), h('span', { className: 'lbl' }, '加入今天')),
           // 下一步 is the other place a task can be put: "接下来做它", no date.
           h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-next', title: '放进下一步（预备队列，不占今天）',
-            onClick: (event) => { event.stopPropagation(); onAddNext?.(task); } },
+            'aria-label': '放进下一步', onClick: (event) => { event.stopPropagation(); onAddNext?.(task); } },
           h(Icon, { name: 'route', small: true }), h('span', { className: 'lbl' }, '下一步'))),
         ),
         expanded ? kids.map((kid, kidIndex) => h(TreeRow, {
@@ -1678,46 +1810,65 @@ window.__ModuleLoader__.load({
      * row's own handler, so the two paths never disagree.
      */
     function SessionBarPanel({ bar, onOpen, onOpenTask, onPeek, onWatching }) {
+      // Phone-only: the bar starts as one strip at the bottom and expands into a
+      // sheet. Desktop ignores both (the toggle is display:none there).
+      const [open, setOpen] = React.useState(false);
       if (!bar) return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' }, h('div', { className: 'gg-dim' }, '读取会话…'));
       const groups = ['waiting', 'running', 'idle'];
-      const total = groups.reduce((sum, group) => sum + (bar.groups[group]?.length ?? 0), 0);
-      return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' },
-        h('div', { className: 'gg-bar-h' },
-          h('h2', { className: 'gg-h2' }, '会话'),
-          total ? h('span', { className: 'gg-count', style: { fontSize: 10 } }, String(total)) : null,
-          h('span', { style: { flex: 1 } }),
-          h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话，添加为任务的执行者',
-            onClick: onWatching }, '＋ 加入会话')),
-        total === 0
-          ? h('div', { className: 'gg-bar-cal' },
-            h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
-            h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
-            h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。'))
-          : null,
-        groups.map((group) => (bar.groups[group]?.length ? h('section', { key: group, className: 'gg-group' },
-          h('h4', null, `${GROUP_LABEL[group]} · ${bar.groups[group].length}`),
-          bar.groups[group].map((row) => {
-            const action = row.receipt ? 'look' : group === 'waiting' ? 'answer' : 'open';
-            const run = () => {
-              if (action === 'look') return onOpenTask(row.taskId);
-              if (action === 'answer') return onPeek(row.taskId, row.id);
-              return onOpen(row.sessionId);
-            };
-            return h('div', {
-              key: row.id, className: 'gg-srow',
-              'data-testid': 'gg-srow',
-              onClick: run,
-            },
-            h('span', { className: `gg-dot ${group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done'}` }),
-            h('div', { className: 'gg-sm' },
-              h('div', { className: 'gg-l' }, row.label || row.sessionId),
-              h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
-            h('button', {
-              type: 'button', className: `gg-btn tiny ${action === 'answer' ? 'primary' : 'ghost'}`,
-              'data-act': `srow-${action}`,
-              onClick: (event) => { event.stopPropagation(); run(); },
-            }, action === 'look' ? '看结果' : action === 'answer' ? '回答' : '打开'));
-          })) : null)),
+      const counts = Object.fromEntries(groups.map((group) => [group, bar.groups[group]?.length ?? 0]));
+      const total = groups.reduce((sum, group) => sum + counts[group], 0);
+      const summary = total === 0
+        ? '暂无执行者'
+        : (counts.running || counts.waiting
+          ? [counts.running ? `${counts.running} 在跑` : '', counts.waiting ? `${counts.waiting} 等你` : ''].filter(Boolean).join(' · ')
+          : '全部空闲');
+      return h('aside', { className: `gg-bar-sessions${open ? ' open' : ''}`, 'aria-label': '会话', 'data-open': open ? 'true' : 'false' },
+        h('button', {
+          type: 'button', className: 'gg-sessions-toggle',
+          'aria-expanded': open ? 'true' : 'false', 'aria-controls': 'gg-sessions-body',
+          onClick: () => setOpen((value) => !value),
+        },
+        h('span', { className: 'gg-st' }, '会话'),
+        total ? h('span', { className: 'gg-sc' }, String(total)) : null,
+        h('span', { className: 'gg-ss' }, summary),
+        h(Icon, { name: 'chevronDown', small: true })),
+        h('div', { className: 'gg-bar-body', id: 'gg-sessions-body' },
+          h('div', { className: 'gg-bar-h' },
+            h('h2', { className: 'gg-h2' }, '会话'),
+            total ? h('span', { className: 'gg-count', style: { fontSize: 10 } }, String(total)) : null,
+            h('span', { style: { flex: 1 } }),
+            h('button', { type: 'button', className: 'gg-btn tiny ghost', title: '从工作区选一个已有会话，添加为任务的执行者',
+              onClick: onWatching }, '＋ 加入会话')),
+          total === 0
+            ? h('div', { className: 'gg-bar-cal' },
+              h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
+              h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
+              h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。'))
+            : null,
+          groups.map((group) => (counts[group] ? h('section', { key: group, className: 'gg-group' },
+            h('h4', null, `${GROUP_LABEL[group]} · ${counts[group]}`),
+            bar.groups[group].map((row) => {
+              const action = row.receipt ? 'look' : group === 'waiting' ? 'answer' : 'open';
+              const run = () => {
+                if (action === 'look') return onOpenTask(row.taskId);
+                if (action === 'answer') return onPeek(row.taskId, row.id);
+                return onOpen(row.sessionId);
+              };
+              return h('div', {
+                key: row.id, className: 'gg-srow',
+                'data-testid': 'gg-srow',
+                onClick: run,
+              },
+              h('span', { className: `gg-dot ${group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done'}` }),
+              h('div', { className: 'gg-sm' },
+                h('div', { className: 'gg-l' }, row.label || row.sessionId),
+                h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
+              h('button', {
+                type: 'button', className: `gg-btn tiny ${action === 'answer' ? 'primary' : 'ghost'}`,
+                'data-act': `srow-${action}`,
+                onClick: (event) => { event.stopPropagation(); run(); },
+              }, action === 'look' ? '看结果' : action === 'answer' ? '回答' : '打开'));
+            })) : null))),
       );
     }
 
@@ -2309,6 +2460,8 @@ window.__ModuleLoader__.load({
       const dismissToast = React.useCallback(() => setToast(null), []);
       const [modal, setModal] = React.useState(null);
       const [newGraph, setNewGraph] = React.useState('');
+      /** Phone-only: the header 建图 box is disclosed by the ＋新图 button. */
+      const [newGraphOpen, setNewGraphOpen] = React.useState(false);
       /** The header's 建图 input: the one place that always makes a graph. */
       const newGraphRef = React.useRef(null);
       /** The graph switcher menu (one chip + dropdown) is open. */
@@ -2933,7 +3086,8 @@ window.__ModuleLoader__.load({
         try {
           const made = await call('/graphs', 'POST', { name });
           setNewGraph('');
-          // A first run has no graph yet: the name box was the user's whole
+          // The phone header hides the box behind ＋新图: close it again on success.
+          setNewGraphOpen(false);          // A first run has no graph yet: the name box was the user's whole
           // interaction, so say what happened instead of just swapping the chip.
           setToast(`已建图「${made.name}」`);
           try {
@@ -2958,6 +3112,7 @@ window.__ModuleLoader__.load({
       const focusCreateGraph = () => {
         setGraphMenu(false);
         setGraphMenuActive(false);
+        setNewGraphOpen(true);
         setTimeout(() => {
           const field = newGraphRef.current;
           if (!field) return;
@@ -3297,11 +3452,23 @@ return h('div', { className: 'gg-page' },
                 // The "how long ago" note is painted from the attribute, so the
                 // tab's text (and its accessible name) is just the graph's name.
                 h('span', { className: 'gg-gm', 'data-time': fmtTime(item.updatedAt), title: `最近改动：${fmtTime(item.updatedAt)}`, 'aria-hidden': 'true' })))))),
+          // Phone-only disclosure for the 建图 box (the box itself stays inline on
+          // desktop). The button keeps the box reachable without a wrapped header.
+          h('button', {
+            type: 'button', className: 'gg-btn tiny ghost gg-newgraph-toggle',
+            'aria-label': '新建图', 'aria-expanded': newGraphOpen ? 'true' : 'false', 'aria-controls': 'gg-newgraph-box',
+            title: '新建图',
+            onClick: () => {
+              const next = !newGraphOpen;
+              setNewGraphOpen(next);
+              if (next) setTimeout(() => newGraphRef.current?.focus(), 0);
+            },
+          }, h(Icon, { name: 'plus', small: true }), h('span', { className: 'lbl' }, '新图')),
           // One job per field: this box only makes graphs (capture lives on its own
           // page), and it stays on the header so a new graph is one keystroke away.
           // An inline box, not a <form>: the key handler listens on the document and a
           // form's implicit submission makes Enter ambiguous. Enter here = create.
-          h('div', { className: 'gg-newgraph' },
+          h('div', { className: `gg-newgraph${newGraphOpen ? ' open' : ''}`, id: 'gg-newgraph-box' },
             h('input', {
               className: 'gg-input', placeholder: '新图名字', value: newGraph, ref: newGraphRef,
               onChange: (event) => setNewGraph(event.target.value), 'aria-label': '新图名字',
