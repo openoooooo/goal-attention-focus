@@ -76,6 +76,8 @@ window.__ModuleLoader__.load({
     const PICKER_WAIT_MS = 5000;
     /** A retried id is not asked again after this many attempts. */
     const TITLE_ATTEMPTS = 2;
+    /** Picker row caches kept per page (one per task the dialog was opened for). */
+    const PICKER_CACHE_LIMIT = 12;
 
     // ---------------------------------------------------------------------------
     // Small view helpers
@@ -2809,11 +2811,19 @@ window.__ModuleLoader__.load({
           const rows = decorateSessions(Array.isArray(data?.sessions) ? data.sessions : (Array.isArray(data) ? data : []));
           setSessions(rows);
           if (Array.isArray(data?.workspaces)) setWorkspaces(data.workspaces);
+          // Keep the cache small: this page can open the dialog for many
+          // tasks, and every entry holds a full session list.
+          pickerCache.current.delete(key);
           pickerCache.current.set(key, {
             sessions: rows,
             workspaces: Array.isArray(data?.workspaces) ? data.workspaces : [],
             fetchedAt: Date.now(),
           });
+          while (pickerCache.current.size > PICKER_CACHE_LIMIT) {
+            const oldest = pickerCache.current.keys().next().value;
+            if (oldest === key) break;
+            pickerCache.current.delete(oldest);
+          }
           setPickerLoading(false);
           const missing = rows.some((row) => !row.title);
           setSessionsTitlesPending(missing);
@@ -2825,6 +2835,9 @@ window.__ModuleLoader__.load({
           const message = cause?.name === 'AbortError' ? '读取会话超时' : cause.message;
           setPickerError(message);
           if (!cached) {
+            // A failed load is not this task's picker: reopening the dialog
+            // must retry instead of trusting an empty/failed read.
+            setPickerTaskId(null);
             setError(message);
             setSessionsTitlesPending(false);
           } else {

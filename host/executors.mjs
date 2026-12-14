@@ -27,8 +27,11 @@ export const TITLE_READ_CHUNK = 8;
 /** Wall clock one `/sessions/titles` request may spend folding titles. */
 export const TITLE_BUDGET_MS = 4000;
 
-/** How long one folded (or empty) title is reused before reading again. */
+/** How long one folded title is reused before reading again. */
 export const TITLE_CACHE_TTL_MS = 5 * 60_000;
+
+/** An empty title is re-read sooner: the session may get one after its turn. */
+export const TITLE_EMPTY_TTL_MS = 60_000;
 
 /**
  * A mount label derived from a session title: first sentence, clipped.
@@ -264,7 +267,8 @@ export class ExecutorService {
     const unread = [];
     for (const sessionId of wanted) {
       const cached = this.titleCache.get(sessionId);
-      if (cached && now - cached.at < this.titleCacheTtlMs) {
+      const ttl = cached?.title ? this.titleCacheTtlMs : Math.min(this.titleCacheTtlMs, TITLE_EMPTY_TTL_MS);
+      if (cached && now - cached.at < ttl) {
         if (cached.title) titles[sessionId] = cached.title;
       } else {
         unread.push(sessionId);

@@ -81,10 +81,16 @@ const pickGraph = async (page, name) => {
 const { browser, page, failures } = await open();
 const calls = { sessions: 0, titles: 0 };
 let failTitles = false;
+let failSessions = 0;
 try {
   // The two picker reads only; the rest of the API is the real host.
   await page.route((url) => isApi(url, '/sessions'), async (route) => {
     calls.sessions += 1;
+    if (failSessions > 0) {
+      failSessions -= 1;
+      await route.fulfill({ status: 500, contentType: 'application/json', body: JSON.stringify({ ok: false, error: 'sessions-unavailable', message: '会话列表读取失败' }) });
+      return;
+    }
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -210,10 +216,33 @@ try {
   assert.ok(calls.titles > 0, 'the client did try the bounded title read');
   await page.screenshot({ path: `${SHOTS}/05-titles-failed.png` });
 
+  // -- Phase 3: a failed session-list read retries on the next open ----------
+  // The dialog is marked for its task before the request; a failed read must
+  // not leave that mark behind, or reopening would never retry.
+  failTitles = false;
+  failSessions = 1;
+  calls.sessions = 0;
+  await reloadGraphs(page);
+  await pickGraph(page, graph.name);
+  await openView(page, '结构树');
+  await page.waitForTimeout(500);
+  await page.locator('.gg-row', { hasText: '挑一个会话' }).first().click();
+  await page.waitForTimeout(400);
+  await page.getByRole('button', { name: '＋ 添加执行者' }).click();
+  await until('the picker error', async () => (await dialog.getByTestId('gg-add-error').count()) > 0, { timeout: 5000 });
+  assert.equal(await dialog.getByTestId('gg-session-row').count(), 0, 'a failed metadata read has no rows to show');
+  await page.screenshot({ path: `${SHOTS}/06-session-read-failed.png` });
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '＋ 添加执行者' }).click();
+  const retryMs = await until('rows after retrying', async () => (await dialog.getByTestId('gg-session-row').count()) > 0, { timeout: ROW_LIMIT_MS });
+  assert.ok(retryMs <= ROW_LIMIT_MS, `the retry must paint within ${ROW_LIMIT_MS}ms, took ${retryMs}ms`);
+  assert.equal(calls.sessions, 2, 'one failed read and one retry, not a silent dead end');
+  log(`retry after a failed session read: rows after ${retryMs}ms, ${calls.sessions} reads`);
+
   const real = failures.filter((item) => !/favicon|400 \(Bad Request\)|401|500 \(Internal Server Error\)|remote\.mux|CONNECTION_REFUSED/.test(item));
   // Phase 2 intentionally fails the title endpoint: its 500s are expected.
   assert.deepEqual(real, [], 'the page reported no errors beyond the mocked title failure');
-  log(`PASS picker: ${rows} rows in ${firstRowMs}ms, reopen ${reopenMs}ms, title reads ${calls.titles}`);
+  log(`PASS picker: ${rows} rows in ${firstRowMs}ms, reopen ${reopenMs}ms, failed-list retry ${retryMs}ms`);
 } catch (error) {
   log('FAIL', error?.stack || String(error));
   await page.screenshot({ path: `${SHOTS}/99-failure.png` }).catch(() => {});
