@@ -6,7 +6,7 @@
  * the service.
  */
 import { ApiError } from './util.mjs';
-import { EVENT_KIND } from './domains.mjs';
+import { EVENT_KIND } from './events.mjs';
 
 /** Kinds a request may append; the rest are written by their own flows. */
 const EVENT_KINDS = new Set(EVENT_KIND.filter((kind) => kind !== 'created' && kind !== 'status' && kind !== 'close'));
@@ -144,6 +144,13 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
   }
   if (head === 'graphs' && id && parts.length === 3 && action === 'board' && method === 'GET') {
     return { data: service.board(id) };
+  }
+
+  if (head === 'workspaces' && parts.length === 1 && method === 'GET') {
+    if (!executors) throw new ApiError('unavailable', '会话服务不可用');
+    // 新建会话's target picker: the registry only. Reading the session list (and
+    // folding every title) just to fill a dropdown is the issue #8 OOM path.
+    return { data: { workspaces: executors.workspaceList() } };
   }
 
   if (head === 'sessions') {
