@@ -575,6 +575,9 @@ window.__ModuleLoader__.load({
     .gg-picker-top{display:flex;gap:8px;margin-bottom:8px;min-width:0;align-items:center}
     .gg-picker-search{flex:1;min-width:0}
     .gg-picker-ws{width:190px;flex:none}
+    /* 新建会话's target workspace: a full-width row, never beside 上下文包. */
+    .gg-new-workspace{width:100%;min-width:0}
+    .gg-new-workspace-note{margin:-6px 0 12px;font-size:12px}
     .gg-picker-count{font-size:11px;color:var(--dsw-alias-label-tertiary);margin:0 2px 6px}
     .gg-pin-note{font-size:11px;color:var(--dsw-alias-label-tertiary);margin:0 2px 4px}
     .gg-session-list{max-height:280px;overflow:auto;padding:4px;border-radius:10px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);display:flex;flex-direction:column;gap:2px;margin-bottom:8px}
@@ -2081,10 +2084,11 @@ window.__ModuleLoader__.load({
      */
     function AddExecutorModal({
       task, tasks = [], todayRows = [], sessions = [], workspaces = [], workspaceFilter = '',
+      newWorkspaces = [], newWorkspacesError = null,
       initialKind = 'agent', initialMode = 'existing', initialSessionId = '',
       pack = null, packLoading = false, packError = null, sessionsLoading = false, sessionsError = null,
       pickerTaskId = null, busy = false, pickTask = false, allowHuman = true,
-      onPickTask, onWorkspaceFilter, onNeedSessions, onNeedPack, onCancel, onSubmit,
+      onPickTask, onWorkspaceFilter, onNeedSessions, onNeedPack, onNeedWorkspaces, onCancel, onSubmit,
     }) {
       const [kind, setKind] = React.useState(allowHuman ? initialKind : 'agent');
       const [mode, setMode] = React.useState(initialMode);
@@ -2099,6 +2103,8 @@ window.__ModuleLoader__.load({
       const [reusePack, setReusePack] = React.useState(false);
       const [packText, setPackText] = React.useState(pack?.pack ?? '');
       const [packEdited, setPackEdited] = React.useState(false);
+      /** Where the new session is created; '' keeps DSH's current workspace. */
+      const [newWorkspaceId, setNewWorkspaceId] = React.useState('');
       const [submitting, setSubmitting] = React.useState(false);
       const [submitError, setSubmitError] = React.useState(null);
       const taskRef = React.useRef(task.id);
@@ -2119,10 +2125,12 @@ window.__ModuleLoader__.load({
 
       // The pack is generated per task/entry and only the new-session branch (or
       // 把上下文包发进这个会话) needs it. The picker list likewise loads lazily.
-      const needsRef = React.useRef({ onNeedPack, onNeedSessions });
-      needsRef.current = { onNeedPack, onNeedSessions };
+      // 新建会话 also asks for the workspace list (registry only, not /sessions).
+      const needsRef = React.useRef({ onNeedPack, onNeedSessions, onNeedWorkspaces });
+      needsRef.current = { onNeedPack, onNeedSessions, onNeedWorkspaces };
       React.useEffect(() => {
         if (kind !== 'agent') return;
+        if (mode === 'new') needsRef.current.onNeedWorkspaces?.();
         if (mode === 'new' || (mode === 'existing' && reusePack)) needsRef.current.onNeedPack?.();
         if (mode === 'existing') needsRef.current.onNeedSessions?.();
       }, [kind, mode, reusePack, task.id]);
@@ -2177,6 +2185,13 @@ window.__ModuleLoader__.load({
       const chosenShown = shown.some((session) => session.sessionId === sessionId);
       const selectedRows = chosen && !chosenShown ? [chosen] : [];
       const workspaceTitleOf = (id) => workspaces.find((item) => item.id === id)?.title ?? '';
+      /** 新建会话's workspace option: title — path, degrading when only one is known. */
+      const newWorkspaceName = (workspace) => {
+        const title = String(workspace?.title ?? '').trim();
+        const path = String(workspace?.path ?? '').trim();
+        if (title && path) return `${title} — ${path}`;
+        return title || path || String(workspace?.id ?? '');
+      };
       // The task list: today's order first, then the other open tasks. Today's
       // first row is the default the page opened with.
       const todayIds = todayRows.map((row) => row.taskId);
@@ -2221,7 +2236,7 @@ window.__ModuleLoader__.load({
               ...(reusePack ? { pack: packText } : {}),
             });
           } else {
-            await onSubmit({ kind: 'session', mode: 'new', label: label.trim(), pack: packText });
+            await onSubmit({ kind: 'session', mode: 'new', label: label.trim(), pack: packText, workspaceId: newWorkspaceId });
           }
         } catch (error) {
           // A failed write leaves the dialog and everything typed in it alone.
@@ -2385,6 +2400,18 @@ window.__ModuleLoader__.load({
                 h('p', { className: 'gg-dim', style: { margin: 0, fontSize: 12 } },
                   '只加一条执行者记录：不新建会话、不改会话标题、不打断正在跑的会话。'))
               : h('div', null,
+                h('label', { className: 'gg-field' }, '工作区（新会话建在哪里）',
+                  h('select', {
+                    className: 'gg-input gg-new-workspace', 'data-testid': 'gg-new-workspace',
+                    value: newWorkspaceId, onChange: (event) => setNewWorkspaceId(event.target.value),
+                  },
+                  h('option', { value: '' }, '默认（跟随 DSH 当前工作区）'),
+                  newWorkspaces.map((workspace) => h('option', { key: workspace.id, value: workspace.id },
+                    newWorkspaceName(workspace))))),
+                newWorkspacesError
+                  ? h('p', { className: 'gg-dim gg-new-workspace-note', 'data-testid': 'gg-new-workspace-error' },
+                    '读不到工作区，将使用默认工作区')
+                  : null,
                 h('label', { className: 'gg-field' }, '挂载名（这个会话在这件事上干什么）',
                   h('input', {
                     className: 'gg-input', 'data-testid': 'gg-executor-label', value: label, maxLength: 40,
@@ -2499,6 +2526,16 @@ window.__ModuleLoader__.load({
       const [workspaces, setWorkspaces] = React.useState([]);
       /** '' = 全部工作区 (the default). */
       const [workspaceFilter, setWorkspaceFilter] = React.useState('');
+      /**
+       * Workspaces 新建会话 can target (id / title / path). Its own endpoint reads
+       * the registry only: filling this dropdown must not load every session title
+       * (issue #8's OOM). Loaded once per page; a failed read retries on the next
+       * open so one host hiccup does not pin the dialog to 「默认」 forever.
+       */
+      const [newWorkspaces, setNewWorkspaces] = React.useState([]);
+      const [newWorkspacesError, setNewWorkspacesError] = React.useState(null);
+      const newWorkspacesLoaded = React.useRef(false);
+      const newWorkspacesLoading = React.useRef(false);
       const [view, setView] = React.useState('today');
       const [selected, setSelected] = React.useState(null);
       /**
@@ -2597,6 +2634,28 @@ window.__ModuleLoader__.load({
           setError(cause.message);
         } finally {
           if (seq === pickerSeq.current) setPickerLoading(false);
+        }
+      }, []);
+
+      /**
+       * Load the registered workspaces 新建会话 may target. This endpoint reads
+       * the registry only, so opening the dialog never pays for the session list
+       * or its title folding. One successful read is cached for the page; a
+       * failure leaves the dialog usable with 「默认」 and retries next open.
+       */
+      const loadWorkspaces = React.useCallback(async () => {
+        if (newWorkspacesLoaded.current || newWorkspacesLoading.current) return;
+        newWorkspacesLoading.current = true;
+        setNewWorkspacesError(null);
+        try {
+          const data = await call('/workspaces');
+          if (!Array.isArray(data?.workspaces)) throw new Error('工作区列表格式不对');
+          setNewWorkspaces(data.workspaces);
+          newWorkspacesLoaded.current = true;
+        } catch (cause) {
+          setNewWorkspacesError(cause?.message || '读不到工作区');
+        } finally {
+          newWorkspacesLoading.current = false;
         }
       }, []);
 
@@ -2904,6 +2963,7 @@ window.__ModuleLoader__.load({
         if (options.initialSessionId) setSelected(task.id);
         if (mode === 'existing' && pickerTaskId !== task.id) void loadPicker(task.id);
         if (mode === 'new' && !cached) void ensurePack(task);
+        if (mode === 'new') void loadWorkspaces();
       };
 
       /** Load (or reuse) the context pack for the dialog's current task. */
@@ -2986,7 +3046,12 @@ window.__ModuleLoader__.load({
             return;
           }
           if (payload.mode === 'new') {
-            await call(`/delegate/${task.id}`, 'POST', { pack: payload.pack, label: payload.label });
+            await call(`/delegate/${task.id}`, 'POST', {
+              pack: payload.pack,
+              label: payload.label,
+              // '' means 默认 (DSH's own current workspace): omit it entirely.
+              ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+            });
             setModal(null);
             setToast('已新建会话并添加');
             await refresh();
@@ -3783,6 +3848,10 @@ return h('div', { className: 'gg-page' },
           todayRows,
           sessions,
           workspaces,
+          // 新建会话's own registry-only list; the picker filter above stays on
+          // /sessions' workspaces so the existing branch is unchanged.
+          newWorkspaces,
+          newWorkspacesError,
           // The workspace filter is page state: reopening keeps the last pick.
           workspaceFilter,
           onWorkspaceFilter: setWorkspaceFilter,
@@ -3801,6 +3870,7 @@ return h('div', { className: 'gg-page' },
           onPickTask: changeAddTask,
           onNeedSessions: () => { if (pickerTaskId !== addTask.id) void loadPicker(addTask.id); },
           onNeedPack: () => void ensurePack(addTask),
+          onNeedWorkspaces: () => void loadWorkspaces(),
           onCancel: () => setModal(null),
           onSubmit: (payload) => submitAdd(addTask, payload),
         }) : null,
