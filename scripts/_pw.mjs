@@ -10,12 +10,12 @@ export const LOG = process.env.GG_LOG || '/tmp/gg-dsh.log';
 
 export const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
-export async function open({ width = 1600, height = 1000 } = {}) {
+export async function open({ width = 1600, height = 1000, isMobile = false, hasTouch = false, deviceScaleFactor = 1 } = {}) {
   const browser = await pw.chromium.launch({
     headless: true,
     executablePath: process.env.GG_CHROME || '/home/zzz/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome',
   });
-  const ctx = await browser.newContext({ viewport: { width, height } });
+  const ctx = await browser.newContext({ viewport: { width, height }, isMobile, hasTouch, deviceScaleFactor });
   const text = readFileSync(LOG, 'utf8');
   const all = [...text.matchAll(/token=([A-Za-z0-9_-]+)/g)];
   if (all.length) {
