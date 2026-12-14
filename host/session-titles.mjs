@@ -16,7 +16,12 @@
 
 /**
  * Session-title reader: a list of session ids in, a title map out.
- * @typedef {(sessionIds: string[]) => Promise<Map<string, string>>} TitleReader
+ *
+ * The optional signal bounds the whole read: a batch observation aborts with
+ * it, and the per-session fallback checks it between batches. A caller with a
+ * deadline must always pass one — a title read that outlives its picker is
+ * wasted work on the host.
+ * @typedef {(sessionIds: string[], signal?: AbortSignal) => Promise<Map<string, string>>} TitleReader
  */
 
 /** How many single-session reads the fallback runs at once. */
@@ -59,26 +64,29 @@ async function readOne(query, sessionId) {
  * @returns {TitleReader} the reader.
  */
 export function createTitleReader(query) {
-  return async function readTitles(sessionIds) {
+  return async function readTitles(sessionIds, signal) {
     const unique = [...new Set(sessionIds ?? [])].filter((id) => typeof id === 'string' && id !== '');
-    if (unique.length === 0) return new Map();
+    const titles = new Map();
+    if (unique.length === 0) return titles;
     if (typeof query?.readTitleSnapshots === 'function') {
       try {
-        const results = await query.readTitleSnapshots(unique);
+        const results = await query.readTitleSnapshots(unique, signal);
         if (!Array.isArray(results)) throw new Error('readTitleSnapshots returned no result list');
-        const titles = new Map();
         unique.forEach((sessionId, index) => {
           const title = titleOfResult(results[index]);
           if (title) titles.set(sessionId, title);
         });
         return titles;
       } catch {
+        // An aborted observation must not start the per-session path: those
+        // reads would ignore the caller's deadline entirely.
+        if (signal?.aborted) return titles;
         /* fall through to the bounded per-session path */
       }
     }
-    if (typeof query?.readTitle !== 'function') return new Map();
-    const titles = new Map();
+    if (typeof query?.readTitle !== 'function') return titles;
     for (let index = 0; index < unique.length; index += FALLBACK_BATCH) {
+      if (signal?.aborted) break;
       const batch = unique.slice(index, index + FALLBACK_BATCH);
       const pairs = await Promise.all(batch.map(async (sessionId) => [sessionId, await readOne(query, sessionId)]));
       for (const [sessionId, title] of pairs) if (title) titles.set(sessionId, title);

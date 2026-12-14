@@ -12,6 +12,25 @@ import { ApiError, newId, needString } from './util.mjs';
 const LABEL_FROM_TITLE = 24;
 
 /**
+ * One `/sessions/titles` request may name at most this many sessions.
+ *
+ * The picker fills titles after it has painted its rows, so the request is a
+ * background read rather than the thing the dialog waits on. A cap keeps any
+ * single request's persisted-log work small (issue #21: folding 203 session
+ * logs took 20–40 s; issue #8: unbounded title reads OOMed the host).
+ */
+export const TITLE_IDS_MAX = 40;
+
+/** Sessions folded in one observation of the bounded title reader. */
+export const TITLE_READ_CHUNK = 8;
+
+/** Wall clock one `/sessions/titles` request may spend folding titles. */
+export const TITLE_BUDGET_MS = 4000;
+
+/** How long one folded (or empty) title is reused before reading again. */
+export const TITLE_CACHE_TTL_MS = 5 * 60_000;
+
+/**
  * A mount label derived from a session title: first sentence, clipped.
  * @param {string} title - the session's own title.
  * @returns {string} a short label, or '' when there is nothing usable.
@@ -33,17 +52,34 @@ export class ExecutorService {
    * @param {object} options - injected Host capabilities, all read at call time.
    * @param {() => Promise<any[]>} options.listSessions - session summaries from the Host.
    * @param {() => any[]} options.listWorkspaces - workspaces from the registry.
-   * @param {(ids: string[]) => Promise<Map<string, string>>} options.titlesFor - session id → title.
+   * @param {(ids: string[], signal?: AbortSignal) => Promise<Map<string, string>>} options.titlesFor - session id → title.
    * @param {(() => Promise<any[]|null>)} [options.listLiveSessions] - the same list,
    *   read without swallowing a failure (`null`/throw = no live truth this time).
    *   Defaults to `listSessions`, which keeps every writer in one place.
+   * @param {number} [options.titleBudgetMs] - one title-fill request's wall clock.
+   * @param {number} [options.titleReadChunk] - sessions per bounded observation.
+   * @param {number} [options.titleCacheTtlMs] - how long a read title is reused.
    */
-  constructor(service, { listSessions, listWorkspaces, titlesFor, listLiveSessions }) {
+  constructor(service, {
+    listSessions, listWorkspaces, titlesFor, listLiveSessions,
+    titleBudgetMs = TITLE_BUDGET_MS, titleReadChunk = TITLE_READ_CHUNK, titleCacheTtlMs = TITLE_CACHE_TTL_MS,
+  }) {
     this.service = service;
     this.listSessions = listSessions;
     this.listWorkspaces = listWorkspaces;
     this.titlesFor = titlesFor ?? (async () => new Map());
     this.listLiveSessions = listLiveSessions ?? listSessions;
+    /** Bound on one title-fill request (ids and wall clock), cache lifetime. */
+    this.titleBudgetMs = titleBudgetMs;
+    this.titleReadChunk = Math.max(1, titleReadChunk);
+    this.titleCacheTtlMs = titleCacheTtlMs;
+    /**
+     * Folded titles by session id, with the time they were read. The picker is
+     * reopened repeatedly in one session; folding the same logs again every
+     * time is the slow path this cache exists to avoid. An empty title is
+     * cached too, so a session without one is not re-read on every open.
+     */
+    this.titleCache = new Map();
   }
 
   get executors() { return this.service.executors; }
@@ -181,6 +217,113 @@ export class ExecutorService {
   }
 
   /**
+   * One title read for a label that is written now: fresh (a title may have
+   * just been generated), yet bounded so mounting a session cannot hang on a
+   * slow corpus.
+   * @param {string} sessionId - DSH session id.
+   * @returns {Promise<string>} the title, or '' when there is none.
+   */
+  async readOneTitle(sessionId) {
+    const controller = new AbortController();
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, this.titleBudgetMs);
+    });
+    try {
+      const read = await Promise.race([this.titlesFor([sessionId], controller.signal), timeout]);
+      return read?.get(sessionId) ?? '';
+    } catch {
+      return '';
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Fold titles for one bounded batch of sessions.
+   *
+   * Every call has a hard id cap, folds at most `titleReadChunk` sessions per
+   * observation and stops at its wall-clock budget: whatever landed before the
+   * deadline is returned, the rest comes back as `pending`. A failed or
+   * timed-out chunk is a row without a title, never a failed picker. Folded
+   * results (including "no title") are cached for `titleCacheTtlMs`.
+   * @param {string[]} sessionIds - ids to read.
+   * @returns {Promise<{titles: Record<string, string>, pending: string[]}>} titles found, ids left unread.
+   */
+  async titles(sessionIds) {
+    const wanted = [...new Set(sessionIds ?? [])].filter((id) => typeof id === 'string' && id !== '');
+    if (wanted.length > TITLE_IDS_MAX) {
+      throw new ApiError('invalid', `一次最多读 ${TITLE_IDS_MAX} 个会话标题`);
+    }
+    const titles = {};
+    const pending = [];
+    const now = Date.now();
+    const unread = [];
+    for (const sessionId of wanted) {
+      const cached = this.titleCache.get(sessionId);
+      if (cached && now - cached.at < this.titleCacheTtlMs) {
+        if (cached.title) titles[sessionId] = cached.title;
+      } else {
+        unread.push(sessionId);
+      }
+    }
+    const deadline = Date.now() + this.titleBudgetMs;
+    for (let index = 0; index < unread.length; index += this.titleReadChunk) {
+      const chunk = unread.slice(index, index + this.titleReadChunk);
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        pending.push(...unread.slice(index));
+        break;
+      }
+      let read;
+      try {
+        read = await this.readTitlesWithin(chunk, remaining);
+      } catch {
+        read = null;
+      }
+      if (!read) {
+        // The observation outlived its slice: leave these ids unread so a
+        // later request can continue instead of pretending they have no title.
+        pending.push(...unread.slice(index));
+        break;
+      }
+      const at = Date.now();
+      for (const sessionId of chunk) {
+        const title = read.get(sessionId) ?? '';
+        this.titleCache.set(sessionId, { title, at });
+        if (title) titles[sessionId] = title;
+      }
+    }
+    return { titles, pending };
+  }
+
+  /**
+   * One title observation, bounded by a deadline. Aborting the read lets the
+   * Host stop decompressing logs this request no longer needs.
+   * @param {string[]} sessionIds - ids to read.
+   * @param {number} budgetMs - milliseconds this observation may take.
+   * @returns {Promise<Map<string, string>|null>} titles, or null at the deadline.
+   */
+  async readTitlesWithin(sessionIds, budgetMs) {
+    const controller = new AbortController();
+    let timer;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(null);
+      }, budgetMs);
+    });
+    try {
+      return await Promise.race([this.titlesFor(sessionIds, controller.signal), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * One session's title and activity. The Host session list carries no title,
    * so the title comes from the log-backed title read.
    * @param {string} sessionId - session.
@@ -190,7 +333,7 @@ export class ExecutorService {
     try {
       const sessions = await this.listSessions();
       const found = sessions.find((session) => session.sessionId === sessionId);
-      const title = (await this.titlesFor([sessionId])).get(sessionId) ?? '';
+      const title = await this.readOneTitle(sessionId);
       if (!found) return { exists: false, title };
       return { exists: true, title, updatedAt: found.updatedAt };
     } catch {
@@ -226,16 +369,23 @@ export class ExecutorService {
   /**
    * Sessions a person may mount, each with what the picker needs to be usable.
    *
+   * The read is deliberately metadata-only: folding every session title is a
+   * persisted-log read per title, which on a 200+ session home made one picker
+   * open wait 20–40 s (issue #21). Rows carry whatever the Host list itself
+   * knows; the page paints them at once and fills missing titles through the
+   * bounded `/sessions/titles` read. `titlesPending` says whether any row is
+   * still without one.
+   *
    * Subagent sessions (DSH `origin: 'subagent'`, or any row carrying a parent)
    * are **left out**: they are the anonymous "未命名会话" noise — a subagent is a
    * tool call of a session, not an executor. A mounted subagent is not offered
    * either; detaching is the only thing to do with it.
    *
-   * Rows carry `displayTitle` (DSH's own human label: durable title, else the
-   * workspace basename, else the id) so nothing shows up as a bare uuid, and the
-   * result is ordered newest activity first.
+   * Rows carry `displayTitle` (when the Host list provides DSH's own human
+   * label: durable title, else the workspace basename, else the id) so nothing
+   * shows up as a bare uuid, and the result is ordered newest activity first.
    * @param {string} [taskId] - task whose attachments are marked.
-   * @returns {Promise<Array<object>>} picker rows, plus the workspace list.
+   * @returns {Promise<{sessions: Array<object>, workspaces: Array<object>, titlesPending: boolean}>} picker rows, workspace list, title state.
    */
   async workspaceSessions(taskId) {
     let sessions = [];
@@ -250,7 +400,6 @@ export class ExecutorService {
     for (const [, executor] of this.executors.entries()) {
       if (executor.sessionId && (!taskId || executor.taskId === taskId)) attached.add(executor.sessionId);
     }
-    const titles = await this.titlesFor(sessions.map((session) => session.sessionId));
     const byPath = new Map(workspaceList.map((workspace) => [workspace.path, workspace]));
     /**
      * The workspace a cwd belongs to: an exact match, else the deepest registered
@@ -281,13 +430,16 @@ export class ExecutorService {
       // A subagent session is never a mount: a parent id or the DSH origin says so.
       .filter((session) => !session.parentId && session.origin !== 'subagent')
       .map((session) => {
-        const title = titles.get(session.sessionId) ?? session.title ?? '';
+        // The list may already carry a durable title or DSH's display label
+        // (newer Hosts do); otherwise the page fills it from its session
+        // catalog and from `/sessions/titles`. Never fold it here.
+        const title = session.title ?? session.displayTitle ?? '';
         const cwd = session.cwd ?? '';
         const workspace = workspaceOf(cwd);
         return {
           sessionId: session.sessionId,
-          // DSH's own label (never a bare uuid), then our folded title.
-          title: title || session.displayTitle || '',
+          // DSH's own label (never a bare uuid), then the folded title later.
+          title,
           displayTitle: session.displayTitle ?? '',
           running: session.running,
           blank: session.blank,
@@ -306,6 +458,6 @@ export class ExecutorService {
         };
       })
       .sort((left, right) => right.updatedAt - left.updatedAt);
-    return { sessions: rows, workspaces: workspaceList };
+    return { sessions: rows, workspaces: workspaceList, titlesPending: rows.some((row) => !row.title) };
   }
 }

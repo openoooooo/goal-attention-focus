@@ -22,6 +22,10 @@ DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
 - 首次运行建图 / 会话列表很慢时的页面行为，用真实浏览器回归：
   `GG_PORT=<端口> GG_LOG=<启动日志> node scripts/_gg-oom-browser.mjs`。它要一个**还没有图**的一次性
   profile；用 `GG_ONLY=list|create` 只跑其中一段。修 issue #8 之前两段都红。
+- 会话选择器在 200+ 会话下的回归：`GG_PORT=<端口> GG_LOG=<启动日志> node scripts/_gg-picker-browser.mjs`。
+  它 mock `/sessions`（200 条无标题元数据）和 `/sessions/titles`，断言 2 秒内出现行、工作区计数不再是
+  0、按会话 id / 工作区 / 补全后的标题都能搜到、重复打开 < 500ms 且不重读、标题读取失败后落到
+  「（无标题会话）」而不是一直「标题读取中…」。
 - 测完 `kill` 掉那个进程、删掉 profile 目录，下次从干净状态开始。
 - 纯逻辑测试（`npm test`）和 DSH 无关，随时能跑。
 

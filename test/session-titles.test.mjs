@@ -86,3 +86,55 @@ test('no session query means no titles, never a throw', async () => {
   assert.equal((await createTitleReader(undefined)(['a'])).size, 0);
   assert.equal((await createTitleReader({})([])).size, 0);
 });
+
+test('the caller signal reaches the batch observation', async () => {
+  const controller = new AbortController();
+  let seen;
+  const query = {
+    async readTitleSnapshots(ids, signal) {
+      seen = signal;
+      return ids.map((id) => ({ status: 'fulfilled', value: { title: { title: `标题 ${id}` } } }));
+    },
+  };
+  const titles = await createTitleReader(query)(['a'], controller.signal);
+  assert.equal(seen, controller.signal);
+  assert.deepEqual([...titles], [['a', '标题 a']]);
+});
+
+test('an aborted batch read does not fall back to per-session reads', async () => {
+  // The fallback would ignore the caller's deadline: each read still folds a
+  // whole log. A timed-out observation must stop here.
+  const controller = new AbortController();
+  controller.abort();
+  let singleReads = 0;
+  const query = {
+    async readTitleSnapshots() {
+      throw new Error('aborted');
+    },
+    async readTitle() {
+      singleReads += 1;
+      return { title: 'must not be read' };
+    },
+  };
+  const titles = await createTitleReader(query)(['a', 'b'], controller.signal);
+  assert.equal(titles.size, 0);
+  assert.equal(singleReads, 0);
+});
+
+test('an aborted fallback read stops between batches', async () => {
+  const controller = new AbortController();
+  let reads = 0;
+  const query = {
+    async readTitle() {
+      reads += 1;
+      controller.abort();
+      return { title: 'T' };
+    },
+  };
+  const titles = await createTitleReader(query)(
+    Array.from({ length: FALLBACK_BATCH * 3 }, (_, index) => `s${index}`),
+    controller.signal,
+  );
+  assert.equal(titles.size, FALLBACK_BATCH, 'the first batch settles, nothing after the abort starts');
+  assert.equal(reads, FALLBACK_BATCH);
+});

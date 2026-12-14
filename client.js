@@ -30,13 +30,15 @@ window.__ModuleLoader__.load({
      * @param {string} path - API path after `/goal-graph/api`.
      * @param {string} [method] - HTTP method.
      * @param {any} [body] - JSON body.
+     * @param {{signal?: AbortSignal}} [options] - transport controls (a deadline).
      * @returns {Promise<any>} the `data` field.
      */
-    async function call(path, method = 'GET', body) {
+    async function call(path, method = 'GET', body, options = {}) {
       const response = await fetch(new URL(`${API}${path}`, document.baseURI), {
         method,
         headers: body === undefined ? undefined : { 'content-type': 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
+        signal: options.signal,
       });
       const json = await response.json().catch(() => null);
       if (!response.ok || !json?.ok) {
@@ -47,6 +49,33 @@ window.__ModuleLoader__.load({
       }
       return json.data;
     }
+
+    /**
+     * One GET with a deadline. A background read (title fill, metadata refresh)
+     * must never leave a dialog waiting forever; the caller treats a timeout as
+     * "no answer this time", not as a fatal error.
+     * @param {string} path - API path after `/goal-graph/api`.
+     * @param {number} timeoutMs - maximum wait.
+     * @returns {Promise<any>} the `data` field.
+     */
+    async function getWithin(path, timeoutMs) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      try {
+        return await call(path, 'GET', undefined, { signal: controller.signal });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    /** How many ids one `/sessions/titles` background read may carry. */
+    const TITLE_CHUNK = 40;
+    /** A title-fill request's own wait; the host also caps its folding at 4 s. */
+    const TITLE_WAIT_MS = 5000;
+    /** The metadata read is normally instant; this only bounds a hung host. */
+    const PICKER_WAIT_MS = 5000;
+    /** A retried id is not asked again after this many attempts. */
+    const TITLE_ATTEMPTS = 2;
 
     // ---------------------------------------------------------------------------
     // Small view helpers
@@ -2087,6 +2116,7 @@ window.__ModuleLoader__.load({
       newWorkspaces = [], newWorkspacesError = null,
       initialKind = 'agent', initialMode = 'existing', initialSessionId = '',
       pack = null, packLoading = false, packError = null, sessionsLoading = false, sessionsError = null,
+      sessionsTitlesPending = false,
       pickerTaskId = null, busy = false, pickTask = false, allowHuman = true,
       onPickTask, onWorkspaceFilter, onNeedSessions, onNeedPack, onNeedWorkspaces, onCancel, onSubmit,
     }) {
@@ -2168,6 +2198,9 @@ window.__ModuleLoader__.load({
 
       const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
       const nameOf = (session) => session?.title || session?.displayTitle || '';
+      // A row whose durable title has not arrived yet says so instead of
+      // pretending the session is untitled (issue #21).
+      const rowName = (session) => nameOf(session) || (sessionsTitlesPending ? '（标题读取中…）' : '（无标题会话）');
       const haystackOf = (session) => [
         session?.title, session?.displayTitle, session?.workspace, session?.workspacePath, session?.sessionId,
       ].filter(Boolean).join(' ').toLowerCase();
@@ -2263,7 +2296,7 @@ window.__ModuleLoader__.load({
           onClick: () => setSessionId(session.sessionId),
         },
         h('span', { className: 'gg-sr-main' },
-          h('span', { className: 'gg-sr-name' }, nameOf(session) || '（无标题会话）'),
+          h('span', { className: 'gg-sr-name' }, rowName(session)),
           h('span', { className: 'gg-sr-meta' },
             `${session.running ? '在跑' : '空闲'} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'}`)),
         attached ? h('span', { className: 'gg-tag' }, '已在这件事上') : null,
@@ -2349,13 +2382,19 @@ window.__ModuleLoader__.load({
                     value: workspaceFilter, 'aria-label': '工作区',
                     onChange: (event) => onWorkspaceFilter?.(event.target.value),
                   },
-                  h('option', { value: '' }, `全部工作区（${sessions.length} 个会话）`),
+                  h('option', { value: '' },
+                    sessionsLoading && sessions.length === 0
+                      ? '全部工作区（读取中…）'
+                      : `全部工作区（${sessions.length} 个会话）`),
                   workspaces.map((item) => h('option', { key: item.id, value: item.id },
                     `${item.title}（${sessions.filter((session) => session.workspaceId === item.id).length}）`)))),
                 h('div', { className: 'gg-picker-count', 'data-testid': 'gg-session-count' },
-                  `${shown.length} 个匹配${workspaceFilter ? ` · ${workspaceTitleOf(workspaceFilter)}` : ''}`),
-                sessionsLoading && pickerTaskId !== task.id
-                  ? h('div', { className: 'gg-session-empty' }, h('span', null, '正在读取会话…'))
+                  sessionsLoading && sessions.length === 0
+                    ? '正在读取会话…'
+                    : `${shown.length} 个匹配${workspaceFilter ? ` · ${workspaceTitleOf(workspaceFilter)}` : ''}${sessionsTitlesPending ? ' · 标题读取中…' : ''}`),
+                sessionsLoading && sessions.length === 0
+                  ? h('div', { className: 'gg-session-empty', 'data-testid': 'gg-session-loading' },
+                    h('span', null, '正在读取会话…'))
                   : h('div', null,
                     selectedRows.length
                       ? h('div', { className: 'gg-pin-note' }, '已选，但不在当前筛选结果里')
@@ -2608,34 +2647,199 @@ window.__ModuleLoader__.load({
       /** The picker request is in flight / failed: the dialog says so while it waits. */
       const [pickerLoading, setPickerLoading] = React.useState(false);
       const [pickerError, setPickerError] = React.useState(null);
+      /** Rows are on screen but some titles are still being folded in the background. */
+      const [sessionsTitlesPending, setSessionsTitlesPending] = React.useState(false);
       const pickerSeq = React.useRef(0);
+      /**
+       * Metadata rows by task: reopening the picker within this page paints
+       * these at once instead of reading the session list again. Attached marks
+       * are per task, which is what the key carries.
+       */
+      const pickerCache = React.useRef(new Map());
+      /**
+       * Durable titles by session id, shared by every picker open. The DSH
+       * client session catalog usually already holds these (the native sidebar
+       * shows them), and the host fills the gaps in bounded batches.
+       */
+      const titleCache = React.useRef(new Map());
+      /** How many bounded title reads each id has used (caps retries). */
+      const titleAsked = React.useRef(new Map());
+      /** A newer picker load owns the background fill; older loops stop. */
+      const titleFillSeq = React.useRef(0);
       /** Context packs by task + today's sentence; reopening is instant and cached. */
       const packCache = React.useRef(new Map());
       const packLoadingKeys = React.useRef(new Set());
 
-      /** Load the session picker for one task; `pickerTaskId` marks what it is for. */
+      /** The DSH client session catalog (the native sidebar's rows), by id. */
+      const catalogById = React.useCallback(() => {
+        try {
+          return services.sessions?.list?.getSnapshot?.()?.byId ?? null;
+        } catch {
+          return null;
+        }
+      }, []);
+
+      /**
+       * Rows as the picker shows them: metadata from the host, durable titles
+       * from whatever is already known (host, cache, the DSH client catalog).
+       * Never waits: a row without a title is still a usable row.
+       * @param {any[]} rows - host `/sessions` rows.
+       * @returns {any[]} decorated rows.
+       */
+      const decorateSessions = React.useCallback((rows) => {
+        const catalog = catalogById();
+        return rows.map((row) => {
+          let title = typeof row.title === 'string' ? row.title : '';
+          if (!title) title = titleCache.current.get(row.sessionId) ?? '';
+          if (!title && typeof catalog?.[row.sessionId]?.title === 'string') title = catalog[row.sessionId].title;
+          if (title) titleCache.current.set(row.sessionId, title);
+          const catalogDisplay = typeof catalog?.[row.sessionId]?.displayTitle === 'string'
+            ? catalog[row.sessionId].displayTitle
+            : '';
+          // DSH's display label falls back to the raw id: that is not a label
+          // and must not turn a row into a bare uuid.
+          const displayTitle = (typeof row.displayTitle === 'string' && row.displayTitle)
+            || (catalogDisplay && catalogDisplay !== row.sessionId ? catalogDisplay : '');
+          return { ...row, title, displayTitle };
+        });
+      }, [catalogById]);
+
+      /**
+       * Put folded titles into the live list and every cached copy, in place:
+       * the rows never move and a search that is open keeps its filter.
+       * @param {Record<string, string>} titles - id → title.
+       * @returns {void}
+       */
+      const mergeTitles = React.useCallback((titles) => {
+        const entries = Object.entries(titles ?? {}).filter(([, title]) => typeof title === 'string' && title !== '');
+        if (!entries.length) return;
+        const patch = new Map(entries);
+        for (const [sessionId, title] of entries) titleCache.current.set(sessionId, title);
+        setSessions((list) => list.map((row) => (patch.has(row.sessionId) ? { ...row, title: patch.get(row.sessionId) } : row)));
+        for (const entry of pickerCache.current.values()) {
+          entry.sessions = entry.sessions.map((row) => (patch.has(row.sessionId) ? { ...row, title: patch.get(row.sessionId) } : row));
+        }
+      }, []);
+
+      /**
+       * Fill missing titles in the background: at most {@link TITLE_CHUNK} ids
+       * per request, each request bounded by {@link TITLE_WAIT_MS}, one at a
+       * time. An id is asked at most {@link TITLE_ATTEMPTS} times, so a slow or
+       * failing corpus can never make this loop run forever. The rows stay
+       * usable throughout; titles land in place when they arrive.
+       * @param {any[]} rows - rows to fill.
+       * @param {number} generation - the load that owns this fill.
+       * @returns {Promise<void>} resolves when the fill settles.
+       */
+      const fillTitles = React.useCallback(async (rows, generation) => {
+        const wanted = [];
+        for (const row of rows) {
+          if (!row?.sessionId || row.title) continue;
+          if (titleCache.current.get(row.sessionId)) continue;
+          if ((titleAsked.current.get(row.sessionId) ?? 0) >= TITLE_ATTEMPTS) continue;
+          wanted.push(row.sessionId);
+        }
+        if (!wanted.length) {
+          if (generation === titleFillSeq.current) setSessionsTitlesPending(false);
+          return;
+        }
+        setSessionsTitlesPending(true);
+        for (let index = 0; index < wanted.length; index += TITLE_CHUNK) {
+          if (generation !== titleFillSeq.current) return;
+          const chunk = wanted.slice(index, index + TITLE_CHUNK);
+          for (const sessionId of chunk) titleAsked.current.set(sessionId, (titleAsked.current.get(sessionId) ?? 0) + 1);
+          let data = null;
+          try {
+            data = await getWithin(`/sessions/titles?ids=${chunk.map(encodeURIComponent).join(',')}`, TITLE_WAIT_MS);
+          } catch {
+            // A timeout or a failed chunk leaves those rows untitled; they are
+            // not fatal and the next open starts a fresh budget.
+          }
+          if (generation !== titleFillSeq.current) return;
+          if (data) {
+            mergeTitles(data.titles);
+            // The host may have run out of its budget with ids unread: ask for
+            // them again in this same pass while attempts remain.
+            for (const sessionId of (Array.isArray(data.pending) ? data.pending : [])) {
+              if (!chunk.includes(sessionId)) continue;
+              if ((titleAsked.current.get(sessionId) ?? 0) < TITLE_ATTEMPTS) wanted.push(sessionId);
+            }
+          }
+        }
+        if (generation === titleFillSeq.current) setSessionsTitlesPending(false);
+      }, [mergeTitles]);
+
+      /**
+       * Load the session picker for one task; `pickerTaskId` marks what it is for.
+       *
+       * The dialog is marked for its task BEFORE the request: the old code only
+       * set it once the whole (title-folding) response arrived, so a mount could
+       * look like a new task and fire a second full read. Rows paint from cache
+       * or from the metadata response, then titles fill in bounded background
+       * batches (issue #21).
+       * @param {string|null} taskId - task whose attached marks the rows carry.
+       * @returns {Promise<void>} resolves once this load's metadata settled.
+       */
       const loadPicker = React.useCallback(async (taskId) => {
         const seq = pickerSeq.current + 1;
         pickerSeq.current = seq;
-        setPickerLoading(true);
+        const generation = titleFillSeq.current + 1;
+        titleFillSeq.current = generation;
+        const key = taskId ?? '';
+        setPickerTaskId(taskId ?? null);
         setPickerError(null);
+        const cached = pickerCache.current.get(key);
+        if (cached) {
+          // A repeat open is instant: paint the known rows now, refresh below.
+          setSessions(decorateSessions(cached.sessions));
+          if (Array.isArray(cached.workspaces)) setWorkspaces(cached.workspaces);
+          setPickerLoading(false);
+          setSessionsTitlesPending(cached.sessions.some((row) => !row.title));
+        } else {
+          setSessions([]);
+          setPickerLoading(true);
+          setSessionsTitlesPending(false);
+        }
         try {
-          // The host answers `{ sessions, workspaces }`: subagent sessions are
-          // already gone (they are tool calls, not executors), rows carry DSH's
-          // own displayTitle, and the order is newest activity first.
-          const data = await call(`/sessions${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ''}`);
+          // The host answers `{ sessions, workspaces, titlesPending }` from the
+          // session list alone: subagent sessions are already gone (they are
+          // tool calls, not executors) and the order is newest activity first.
+          const data = await getWithin(`/sessions${taskId ? `?taskId=${encodeURIComponent(taskId)}` : ''}`, PICKER_WAIT_MS);
           if (seq !== pickerSeq.current) return;
-          setSessions(Array.isArray(data?.sessions) ? data.sessions : (Array.isArray(data) ? data : []));
+          const rows = decorateSessions(Array.isArray(data?.sessions) ? data.sessions : (Array.isArray(data) ? data : []));
+          setSessions(rows);
           if (Array.isArray(data?.workspaces)) setWorkspaces(data.workspaces);
-          setPickerTaskId(taskId ?? null);
+          pickerCache.current.set(key, {
+            sessions: rows,
+            workspaces: Array.isArray(data?.workspaces) ? data.workspaces : [],
+            fetchedAt: Date.now(),
+          });
+          setPickerLoading(false);
+          const missing = rows.some((row) => !row.title);
+          setSessionsTitlesPending(missing);
+          if (missing) void fillTitles(rows, generation);
         } catch (cause) {
           if (seq !== pickerSeq.current) return;
-          setPickerError(cause.message);
-          setError(cause.message);
+          // An aborted read is our own deadline, not an HTTP failure: say what
+          // the user can act on instead of a transport message.
+          const message = cause?.name === 'AbortError' ? '读取会话超时' : cause.message;
+          setPickerError(message);
+          if (!cached) {
+            setError(message);
+            setSessionsTitlesPending(false);
+          } else {
+            // A cached list stays usable: a failed background refresh must not
+            // blank rows the user can still pick from. Its titles can still be
+            // filled, so keep that background work going.
+            const rows = decorateSessions(cached.sessions);
+            setSessions(rows);
+            if (rows.some((row) => !row.title)) void fillTitles(rows, generation);
+            else setSessionsTitlesPending(false);
+          }
         } finally {
           if (seq === pickerSeq.current) setPickerLoading(false);
         }
-      }, []);
+      }, [decorateSessions, fillTitles]);
 
       /**
        * Load the registered workspaces 新建会话 may target. This endpoint reads
@@ -3059,11 +3263,15 @@ window.__ModuleLoader__.load({
             return;
           }
           await call('/executors', 'POST', { taskId: task.id, sessionId: payload.sessionId, label: payload.label });
-          // Remember the mount on the loaded picker, so reopening this task's
-          // dialog shows the row as 「已在这件事上」 without a reload.
-          setSessions((list) => list.map((session) => (
-            session.sessionId === payload.sessionId ? { ...session, attachedHere: true } : session
-          )));
+          // Remember the mount on the loaded picker (and its cache), so
+          // reopening this task's dialog shows the row as 「已在这件事上」
+          // without a reload.
+          const markAttached = (row) => (
+            row.sessionId === payload.sessionId ? { ...row, attachedHere: true } : row
+          );
+          setSessions((list) => list.map(markAttached));
+          const pickerEntry = pickerCache.current.get(task.id);
+          if (pickerEntry) pickerEntry.sessions = pickerEntry.sessions.map(markAttached);
           let sendFailed = false;
           if (payload.pack) {
             try {
@@ -3863,6 +4071,7 @@ return h('div', { className: 'gg-page' },
           packError: modal.packError ?? null,
           sessionsLoading: pickerLoading,
           sessionsError: pickerError,
+          sessionsTitlesPending,
           pickerTaskId,
           busy,
           pickTask: modal.pickTask === true,
