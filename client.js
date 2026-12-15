@@ -200,6 +200,51 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Direct child counts of a task (never the whole subtree): `total` counts
+     * every direct child; `open` excludes done and dropped direct children.
+     * @param {any[]} tasks - every task of the graph.
+     * @param {string} id - parent task id.
+     * @returns {{total: number, open: number}} the two counters.
+     */
+    function childCounts(tasks, id) {
+      const kids = tasks.filter((task) => task.parentId === id);
+      return {
+        total: kids.length,
+        open: kids.filter((task) => task.status !== 'done' && task.status !== 'dropped').length,
+      };
+    }
+
+    /**
+     * Whether a task is a container (it has at least one direct child).
+     * Parent-child is vertical decomposition, never dependency.
+     * @param {any[]} tasks - every task of the graph.
+     * @param {string} id - task id.
+     * @returns {boolean} container?
+     */
+    function isContainer(tasks, id) {
+      return tasks.some((task) => task.parentId === id);
+    }
+
+    /**
+     * All `depends` upstream tasks of one task, in link order.
+     * @param {any[]} links - graph links.
+     * @param {any[]} tasks - graph tasks.
+     * @param {string} id - task id.
+     * @returns {any[]} upstream tasks.
+     */
+    function upstreamTasks(links, tasks, id) {
+      return links
+        .filter((link) => link.kind === 'depends' && link.fromTaskId === id)
+        .map((link) => tasks.find((candidate) => candidate.id === link.toTaskId))
+        .filter(Boolean);
+    }
+
+    /** The unfinished (`status !== 'done'`) `depends` upstream tasks of one task. */
+    function pendingUpstream(links, tasks, id) {
+      return upstreamTasks(links, tasks, id).filter((task) => task.status !== 'done');
+    }
+
+    /**
      * The nearest parked ancestor of a task (or the task itself), with how long
      * the branch has been paused.
      * @param {any[]} tasks - every task the page holds (graph + inbox + today).
@@ -361,7 +406,7 @@ window.__ModuleLoader__.load({
     .gg-input::placeholder{color:var(--dsw-alias-label-tertiary)}
     .gg-input:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
     textarea.gg-input{height:auto;padding:8px 10px;min-height:64px;resize:vertical;line-height:1.5}
-    :where(.gg-btn,.gg-tab,.gg-row,.gg-srow,.gg-dep-node,.gg-day-main,.gg-cand-add):focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:1px}
+    :where(.gg-btn,.gg-tab,.gg-row,.gg-srow,.gg-dep-node,.gg-dep-item,.gg-day-main,.gg-cand-add,.gg-link):focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:1px}
     /* ---- layout --------------------------------------------------------- */
     .gg-body{display:flex;flex:1;min-height:0}
     .gg-main{flex:1;min-width:0;overflow:auto;padding:20px 28px 40px;display:flex;flex-direction:column}
@@ -387,6 +432,8 @@ window.__ModuleLoader__.load({
     .gg-tag.rank{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:var(--dsw-alias-state-business-tertiary);font-weight:500}
     .gg-tag.warn{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
     .gg-tag.lock{color:var(--dsw-alias-label-tertiary);border-style:dashed}
+    .gg-tag.combo{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
+    .gg-tag.unlocked{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-secondary);background:var(--dsw-alias-state-success-secondary)}
     .gg-tag .gg-ico{width:12px;height:12px}
     /* "deeper than the visible indent" hint, printed on phones only. */
     .gg-deep{display:none}
@@ -544,11 +591,19 @@ window.__ModuleLoader__.load({
     /* ---- 依赖 ----------------------------------------------------------- */
     .gg-deps-layout{display:grid;grid-template-columns:260px minmax(0,1fr) 300px;gap:20px;align-items:start}
     .gg-dep-list{display:flex;flex-direction:column;gap:1px;max-height:calc(100vh - 220px);overflow:auto;padding-right:2px}
-    .gg-dep-item{display:flex;align-items:center;gap:8px;width:100%;height:34px;padding:0 8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;text-align:left;min-width:0}
+    .gg-dep-list .gg-dep-sec{margin:2px 8px 6px;font-size:11px;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary)}
+    .gg-dep-empty-note{padding:2px 8px 6px;font-size:12px;color:var(--dsw-alias-label-tertiary)}
+    .gg-dep-item{display:flex;align-items:center;gap:6px;width:100%;min-height:34px;padding:3px 8px;border:0;border-radius:8px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;cursor:pointer;text-align:left;min-width:0}
     .gg-dep-item:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
     .gg-dep-item[aria-current="true"]{background:var(--dsw-alias-bg-multi-select);color:var(--dsw-alias-label-primary);font-weight:500}
     .gg-dep-item .gg-dn{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
     .gg-dep-item .gg-rank{width:18px;flex:none;font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums;text-align:right}
+    .gg-dep-item .gg-tag{flex:none;max-width:58%;min-width:0;overflow:hidden;text-overflow:ellipsis}
+    .gg-dep-tag-text{display:inline-block;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-dep-belongs{display:flex;align-items:baseline;gap:4px;margin:0 0 2px 2px;min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    .gg-link{border:0;background:transparent;padding:0;font:inherit;color:var(--dsw-alias-state-business-primary);cursor:pointer;text-align:left;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-link:hover{text-decoration:underline}
+    .gg-drawer-belongs{display:flex;align-items:baseline;gap:4px;margin:-6px 0 10px;min-width:0;font-size:11px;color:var(--dsw-alias-label-tertiary)}
     .gg-deps{display:flex;flex-direction:column;gap:8px}
     .gg-dep-group{display:flex;flex-direction:column;gap:6px}
     .gg-dep-group>label{font-size:11px;color:var(--dsw-alias-label-tertiary);display:flex;align-items:center;gap:6px}
@@ -704,7 +759,7 @@ window.__ModuleLoader__.load({
       /* Dependencies: a single column of full-width cards. */
       .gg-deps-layout{grid-template-columns:minmax(0,1fr);gap:12px}
       .gg-dep-list{max-height:none;flex-direction:column;flex-wrap:nowrap}
-      .gg-dep-item{height:44px}
+      .gg-dep-item{min-height:44px;height:auto}
       .gg-deps-side{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
       .gg-dep-node{flex-wrap:wrap}
       .gg-capture{flex-wrap:wrap}
@@ -1036,6 +1091,7 @@ window.__ModuleLoader__.load({
         if (!task) return null;
         const mine = executors.filter((executor) => executor.taskId === task.id)
           .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
+        const counts = childCounts(tasks, task.id);
         const blocked = row.blocked ?? isBlocked(links, tasks, task.id);
         const logging = logFor === task.id;
         // A human never contributes to 在跑 / 等你: those describe a session.
@@ -1057,6 +1113,9 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gg-day-title' },
             h('span', { className: `gg-dot ${task.status}` }),
             h('span', { className: 'gg-day-name' }, task.title),
+            counts.total > 0
+              ? h('span', { className: 'gg-tag combo', 'data-testid': 'gg-day-container' }, `${counts.total} 子任务 · ${counts.open} 未完成`)
+              : null,
             blocked ? h('span', { className: 'gg-tag lock', 'data-testid': 'gg-day-blocked' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
             running ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'play', small: true }), '在跑') : null,
             waiting ? h('span', { className: 'gg-tag warn' }, '等你') : null),
@@ -1427,20 +1486,22 @@ window.__ModuleLoader__.load({
      * useful before anything is in today — the old version only listed today's
      * rows and said "今天还没有任务" on day one.
      */
-    function DepsView({ rows, tasks, links, executors, execGroups, pick, setPick, onOpen, onAddWave, onAddNext, onAddLink, onCreateTask }) {
+    function DepsView({ rows, tasks, links, executors, execGroups, pick, setPick, onOpen, onAddWave, onAddLink, onCreateTask }) {
       const open = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       const todayIds = rows.map((row) => row.taskId);
       const usable = open.filter((task) => !parkedAncestor(tasks, task.id));
-      // Today's order leads; the rest are the graph's open leaves (a container
-      // is not a thing to start), then any other open task.
+      const containers = open.filter((task) => isContainer(tasks, task.id));
+      const leaves = usable.filter((task) => !isContainer(tasks, task.id));
+      // 可推进: every usable leaf (today's leaves lead, with their today rank;
+      // blocked leaves stay in place with a soft 等上游 hint). Containers are
+      // listed separately and never enter 可推进 or 下一波.
       const ordered = [
-        ...todayIds.map((id) => usable.find((task) => task.id === id)).filter(Boolean),
-        ...usable.filter((task) => !todayIds.includes(task.id) && !tasks.some((kid) => kid.parentId === task.id)),
-        ...usable.filter((task) => !todayIds.includes(task.id) && tasks.some((kid) => kid.parentId === task.id)),
+        ...todayIds.map((id) => leaves.find((task) => task.id === id)).filter(Boolean),
+        ...leaves.filter((task) => !todayIds.includes(task.id)),
       ];
-      const ids = ordered.map((task) => task.id);
-      const currentId = pick && ids.includes(pick) ? pick : ids[0];
-      const task = tasks.find((candidate) => candidate.id === currentId);
+      const selectable = [...ordered, ...containers];
+      const currentId = pick && selectable.some((candidate) => candidate.id === pick) ? pick : selectable[0]?.id;
+      const task = selectable.find((candidate) => candidate.id === currentId);
       if (!task) {
         return h(EmptyState, {
           icon: 'graph',
@@ -1456,41 +1517,80 @@ window.__ModuleLoader__.load({
       const relates = links.filter((link) => link.kind === 'relates' && (link.fromTaskId === task.id || link.toTaskId === task.id))
         .map((link) => tasks.find((candidate) => candidate.id === (link.fromTaskId === task.id ? link.toTaskId : link.fromTaskId)))
         .filter(Boolean);
-      const next = downstream.filter((item) => item.status !== 'done');
-      // 下一波: open tasks nothing unfinished waits on — the ones that can start now.
-      const wave = usable.filter((candidate) => !isBlocked(links, tasks, candidate.id)
+      // 下一波: usable leaves that nothing unfinished waits on and today hasn't
+      // scheduled — never containers (a container is a grouping reference).
+      const wave = leaves.filter((candidate) => !isBlocked(links, tasks, candidate.id)
         && !todayIds.includes(candidate.id));
-      const node = (item, current = false) => h('div', {
-        key: item.id, className: `gg-dep-node ${current ? 'current' : ''}`, onClick: () => onOpen(item.id), role: 'button', tabIndex: 0,
-        onKeyDown: (event) => { if (event.key === 'Enter') onOpen(item.id); },
-      },
-      h('span', { className: `gg-dot ${item.status}` }),
-      h('span', { className: 'gg-name', style: { flex: 1, minWidth: 0 } }, item.title),
-      isBlocked(links, tasks, item.id) && !current ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
-      h('span', { className: 'gg-num' }, item.status === 'done' ? '已完成' : STATUS_LABEL[item.status]),
-      h('span', { className: 'gg-num' }, `${executors.filter((executor) => executor.taskId === item.id && executor.kind !== 'human').length} 会话`));
+      const parentTask = task.parentId ? tasks.find((candidate) => candidate.id === task.parentId) : null;
       const todayRank = (id) => todayIds.indexOf(id);
+      const itemTags = (item) => {
+        const counts = childCounts(tasks, item.id);
+        const pending = pendingUpstream(links, tasks, item.id);
+        const ups = upstreamTasks(links, tasks, item.id);
+        const locked = pending.length > 0;
+        const unlocked = !locked && ups.length > 0 && ups.every((up) => up.status === 'done');
+        return [
+          counts.total > 0
+            ? h('span', { key: 'combo', className: 'gg-tag combo', 'data-testid': 'gg-dep-combo' },
+              `${counts.total} 子任务 · ${counts.open} 未完成`)
+            : null,
+          locked
+            ? h('span', {
+              key: 'lock', className: 'gg-tag lock', 'data-testid': 'gg-dep-blocked',
+              title: `🔒 等 ${pending.map((up) => up.title).join('、')}`,
+            },
+            h(Icon, { name: 'lock', small: true }),
+            h('span', { className: 'gg-dep-tag-text' }, `等 ${pending.map((up) => up.title).join('、')}`))
+            : null,
+          unlocked
+            ? h('span', { key: 'unlocked', className: 'gg-tag unlocked', 'data-testid': 'gg-dep-unlocked' }, '上游已完成')
+            : null,
+        ];
+      };
+      const depRow = (item, container) => {
+        const rank = container ? -1 : todayRank(item.id);
+        return h('button', {
+          key: item.id, type: 'button', className: 'gg-dep-item', 'data-testid': 'gg-dep-item',
+          'data-task-id': item.id, 'data-group': container ? 'container' : 'leaf',
+          'aria-current': item.id === currentId ? 'true' : undefined,
+          onClick: () => setPick(item.id),
+        },
+        h('span', { className: 'gg-rank' }, rank >= 0 ? String(rank + 1) : ''),
+        h('span', { className: `gg-dot ${item.status}` }),
+        h('span', { className: 'gg-dn', title: pathText(null, tasks, item) }, item.title),
+        itemTags(item));
+      };
+      const node = (item, current = false) => {
+        const counts = childCounts(tasks, item.id);
+        return h('div', {
+          key: item.id, className: `gg-dep-node ${current ? 'current' : ''}`, onClick: () => onOpen(item.id), role: 'button', tabIndex: 0,
+          onKeyDown: (event) => { if (event.key === 'Enter') onOpen(item.id); },
+        },
+        h('span', { className: `gg-dot ${item.status}` }),
+        h('span', { className: 'gg-name', style: { flex: 1, minWidth: 0 } }, item.title),
+        counts.total > 0
+          ? h('span', { className: 'gg-tag combo', 'data-testid': 'gg-dep-node-combo' }, `${counts.total} 子任务`)
+          : null,
+        isBlocked(links, tasks, item.id) && !current ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
+        h('span', { className: 'gg-num' }, item.status === 'done' ? '已完成' : STATUS_LABEL[item.status]),
+        h('span', { className: 'gg-num' }, `${executors.filter((executor) => executor.taskId === item.id && executor.kind !== 'human').length} 会话`));
+      };
       return h('div', { className: 'gg-deps-layout' },
-        // Left: every task that can be worked on. A list, not a row of chips: the
-        // old chip row wrapped to three lines as soon as a graph had real data.
+        // Left: 可推进 leaves, then containers as a separate grouping reference.
         // A plain list of buttons, not a tablist: the page's tablist is the view
         // switcher, and a second one only made the "selected tab" ambiguous.
         h('div', { className: 'gg-dep-list', role: 'list', 'aria-label': '选一件事看依赖' },
-          h('div', { className: 'gg-sec', style: { margin: '2px 8px 6px', fontSize: 11, letterSpacing: '.04em', color: 'var(--dsw-alias-label-tertiary)' } },
+          h('div', { className: 'gg-sec gg-dep-sec' },
             h('span', null, `可推进的 ${ordered.length} 件`)),
-          ordered.map((item) => {
-            const rank = todayRank(item.id);
-            return h('button', {
-              key: item.id, type: 'button', className: 'gg-dep-item',
-              'aria-current': item.id === currentId ? 'true' : undefined,
-              onClick: () => setPick(item.id),
-            },
-            h('span', { className: 'gg-rank' }, rank >= 0 ? String(rank + 1) : ''),
-            h('span', { className: `gg-dot ${item.status}` }),
-            h('span', { className: 'gg-dn', title: pathText(null, tasks, item) }, item.title),
-            isBlocked(links, tasks, item.id) ? h(Icon, { name: 'lock', small: true }) : null);
-          })),
-        // Middle: 上游 → 当前 → 下游 for the chosen task.
+          ordered.length
+            ? ordered.map((item) => depRow(item, false))
+            : h('div', { className: 'gg-dep-empty-note' }, '没有可推进的叶子'),
+          h('div', { className: 'gg-sec gg-dep-sec', style: { marginTop: 14 } },
+            h('span', null, '容器 · 不能开工，只作为分组参考')),
+          containers.length
+            ? containers.map((item) => depRow(item, true))
+            : h('div', { className: 'gg-dep-empty-note' }, '没有容器')),
+        // Middle: 上游 → 当前 → 下游 for the chosen task (depends only).
         h('div', { style: { minWidth: 0 } },
           h('div', { className: 'gg-deps' },
             h('div', { className: 'gg-dep-group' },
@@ -1502,28 +1602,33 @@ window.__ModuleLoader__.load({
             h('div', { className: 'gg-arrow' }, h(Icon, { name: 'cornerDown', small: true })),
             h('div', { className: 'gg-dep-group' },
               h('label', null, h(Icon, { name: 'spark', small: true }), todayRank(task.id) >= 0 ? `当前 · 今天的第 ${todayRank(task.id) + 1} 件` : '当前'),
+              parentTask
+                ? h('div', { className: 'gg-dep-belongs' },
+                  h('span', null, '属于：'),
+                  h('button', {
+                    type: 'button', className: 'gg-link', 'data-act': 'deps-open-parent',
+                    title: `打开父任务「${parentTask.title}」`,
+                    onClick: () => onOpen(parentTask.id),
+                  }, pathText(null, tasks, parentTask)))
+                : null,
               node(task, true)),
             downstream.length ? h('div', { className: 'gg-arrow' }, h(Icon, { name: 'cornerDown', small: true })) : null,
             downstream.length ? h('div', { className: 'gg-dep-group' },
               h('label', null, h(Icon, { name: 'down', small: true }), `下游 · 做完这件事再说（${downstream.length}）`),
               downstream.map((item) => node(item))) : null)),
-        // Right: what this changes — 下一步, 相关, and the chain's sessions.
+        // Right: 下一波 (leaves only), 相关, and the chain's sessions.
         h('div', { className: 'gg-deps-side' },
-          h('div', { className: 'gg-card' },
-            h('h3', null, '下一步'),
-            next.length
-              ? h('div', { className: 'gg-kv' }, h('span', null, '做完它之后：'), h('b', null, next.map((item) => item.title).join(' → ')))
-              : h('div', { className: 'gg-kv gg-dim' }, '做完「这件事」之后没有下游：它可能就是终点。')),
-          wave.length ? h('div', { className: 'gg-card' },
+          h('div', { className: 'gg-card', 'data-testid': 'gg-wave' },
             h('h3', null, '下一波'),
-            h('div', { className: 'gg-kv' }, h('span', null, `有 ${wave.length} 件不卡在任何人后面，今天还没排。`)),
-            h('div', { className: 'gg-chips', style: { marginBottom: 8 } },
-              wave.slice(0, 4).map((item) => h('span', { key: item.id, className: 'gg-chip', style: { cursor: 'default' } }, item.title))),
-            h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-              h(Btn, { icon: 'today', onClick: () => onAddWave(wave.map((item) => item.id)) }, '把这一波加进今天'),
-              // The wave can also go to 下一步: no date, decided later (§6 / §8).
-              onAddNext ? h(Btn, { icon: 'route', variant: 'ghost', 'data-act': 'wave-to-next',
-                onClick: () => onAddNext(wave.map((item) => item.id)) }, '放进下一步') : null)) : null,
+            h('div', { className: 'gg-kv' }, h('span', null, `有 ${wave.length} 件叶子不卡在任何人后面，今天还没排。`)),
+            wave.length
+              ? h('div', { className: 'gg-chips', style: { marginBottom: 8 } },
+                wave.map((item) => h('span', { key: item.id, className: 'gg-chip', style: { cursor: 'default' }, title: pathText(null, tasks, item) }, item.title)))
+              : h('div', { className: 'gg-kv gg-dim' }, '现在没有可加入今天的叶子。'),
+            wave.length
+              ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                h(Btn, { icon: 'today', 'data-act': 'wave-to-today', onClick: () => onAddWave(wave.map((item) => item.id)) }, '把这一波加进今天'))
+              : null),
           h('div', { className: 'gg-card' }, h('h3', null, '相关'),
             relates.length ? relates.map((item) => h('div', { key: item.id, className: 'gg-kv', style: { cursor: 'pointer' }, onClick: () => onOpen(item.id) },
               h(Icon, { name: 'link', small: true }), h('span', null, item.title))) : h('span', { className: 'gg-dim' }, '没有相关任务')),
@@ -1721,6 +1826,8 @@ window.__ModuleLoader__.load({
       const park = parkedAncestor(tasks, task.id);
       const open = task.status !== 'done' && task.status !== 'dropped';
       const blockedHere = upstream.some((row) => row.task.status !== 'done');
+      const counts = childCounts(tasks, task.id);
+      const parentTask = task.parentId ? tasks.find((candidate) => candidate.id === task.parentId) : null;
       return h('aside', { className: 'gg-side', 'aria-label': '任务', 'data-testid': 'gg-drawer' },
         h('div', { className: 'gg-drawer-head' },
           // The crumb reads graph / parents / task, in the order the tree nests it.
@@ -1734,9 +1841,21 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-drawer-meta' },
           h('span', { className: `gg-dot ${task.status}` }),
           h('span', null, STATUS_LABEL[task.status]),
+          counts.total > 0
+            ? h('span', { className: 'gg-tag combo', 'data-testid': 'gg-drawer-container' }, `${counts.total} 子任务 · ${counts.open} 未完成`)
+            : null,
           task.touchDays ? h('span', null, `· 已推 ${task.touchDays} 天`) : h('span', null, '· 还没推过'),
           park ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'pause', small: true }), `暂停 ${park.days} 天`) : null,
           blockedHere ? h('span', { className: 'gg-tag lock' }, h(Icon, { name: 'lock', small: true }), '等上游') : null),
+        parentTask
+          ? h('div', { className: 'gg-drawer-belongs' },
+            h('span', null, '属于：'),
+            h('button', {
+              type: 'button', className: 'gg-link', 'data-act': 'drawer-open-parent',
+              title: `打开父任务「${parentTask.title}」`,
+              onClick: () => onOpenTask(parentTask.id),
+            }, pathText(null, tasks, parentTask)))
+          : null,
         open
           ? h('div', { className: 'gg-split' },
             h(Btn, { icon: task.status === 'doing' ? 'pause' : 'play', variant: 'ghost', onClick: onToggleStatus }, task.status === 'doing' ? '标记未开始' : '开始做'),
@@ -3919,9 +4038,6 @@ return h('div', { className: 'gg-page' },
                 onAddWave: (ids) => run(async () => {
                   for (const taskId of ids) await call('/today', 'POST', { taskId });
                 }, '已把这一波排进今天'),
-                onAddNext: (ids) => run(async () => {
-                  for (const taskId of ids) await call('/next', 'POST', { taskId }).catch((cause) => { if (cause.code !== 'duplicate') throw cause; });
-                }, '已把这一波放进下一步'),
               }) : null,
               view === 'inbox' ? h('div', null,
                 h('form', {
