@@ -120,3 +120,51 @@ test('GET /sessions/titles with no ids is an empty answer, not a read', async ()
   assert.deepEqual(body.data, { titles: {}, pending: [] });
   assert.equal(read, false);
 });
+
+test('legacy next rows stay readable through GET but have no write route', async () => {
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now: () => 1000 });
+  const { FocusService } = await import('../host/focus.mjs');
+  const focus = new FocusService(service, { today: () => '2026-12-01', now: () => 1000 });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: '排队的事' });
+  // Simulate a row written by an earlier version; the table/schema is unchanged.
+  await domains.focus.table('queue_rows').put(
+    `next:${task.id}`,
+    { id: `next:${task.id}`, queue: 'next', taskId: task.id, order: 1, createdAt: 1000 },
+  );
+  const handler = createApiHandler(service, { extras: { focus } });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/goal-graph/api`;
+  const call = async (method, path, body) => {
+    const response = await fetch(`${base}${path}`, {
+      method,
+      headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const got = await call('GET', '/next');
+    assert.equal(got.status, 200);
+    assert.deepEqual(got.body.data.map((row) => [row.task.title, row.order]), [['排队的事', 1]]);
+    const today = await call('GET', '/today');
+    assert.equal(today.status, 200);
+    assert.deepEqual(today.body.next.map((row) => row.taskId), [task.id]);
+    for (const [method, path, body] of [
+      ['POST', '/next', { taskId: task.id }],
+      ['DELETE', `/next/${task.id}`],
+      ['POST', `/next/${task.id}/schedule`, { date: '2026-12-02' }],
+      ['POST', `/next/${task.id}/move`, { position: 1 }],
+    ]) {
+      const rejected = await call(method, path, body);
+      assert.equal(rejected.status, 400, `${method} ${path}`);
+      assert.equal(rejected.body.ok, false);
+    }
+    const rows = [...domains.focus.table('queue_rows').entries()];
+    assert.deepEqual(rows.map(([id, row]) => [id, row.queue, row.order]), [[`next:${task.id}`, 'next', 1]]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

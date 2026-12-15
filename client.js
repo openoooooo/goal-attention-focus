@@ -250,23 +250,19 @@ window.__ModuleLoader__.load({
     /**
      * Today's candidates (HANDOFF §5.1): the rows the page offers with a reason.
      * Only three kinds, only tasks that can actually be worked on today, and
-     * nothing already in today or already sitting in 下一步 (EXECUTION-MODEL §8:
-     * 下一步 is the place for "接下来做它"; a candidate carries no execution intent,
-     * so it is only ever 加入今天 — picking 下一步 is the person's call).
-     * The list is a suggestion; the person presses ＋.
+     * nothing already in today. The list is a suggestion; the person presses ＋.
      * @param {any[]} tasks - every open task the page holds.
      * @param {any[]} links - the graph's links, for 刚解锁.
-     * @param {{rows: any[], next?: any[], yesterday: string[]}} today - today's rows, the next queue, yesterday's task ids.
+     * @param {{rows: any[], yesterday?: string[]}} today - today's rows and yesterday's task ids.
      * @returns {Array<{task: any, why: string}>} candidates, in that order.
      */
     function candidatesOf(tasks, links, today) {
       const inToday = new Set(today.rows.map((row) => row.taskId));
-      const inNext = new Set((today.next ?? []).map((row) => row.taskId));
       const yesterday = new Set(today.yesterday ?? []);
       const seen = new Set();
       const out = [];
       const add = (task, why) => {
-        if (!task || seen.has(task.id) || inToday.has(task.id) || inNext.has(task.id)) return;
+        if (!task || seen.has(task.id) || inToday.has(task.id)) return;
         if (task.status === 'done' || task.status === 'dropped') return;
         if (parkedAncestor(tasks, task.id)) return;
         seen.add(task.id);
@@ -482,28 +478,6 @@ window.__ModuleLoader__.load({
     .gg-day-row.moved{animation:gg-day-moved 1.2s ease-out}
     @keyframes gg-day-moved{0%{box-shadow:0 0 0 2px var(--dsw-alias-state-business-primary),var(--dsw-shadow-lv2)}100%{box-shadow:var(--dsw-shadow-lv1)}}
     .gg-today-date{color:var(--dsw-alias-label-primary);font-size:12px;font-weight:500}
-    /* ---- 下一步（今日页底部，可折叠） ------------------------------------ */
-    .gg-next{margin-top:16px;border-radius:var(--dsw-radius-lg);border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-2);padding:4px 10px 10px}
-    .gg-next-head{display:flex;align-items:center;gap:8px;width:100%;min-height:36px;padding:6px 2px;border:0;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;cursor:pointer;text-align:left}
-    .gg-next-head:hover{color:var(--dsw-alias-label-primary)}
-    .gg-next-title{font:var(--dsw-font-s-strong-14);color:var(--dsw-alias-label-primary)}
-    .gg-next-list{display:flex;flex-direction:column;gap:2px}
-    .gg-next-row{display:flex;align-items:center;gap:8px;min-height:36px;padding:2px 6px 2px 4px;border-radius:9px;background:var(--dsw-alias-bg-base);border:1px solid transparent}
-    .gg-next-row:hover{border-color:var(--dsw-alias-border-l2)}
-    .gg-next-row.moved{animation:gg-day-moved 1.2s ease-out}
-    .gg-next-row .gg-idx{width:20px;height:20px;font-size:11px}
-    .gg-next-main{display:flex;align-items:center;gap:8px;flex:1;min-width:0;height:30px;padding:0 4px;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:13px;cursor:pointer;text-align:left}
-    .gg-next-main:hover{background:var(--dsw-alias-interactive-bg-hover)}
-    .gg-next-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-    .gg-next-acts{display:flex;align-items:center;gap:4px;flex:none;opacity:.75;transition:opacity .15s}
-    .gg-next-row:hover .gg-next-acts,.gg-next-row:focus-within .gg-next-acts{opacity:1}
-    .gg-next-acts .gg-btn{height:26px;padding:0 9px;font-size:12px;background:transparent;border-color:transparent}
-    .gg-next-acts .gg-btn.icon-only{width:26px;padding:0}
-    .gg-next-empty{padding:10px 6px;color:var(--dsw-alias-label-tertiary);font-size:12px}
-    .gg-next-blocked .gg-sec{color:var(--dsw-alias-label-secondary)}
-    .gg-next-row.locked{background:transparent;border-style:dashed;border-color:var(--dsw-alias-border-l2)}
-    .gg-next-row.locked .gg-next-name{color:var(--dsw-alias-label-secondary)}
-    .gg-cand .gg-cand-next{color:var(--dsw-alias-label-tertiary)}
     .gg-day-log{display:flex;flex-direction:column;gap:8px;margin-top:10px;padding:12px;border-radius:10px;background:var(--dsw-alias-bg-layer-2)}
     .gg-cands{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:8px;margin-top:2px}
     .gg-cand{display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;background:var(--dsw-alias-bg-base);font-size:12px;min-width:0;transition:border-color .15s,box-shadow .15s}
@@ -686,9 +660,6 @@ window.__ModuleLoader__.load({
       .gg-acts{opacity:1}
       .gg-cands{grid-template-columns:minmax(0,1fr)}
       .gg-evening{align-items:flex-start;flex-wrap:wrap}
-      .gg-next-row{flex-wrap:wrap;padding:6px}
-      .gg-next-main{flex:1 1 100%;height:36px}
-      .gg-next-acts{flex-wrap:wrap;justify-content:flex-end}
       /* Tree rows: title on its own two-line block, meta below, actions on a
          full-width touch toolbar (no hover needed). */
       .gg-tree{padding:4px;overflow:hidden}
@@ -983,21 +954,17 @@ window.__ModuleLoader__.load({
 
     /**
      * The tasks already planned for a day, as far as this page knows: today's rows
-     * say it for themselves; for 明天 / 后天 / 大后天 a next row's `plannedOn`
-     * (§6 returns it) says it. A task planned only from another page is unknown
-     * here; the API refuses the duplicate and the error banner shows it.
+     * say it for themselves; for 明天 / 后天 / 大后天 the plan rows this page
+     * wrote say it. A task planned only from another page is unknown here; the
+     * API refuses the duplicate and the error banner shows it.
      * @param {string} day - the target day.
      * @param {any[]} todayRows - today's rows.
-     * @param {any[]} nextRows - the next queue.
      * @param {Array<{taskId: string, day: string}>} [extraRows] - plan rows this page wrote.
      * @returns {Set<string>} task ids planned for that day.
      */
-    function plannedFor(day, todayRows, nextRows, extra = []) {
+    function plannedFor(day, todayRows, extra = []) {
       if (day === dayFromToday(0)) return new Set(todayRows.map((row) => row.taskId));
-      return new Set([
-        ...nextRows.filter((row) => row.plannedOn === day).map((row) => row.taskId),
-        ...extra,
-      ]);
+      return new Set(extra.filter((row) => row.day === day).map((row) => row.taskId));
     }
 
     /** Today's header line: the date, and how the ✓ statistics read for today. */
@@ -1013,23 +980,20 @@ window.__ModuleLoader__.load({
     /**
      * 今日（EXECUTION-MODEL §13）：今天列表，每行
      *   [序号] 标题 [🔒阻塞] [在跑/等你] 推到：____   [✓ 推动] [天 / 明天 / 后天 / 大后天] [↑↓] [移出]
-     * ---- 下一步（今日页底部，可折叠）：
-     *   有序队列（任务名 + 序号 + [安排日期] + [移出]）；下方：被阻塞的今日任务。
      *
      * Rows ARE today's slots: a task can be planned for several days and today is
      * one of them; `intent` belongs to this day, `✓` is `slot.pushed`.
      */
     function TodayView({
-      rows, nextRows, blockedRows, nextOpen, onToggleNext, tasks, links, executors, execGroups, candidates, selected,
+      rows, tasks, links, executors, execGroups, candidates, selected,
       onOpen, onMove, onRemove, onIntent, onIntentCommit, onPushed, onSchedule, dayPlans,
-      onNextAdd, onNextRemove, onNextMove, onScheduleNext,
       onOpenSession, onDelegate, onLog, onPick, logFor, onCancelLog, onSavedLog,
-      onCreateTask, onGoInbox, onAddCandidateToNext, movedId, showsNext, planDay, setPlanDay,
+      onCreateTask, onGoInbox, movedId, planDay, setPlanDay,
     }) {
       /** The days (other than today) each row was also planned for, as this page knows them. */
       const plannedDaysOf = (taskId) => [1, 2, 3]
         .map((offset) => dayFromToday(offset))
-        .filter((day) => plannedFor(day, rows, nextRows, dayPlans).has(taskId));
+        .filter((day) => plannedFor(day, rows, dayPlans).has(taskId));
       /** One today row. */
       const dayRow = (row, index) => {
         const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
@@ -1145,7 +1109,7 @@ window.__ModuleLoader__.load({
         ? h(EmptyState, {
           icon: 'today',
           title: '今天还是空的',
-          hint: '今天空了就往下看下一步：把里面的一件事排进今天，或者直接把一件事加进今天。',
+          hint: '今天空了：从候选里挑一件加进今天，或者直接拆出今天第一件事。',
         },
         h(Btn, { icon: 'plus', variant: 'primary', onClick: onCreateTask }, '拆出今天第一件事'),
         h(Btn, { icon: 'inbox', variant: 'ghost', onClick: onGoInbox }, '去收集箱看看'))
@@ -1177,91 +1141,11 @@ window.__ModuleLoader__.load({
             h('span', { className: 'gg-cp' }, pathText(null, tasks, task)),
             h(Btn, { icon: 'plus', variant: 'ghost', iconOnly: true, className: 'gg-cand-add', title: '加进今天',
               'aria-label': `把「${task.title}」加进今天`,
-              onClick: () => onPick(task.id) }),
-            h(Btn, { icon: 'route', variant: 'ghost', iconOnly: true, className: 'gg-cand-next', title: '放进下一步（今天不做，下次再排）',
-              'aria-label': `把「${task.title}」放进下一步`,
-              onClick: () => onAddCandidateToNext(task.id) }))))) : null,
+              onClick: () => onPick(task.id) }))))) : null,
         unpushed ? h('div', { className: 'gg-evening', 'data-testid': 'gg-evening' },
           h(Icon, { name: 'route', small: true }),
           h('span', null, `今天还有 ${unpushed} 件没打勾`),
-          h('span', { className: 'gg-dim' }, '推动了就点 ✓；没做的留着——明天打开时会自动接过来。')) : null,
-        showsNext ? h(NextPanel, {
-          open: nextOpen, onToggle: onToggleNext, rows: nextRows, blocked: blockedRows, tasks,
-          onOpen, onRemove: onNextRemove, onMove: onNextMove, onSchedule: onScheduleNext, movedId,
-        }) : null);
-    }
-
-    /**
-     * 下一步（§6 / §9）: the standby queue under 今日's list, collapsible. Each row
-     * gives the task a date (明天 / 后天 / 大后天) — the same queue row moves into
-     * that day — or takes it out; a closed task keeps its row (the API refuses
-     * to schedule it). Below it, today's blocked rows: they keep their place in
-     * today and are listed here too instead of triggering a "layer drop".
-     */
-    function NextPanel({ open, onToggle, rows, blocked, tasks, onOpen, onRemove, onMove, onSchedule, movedId }) {
-      return h('section', { className: 'gg-next', 'data-testid': 'gg-next', 'aria-label': '下一步' },
-        h('button', {
-          type: 'button', className: 'gg-next-head', 'aria-expanded': open ? 'true' : 'false', 'data-act': 'next-toggle',
-          onClick: onToggle,
-        },
-        h(Icon, { name: open ? 'chevronDown' : 'chevronRight', small: true }),
-        h('span', { className: 'gg-next-title' }, '下一步'),
-        h('span', { className: 'gg-count', 'data-count': String(rows.length), title: `${rows.length} 件`, 'aria-hidden': 'true', style: rows.length ? undefined : { display: 'none' } }),
-        h('span', { className: 'gg-dim' }, '预备层：还没排日子的事，给它安排日期就进那一天')),
-        open ? h('div', { role: 'list', 'aria-label': '下一步队列', className: 'gg-next-list', 'data-testid': 'gg-next-list' },
-          rows.length === 0
-            ? h('div', { className: 'gg-next-empty' }, '下一步是空的：从结构树、依赖页或任务抽屉里的「放进下一步」挑一件。')
-            : rows.map((row, index) => {
-              const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
-              if (!task) return null;
-              const closed = task.status === 'done' || task.status === 'dropped';
-              return h('div', {
-                key: row.id, className: `gg-next-row ${task.id === movedId ? 'moved' : ''}`, role: 'listitem',
-                'data-testid': 'gg-next-row', 'data-task-id': task.id,
-              },
-              h('span', { className: 'gg-idx', title: `下一步第 ${index + 1} 位` }, String(index + 1)),
-              h('button', {
-                type: 'button', className: 'gg-next-main',
-                onClick: () => onOpen(task.id),
-              },
-              h('span', { className: `gg-dot ${task.status}` }),
-              h('span', { className: 'gg-next-name' }, task.title),
-              closed ? h('span', { className: 'gg-tag lock' }, STATUS_LABEL[task.status]) : null,
-              row.plannedOn ? h('span', { className: 'gg-tag rank' }, '已排到某天') : null),
-              h('div', { className: 'gg-next-acts' },
-                // 安排日期 (§6): the row itself moves into the day — same segment as
-                // today's rows, minus 今天 (a next row has no date yet).
-                h('div', {
-                  role: 'group', 'aria-label': '安排日期', className: 'gg-seg', 'data-act': 'next-schedule',
-                  'data-testid': 'gg-next-schedule',
-                },
-                h('span', { className: 'gg-seg-l' }, h(Icon, { name: 'today', small: true })),
-                [1, 2, 3].map((offset) => h('button', {
-                  key: offset, type: 'button', className: 'gg-seg-b', 'data-offset': String(offset), 'data-day': dayFromToday(offset),
-                  'aria-label': `安排到${dayLabel(offset)}`, disabled: closed,
-                  title: closed ? '已完成/已关闭的事不能再排' : `安排到${dayLabel(offset)}：就离开下一步，进那一天`,
-                  onClick: () => onSchedule(task.id, dayFromToday(offset)),
-                }, dayWord(offset)))),
-                h(Btn, { icon: 'up', variant: 'ghost', iconOnly: true, title: '上移一位', 'aria-label': '上移一位', disabled: index === 0,
-                  onClick: () => onMove(task.id, index) }),
-                h(Btn, { icon: 'down', variant: 'ghost', iconOnly: true, title: '下移一位', 'aria-label': '下移一位', disabled: index === rows.length - 1,
-                  onClick: () => onMove(task.id, index + 2) }),
-                h(Btn, { icon: 'close', variant: 'ghost danger', iconOnly: true, 'data-act': 'next-remove', title: '从下一步拿掉（任务本身还在）',
-                  'aria-label': `把「${task.title}」从下一步拿掉`, onClick: () => onRemove(task.id) })));
-            }),
-          blocked.length ? h('div', { className: 'gg-next-blocked', 'data-testid': 'gg-next-blocked' },
-            h('div', { className: 'gg-sec', style: { margin: '12px 0 6px' } },
-              h(Icon, { name: 'lock', small: true }),
-              h('span', null, `被阻塞的今日任务 ${blocked.length}`),
-              h('span', { className: 'gg-dim' }, '留在今天原位，等上游')),
-            blocked.map((row) => {
-              const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
-              return task ? h('div', { key: row.id, className: 'gg-next-row locked', role: 'listitem', 'data-testid': 'gg-next-blocked-row' },
-                h('button', { type: 'button', className: 'gg-next-main', onClick: () => onOpen(task.id) },
-                  h(Icon, { name: 'lock', small: true }),
-                  h('span', { className: 'gg-next-name' }, task.title)),
-                h('span', { className: 'gg-dim', style: { fontSize: 11, flex: 'none' } }, '🔒 等上游')) : null;
-            })) : null) : null);
+          h('span', { className: 'gg-dim' }, '推动了就点 ✓；没做的留着——明天打开时会自动接过来。')) : null);
     }
 
     /**
@@ -1298,7 +1182,7 @@ window.__ModuleLoader__.load({
     /** One tree row plus its subtree. */
     function TreeRow(props) {
       const {
-        task, depth, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday, onAddNext,
+        task, depth, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday,
         onKeyDownCapture, onDragStart, onDragOver, onDrop, dropHint, onMove, siblings, index,
       } = props;
       const kids = childrenOf(tasks, task.id);
@@ -1373,11 +1257,7 @@ window.__ModuleLoader__.load({
           // where a person looks while reading the tree.
           h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-today', title: '加进今天的顺序', 'aria-label': '加入今天',
             onClick: (event) => { event.stopPropagation(); onAddToday?.(task); } },
-          h(Icon, { name: 'today', small: true }), h('span', { className: 'lbl' }, '加入今天')),
-          // 下一步 is the other place a task can be put: "接下来做它", no date.
-          h('button', { type: 'button', className: 'gg-btn tiny wide', 'data-act': 'add-next', title: '放进下一步（预备队列，不占今天）',
-            'aria-label': '放进下一步', onClick: (event) => { event.stopPropagation(); onAddNext?.(task); } },
-          h(Icon, { name: 'route', small: true }), h('span', { className: 'lbl' }, '下一步'))),
+          h(Icon, { name: 'today', small: true }), h('span', { className: 'lbl' }, '加入今天'))),
         ),
         expanded ? kids.map((kid, kidIndex) => h(TreeRow, {
           ...props,
@@ -1400,7 +1280,7 @@ window.__ModuleLoader__.load({
      * @param {object} props - see the destructuring below.
      * @returns {any} the view.
      */
-    function TreeView({ graph, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday, onAddNext, onMove, onReorder, showMove, dropHint, drag, onCreateGraph, onAddRoot }) {
+    function TreeView({ graph, tasks, links, executors, selected, onSelect, onToggle, onAddChild, onAddToday, onMove, onReorder, showMove, dropHint, drag, onCreateGraph, onAddRoot }) {
       const roots = childrenOf(tasks, null);
       if (!graph) return h(EmptyState, { icon: 'graph', title: '还没有图', hint: '图是一件事的整体：一张图下面是一棵树，叶子才是能推进的事。' },
         h(Btn, { icon: 'plus', variant: 'primary', onClick: onCreateGraph }, '新建一张图'));
@@ -1410,7 +1290,7 @@ window.__ModuleLoader__.load({
         }, h(Btn, { icon: 'plus', variant: 'primary', onClick: onAddRoot }, '加一个根任务'))
           : roots.map((task, index) => h(TreeRow, {
             key: task.id, task, depth: 0, tasks, links, executors,
-            selected, onSelect, onToggle, onAddChild, onAddToday, onAddNext, onMove, onReorder, showMove,
+            selected, onSelect, onToggle, onAddChild, onAddToday, onMove, onReorder, showMove,
             siblings: roots, index,
             onKeyDownCapture: undefined,
             onDragStart: drag.start, onDragOver: drag.over, onDrop: drag.drop,
@@ -1702,7 +1582,7 @@ window.__ModuleLoader__.load({
     function TaskDrawer({
       graph, tasks, task, links, executors, execGroups, events, receiptEvents, onClose, onLog, onAddExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
-      onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onAddNext, inNext, onMoveTask,
+      onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
     }) {
       if (!task) {
         return h('div', { className: 'gg-side empty' },
@@ -1744,18 +1624,13 @@ window.__ModuleLoader__.load({
             h(Btn, { icon: 'close', variant: 'ghost', onClick: () => onSetStatus('dropped') }, '关闭'),
             h(Btn, { icon: park ? 'undo' : 'pause', variant: 'ghost', onClick: () => (park ? onUnpark(task.id) : onPark(task)) }, park ? '恢复' : '暂停'))
           : null,
-        // Where does this go? 加入今天 (execution layer) or 下一步 (standby layer).
-        // Both belong here: the drawer is where a task is read.
+        // Where does this go? 加入今天 (execution layer). The drawer is where a
+        // task is read.
         open && onAddToday
           ? h('div', { className: 'gg-split gg-place', style: { marginTop: 8 } },
             h(Btn, { icon: 'today', variant: inToday ? 'ghost' : 'primary', className: 'block', disabled: Boolean(inToday),
               'data-act': 'drawer-add-today', onClick: () => onAddToday(task.id) },
-            inToday ? '已在今天' : '加入今天'),
-            onAddNext
-              ? h(Btn, { icon: 'route', variant: 'ghost', className: 'block', disabled: Boolean(inNext), 'data-act': 'drawer-add-next',
-                title: '放进下一步：预备队列，不占今天', onClick: () => onAddNext(task.id) },
-              inNext ? '已在下一步' : '放进下一步')
-              : null)
+            inToday ? '已在今天' : '加入今天'))
           : null,
         receipt ? h('div', { className: 'gg-card', 'data-testid': 'gg-receipt' },
           h('h3', null, '回执 · 等你判断'),
@@ -2547,12 +2422,6 @@ window.__ModuleLoader__.load({
       const [events, setEvents] = React.useState({});
       /** Today's rows (today's slots, ordered by today's queue). */
       const [todayRows, setTodayRows] = React.useState([]);
-      /** 下一步: the standby queue (`queue_rows` of `next`), each with its task. */
-      const [nextRows, setNextRows] = React.useState([]);
-      /** Today's blocked rows (§9): they sit in place AND under 下一步. */
-      const [blockedRows, setBlockedRows] = React.useState([]);
-      /** The 下一步 block on 今日 starts open. */
-      const [nextOpen, setNextOpen] = React.useState(true);
       /**
        * The day being arranged: null = 今天 (the live execution list), else the
        * target day's `YYYY-MM-DD`. It is an arrangement lens, not a calendar
@@ -2628,21 +2497,19 @@ window.__ModuleLoader__.load({
 
       const graph = graphs.find((item) => item.id === graphId) ?? null;
       /**
-       * Every task the page holds: the open graph's, the inbox, today's rows and
-       * the next-step queue (all of which may belong to another graph).
+       * Every task the page holds: the open graph's, the inbox, and today's
+       * rows (which may belong to another graph).
        */
       const heldTasks = [
         ...inbox,
         ...tasks,
         ...todayRows.map((row) => row.task),
-        ...nextRows.map((row) => row.task),
-        ...blockedRows.map((row) => row.task),
       ].filter(Boolean);
       const inventory = [...new Map(heldTasks.map((task) => [task.id, task])).values()];
       const selectedTask = inventory.find((task) => task.id === selected) ?? null;
       const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
       const execGroups = React.useMemo(() => execGroupsOf(bar), [bar]); // executor id → bar group
-      const candidates = candidatesOf(inventory, links, { rows: todayRows, next: nextRows, yesterday: yesterdayIds });
+      const candidates = candidatesOf(inventory, links, { rows: todayRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       /** Task the session picker list was loaded for (null: none yet). */
       const [pickerTaskId, setPickerTaskId] = React.useState(null);
@@ -3005,19 +2872,17 @@ window.__ModuleLoader__.load({
       };
 
       /**
-       * Load today's list together with 下一步 and the blocked tail: one read,
-       * so the page never paints an old queue next to a new day. The GET itself
-       * runs the carry sweep on the host (EXECUTION-MODEL §3.1).
+       * Load today's list: one read, so the page never paints an old list next
+       * to a new day. The GET itself runs the carry sweep on the host
+       * (EXECUTION-MODEL §3.1).
        * @returns {Promise<any[]>} today's rows (also stored in state).
        */
       const todayCall = React.useCallback(async () => {
         const response = await fetch(new URL(`${API}/today`, document.baseURI));
         const json = await response.json().catch(() => null);
         if (!response.ok || !json?.ok) throw new Error(json?.message || `HTTP ${response.status}`);
-        // `data` is today's rows; `next` / `blocked` ride along in the same body.
+        // `data` is today's rows; legacy `next` / `blocked` fields are ignored.
         setTodayRows(Array.isArray(json.data) ? json.data : []);
-        setNextRows(Array.isArray(json.next) ? json.next : []);
-        setBlockedRows(Array.isArray(json.blocked) ? json.blocked : []);
         return json.data;
       }, []);
 
@@ -3025,8 +2890,8 @@ window.__ModuleLoader__.load({
       const refreshSeq = React.useRef(0);
 
       /**
-       * Load the page's own state: graphs, today with 下一步 (+ yesterday's
-       * leftovers), the inbox, then the open graph's board and bar.
+       * Load the page's own state: graphs, today (+ yesterday's leftovers), the
+       * inbox, then the open graph's board and bar.
        *
        * The session list is deliberately absent: on a large home folding every
        * session's title reads the whole corpus, so the graph must not wait for
@@ -3587,22 +3452,6 @@ window.__ModuleLoader__.load({
         setDayPlans((rows) => [...rows, { taskId, day: date }]);
       }, `已排到${dayWord(dayOffset(date))}`);
 
-      /** 放进下一步 (§6): the standby queue, no date. */
-      const addToNext = (taskId) => run(async () => {
-        flash(taskId);
-        await call('/next', 'POST', { taskId });
-      }, '已放进下一步');
-
-      /** 安排日期 on a next row: that very row moves into the day (§6 — not a copy). */
-      const scheduleNextRow = (taskId, date) => run(async () => {
-        await call(`/next/${taskId}/schedule`, 'POST', { date });
-      }, `已排到${dayWord(dayOffset(date))}`);
-
-      const moveNextRow = (taskId, position) => run(async () => {
-        flash(taskId);
-        await call(`/next/${taskId}/move`, 'POST', { position });
-      });
-
       /**
        * Keep the sentence of one today row. Every keystroke updates the row
        * locally (so the input never lags) and the write is debounced; a blur
@@ -3837,13 +3686,12 @@ return h('div', { className: 'gg-page' },
             h('main', { className: 'gg-main' },
               h('div', { className: 'gg-head' },
                 h('h2', { className: 'gg-h2' }, currentTab.label),
-                h('span', { className: 'gg-sub' }, view === 'today' ? '执行层：今天做哪些；下一步是预备层' : (graph ? graph.name : '')),
+                h('span', { className: 'gg-sub' }, view === 'today' ? '执行层：今天做哪些' : (graph ? graph.name : '')),
                 h('span', { style: { flex: 1 } }),
                 view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
-                rows: todayRows, nextRows, blockedRows, nextOpen, tasks: inventory, links, executors, execGroups, candidates, selected,
-                onToggleNext: () => setNextOpen((open) => !open),
+                rows: todayRows, tasks: inventory, links, executors, execGroups, candidates, selected,
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
                 onOpen: openTask,
@@ -3860,13 +3708,6 @@ return h('div', { className: 'gg-page' },
                 dayPlans,
                 planDay,
                 setPlanDay,
-                showsNext: !planDay,
-                onNextAdd: addToNext,
-                onAddCandidateToNext: addToNext,
-                onNextRemove: (taskId) => void runUndoable(() => call(`/next/${taskId}`, 'DELETE'), '已从下一步拿掉',
-                  async () => { await call('/next', 'POST', { taskId }); }, '已放回下一步'),
-                onNextMove: moveNextRow,
-                onScheduleNext: scheduleNextRow,
                 movedId,
                 onOpenSession: openSession,
                 onDelegate: openNewSession,
@@ -3906,7 +3747,6 @@ return h('div', { className: 'gg-page' },
                     onToggle: (task) => void run(() => call(`/tasks/${task.id}`, 'PATCH', { collapsed: !task.collapsed })),
                     onAddChild: (task) => setModal({ kind: 'create', parent: task }),
                     onAddToday: (task) => void addToToday(task.id),
-                    onAddNext: (task) => void addToNext(task.id),
                     dropHint, drag,
                     onCreateGraph: () => focusCreateGraph(),
                     onAddRoot: () => openCreate(null),
@@ -3919,9 +3759,6 @@ return h('div', { className: 'gg-page' },
                 onAddWave: (ids) => run(async () => {
                   for (const taskId of ids) await call('/today', 'POST', { taskId });
                 }, '已把这一波排进今天'),
-                onAddNext: (ids) => run(async () => {
-                  for (const taskId of ids) await call('/next', 'POST', { taskId }).catch((cause) => { if (cause.code !== 'duplicate') throw cause; });
-                }, '已把这一波放进下一步'),
               }) : null,
               view === 'inbox' ? h('div', null,
                 h('form', {
@@ -3989,8 +3826,6 @@ return h('div', { className: 'gg-page' },
               onJudge: judge,
               onAddToday: (taskId) => void addToToday(taskId),
               inToday: todayRows.some((row) => row.taskId === selectedTask.id),
-              onAddNext: (taskId) => void addToNext(taskId),
-              inNext: nextRows.some((row) => row.taskId === selectedTask.id),
               onMoveTask: (task) => setModal({ kind: 'move', task }),
             }) : null),
           // The footer is a hints strip, not a second action bar: while the drawer is
