@@ -359,6 +359,11 @@ test('a user-entered label is never overwritten by a session rename', async () =
   assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).labelSource, 'manual');
   [decorated] = (await executors.decorateExecutors(executors.ofTask(task.id))).filter((row) => row.id === auto.id);
   assert.equal(decorated.label, '改过的名字');
+
+  // An empty or whitespace-only rename is refused and leaves the row as it was.
+  await assert.rejects(executors.update(auto.id, { label: '   ' }), { code: 'invalid', message: /不能为空/ });
+  assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).label, '改过的名字');
+  assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).labelSource, 'manual');
 });
 
 test('orphaned sessions, unreadable lists and failed title reads keep the stored label', async () => {

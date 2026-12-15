@@ -230,7 +230,9 @@ export class ExecutorService {
     if (!current) throw new ApiError('not-found', '执行者不存在');
     const next = { ...current, updatedAt: this.service.now() };
     if (input?.label !== undefined) {
-      next.label = String(input.label);
+      const label = String(input.label).trim();
+      if (!label) throw new ApiError('invalid', '执行者名字不能为空');
+      next.label = label;
       // An explicit edit pins the label: it must never be replaced by a title.
       next.labelSource = 'manual';
     }

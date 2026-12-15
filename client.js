@@ -463,6 +463,10 @@ window.__ModuleLoader__.load({
     .gg-exec-ico{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
     .gg-exec-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
     .gg-exec-sub{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    .gg-exec-rename{display:flex;flex-direction:column;gap:4px;width:100%}
+    .gg-exec-rename-input{height:26px;padding:0 8px;font-size:12px}
+    .gg-exec-rename-actions{display:flex;align-items:center;gap:4px;justify-content:flex-end}
+    .gg-exec-rename-actions .gg-exec-sub{margin-right:auto}
     /* ---- 今日 ----------------------------------------------------------- */
     .gg-today{display:flex;flex-direction:column;gap:10px}
     .gg-today>.gg-sec{margin:2px 2px 0;font-size:11px;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary)}
@@ -1681,11 +1685,94 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * One executor row in the task drawer, with an inline rename editor.
+     *
+     * The edited name is this mount's display name ("它在这件事上做什么"),
+     * never the DSH session title. Enter saves, Esc cancels, and an empty name
+     * cannot be saved (the host PATCH rejects it as well). A human row has no
+     * status/open action, matching its "name on the task" semantics.
+     */
+    function ExecutorRow({ executor, group, onOpenSession, onDetach, onRename }) {
+      const [draft, setDraft] = React.useState(null);
+      const [saving, setSaving] = React.useState(false);
+      const editing = draft !== null;
+      const human = executor.kind === 'human';
+      const trimmed = editing ? draft.trim() : '';
+      const canSave = trimmed !== '' && !saving;
+      const start = () => { setDraft(executor.label || executor.sessionId || ''); };
+      const cancel = () => { if (!saving) setDraft(null); };
+      const save = async () => {
+        if (!canSave) return;
+        setSaving(true);
+        try {
+          const ok = await onRename(executor, trimmed);
+          if (ok) setDraft(null);
+        } finally {
+          setSaving(false);
+        }
+      };
+      const name = executor.label || (human ? '人' : executor.sessionId || '未命名');
+      return h('div', {
+        className: 'gg-exec-row',
+        'data-testid': human ? 'gg-exec-row-human' : 'gg-exec-row-session',
+        'data-executor-id': executor.id,
+      },
+      h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, human ? '👤' : h(Icon, { name: 'message', small: true })),
+      h('div', { className: 'gg-exec-meta' },
+        editing
+          ? h('form', {
+            className: 'gg-exec-rename', 'data-testid': 'gg-exec-rename-form',
+            onSubmit: (event) => { event.preventDefault(); void save(); },
+          },
+          h('input', {
+            className: 'gg-input gg-exec-rename-input',
+            'data-testid': 'gg-exec-rename-input', 'aria-label': '执行者显示名',
+            placeholder: '它在这件事上做什么（显示名）', autoFocus: true,
+            value: draft, maxLength: 80, disabled: saving,
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Escape') { event.preventDefault(); cancel(); }
+              if (event.key === 'Enter') { event.preventDefault(); void save(); }
+            },
+          }),
+          h('div', { className: 'gg-exec-rename-actions' },
+            trimmed === ''
+              ? h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-rename-hint' }, '名字不能为空')
+              : null,
+            h('button', {
+              type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-rename-cancel',
+              disabled: saving, onClick: cancel,
+            }, '取消'),
+            h('button', {
+              type: 'submit', className: 'gg-btn tiny', 'data-testid': 'gg-exec-rename-save', disabled: !canSave,
+            }, '保存')))
+          : h(React.Fragment, null,
+            h('b', { className: 'gg-exec-label', title: executor.label }, name),
+            human
+              ? h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')
+              : h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group]))),
+      !human && executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
+      !editing
+        ? h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+          h('button', {
+            type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-rename',
+            title: '改它在这件事上做什么的显示名（不修改 DSH 会话标题）',
+            disabled: saving, onClick: start,
+          }, '改名'),
+          !human && executor.sessionId && !executor.orphaned
+            ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
+            : null,
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除'))
+        : null);
+    }
+
+    /**
      * 右侧任务抽屉。It is an overlay: it sits next to 今日's session bar, so a
      * receipt can be judged without leaving the day's order (HANDOFF §3.6).
      */
     function TaskDrawer({
       graph, tasks, task, links, executors, execGroups, events, receiptEvents, onClose, onLog, onAddExecutor,
+      onRenameExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
     }) {
@@ -1790,26 +1877,10 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-card', 'data-testid': 'gg-executors' },
           h('h3', null, `执行者 ${mine.length}`),
           mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有执行者：可以加一个人，或交给一个会话')
-            : mine.map(({ executor, group }) => executor.kind === 'human'
-              // A human is only a name on the task: no status, no session, no 打开.
-              ? h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-human' },
-                h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, '👤'),
-                h('div', { className: 'gg-exec-meta' },
-                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || '人'),
-                  h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')),
-                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
-                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))
-              : h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-session' },
-                h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
-                h('div', { className: 'gg-exec-meta' },
-                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
-                  h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group])),
-                executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
-                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
-                  executor.sessionId && !executor.orphaned
-                    ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
-                    : null,
-                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))),
+            : mine.map(({ executor, group }) => h(ExecutorRow, {
+              key: executor.id, executor, group,
+              onOpenSession, onDetach, onRename: onRenameExecutor,
+            })),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 4, flexWrap: 'wrap' } },
             h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-add-executor',
               onClick: () => onAddExecutor(task) }, '＋ 添加执行者'))),
@@ -3426,6 +3497,35 @@ window.__ModuleLoader__.load({
         setLogging(null);
       };
 
+      /**
+       * Rename one mount (session or human). An explicit edit pins `label` as
+       * manual in the host, so later session-title refreshes never overwrite it;
+       * a successful save refreshes the board, session bar and open task.
+       * @param {object} executor - the mount row.
+       * @param {string} label - the new display name.
+       * @returns {Promise<boolean>} whether the save succeeded.
+       */
+      const renameExecutor = async (executor, label) => {
+        const next = String(label ?? '').trim();
+        if (!next) {
+          setError('执行者名字不能为空');
+          return false;
+        }
+        setBusy(true);
+        try {
+          await call(`/executors/${executor.id}`, 'PATCH', { label: next });
+          await refresh();
+          setError(null);
+          setToast(`已改名为「${next}」`);
+          return true;
+        } catch (cause) {
+          setError(cause.message);
+          return false;
+        } finally {
+          setBusy(false);
+        }
+      };
+
       /** Answer a waiting session from the bar (peek) without leaving 主线. */
       const answerSession = async (taskId, executorId) => {
         const task = inventory.find((candidate) => candidate.id === taskId);
@@ -3956,6 +4056,7 @@ return h('div', { className: 'gg-page' },
               onClose: () => setSelected(null),
               onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
               onAddExecutor: (task) => openAddExecutor(task, { mode: 'existing' }),
+              onRenameExecutor: renameExecutor,
               onOpenSession: openSession,
               onDetach: (executor) => {
                 // Reload the picker after a session left this task, so reopening
