@@ -44,6 +44,28 @@ async function until(label, check, { timeout = 10000, every = 150 } = {}) {
   }
 }
 
+/** Pick the run's graph through the header switcher (reload starts on the newest). */
+async function selectGraph(page, label) {
+  const found = await page.evaluate((name) => {
+    const button = document.querySelector('.gg-graphs-btn');
+    if (button && button.getAttribute('aria-expanded') !== 'true') button.click();
+    const tab = [...document.querySelectorAll('.gg-graph-tab')].find((node) => node.textContent === name);
+    if (!tab) {
+      if (button && button.getAttribute('aria-expanded') === 'true') button.click();
+      return false;
+    }
+    tab.click();
+    return true;
+  }, label);
+  assert.equal(found, true, `the graph ${label} is listed in the switcher`);
+  await page.waitForTimeout(900);
+  await page.evaluate(() => {
+    const button = document.querySelector('.gg-graphs-btn');
+    if (button && button.getAttribute('aria-expanded') === 'true') button.click();
+  });
+  await page.waitForTimeout(300);
+}
+
 /** Pick one titled, non-blank session from the profile's seeded sessions. */
 async function pickTitledSession(page) {
   const sessions = (await api(page, '/sessions')).json?.data?.sessions ?? [];
@@ -80,6 +102,8 @@ async function main() {
     const executorOf = async (id) => (await boardOf())?.executors?.find((row) => row.id === id);
 
     await reloadGraphs(page);
+    await selectGraph(page, graph.name);
+    await openView(page, '今日');
     await until('the task is visible on 今日', async () => (await page.locator('.gg-day-row').innerText().catch(() => '')).includes('改名验证任务'));
     await page.locator(`.gg-day-row[data-task-id="${task.id}"] .gg-day-main`).click();
     await page.locator('.gg-side').waitFor({ timeout: 6000 });
