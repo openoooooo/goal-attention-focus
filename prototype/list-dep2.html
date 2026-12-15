@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>依赖视图 · 原型（父子 vs 依赖）</title>
+<style>
+  :root{
+    --bg:#fff;--panel:#f7f8fa;--panel2:#f1f3f6;--border:#e3e6eb;--border2:#d6dae1;
+    --text:#1c2128;--dim:#646d7a;--faint:#98a1ae;--hover:#eef0f4;
+    --primary:#3d6fe8;--primary-bg:#eaf1ff;--amber:#c07a1c;--amber-bg:#fff4e5;--amber-border:#f0d4a8;
+    --green:#2c8a5a;--red:#c0463d;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%}
+  body{font-family:-apple-system,"PingFang SC","Microsoft YaHei",system-ui,sans-serif;font-size:13px;color:var(--text);background:var(--bg);overflow:hidden}
+  .banner{padding:6px 16px;background:#fff8dc;border-bottom:1px solid #ecd98f;color:#6b5a12;font-size:11.5px}
+  .topbar{display:flex;align-items:center;gap:12px;padding:8px 16px;border-bottom:1px solid var(--border);background:var(--panel)}
+  .topbar h1{font-size:14px;font-weight:600}
+  .tabs{display:flex;gap:2px;margin-left:8px}
+  .tabs button{border:0;background:transparent;padding:5px 12px;border-radius:8px;font:inherit;color:var(--dim);cursor:pointer}
+  .tabs button.on{background:var(--primary-bg);color:var(--primary);font-weight:600}
+  .views{display:flex;gap:12px;margin-left:auto;color:var(--dim);font-size:12px}
+  .views label{display:flex;gap:4px;align-items:center;cursor:pointer}
+  .main{display:grid;grid-template-columns:300px minmax(0,1fr) 300px;gap:0;height:calc(100% - 74px);padding:16px 20px;overflow:hidden}
+  .col{min-width:0;overflow:auto;padding-right:16px}
+  .col:last-child{padding-right:0}
+  .deps-layout{display:grid;grid-template-columns:260px minmax(0,1fr) 300px;gap:20px;align-items:start;height:calc(100% - 74px);padding:16px 20px;overflow:hidden}
+  .deps-layout > div{min-width:0;overflow:auto;height:100%}
+  .sec{font-size:11px;letter-spacing:.04em;color:var(--faint);margin:14px 8px 4px}
+  .sec:first-child{margin-top:2px}
+  .item{display:flex;align-items:center;gap:8px;min-height:34px;padding:2px 8px;border:0;border-radius:8px;background:transparent;color:var(--dim);font:inherit;cursor:pointer;text-align:left;width:100%;min-width:0}
+  .item:hover{background:var(--hover);color:var(--text)}
+  .item.on{background:var(--primary-bg);color:var(--text);font-weight:600}
+  .item .rank{width:18px;flex:none;text-align:right;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums}
+  .item .name{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .item .sub{font-size:11px;color:var(--faint);flex:none}
+  .item .subline{display:block;font-size:11px;color:var(--faint);font-weight:400;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .item .txt{flex:1 1 100%;min-width:0;display:flex;flex-direction:column;justify-content:center;text-align:left}
+  .item .txt > span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .item .txt > span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .item .txt .subline{display:block;font-size:11px;color:var(--faint);font-weight:400;margin-top:1px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .dot{width:8px;height:8px;border-radius:50%;flex:none;background:#c8ced8}
+  .dot.todo{background:#c8ced8}.dot.doing{background:var(--amber)}.dot.done{background:var(--green)}
+  
+  .tag{font-size:10px;padding:1px 5px;border-radius:6px;border:1px solid var(--border2);color:var(--dim);background:#fff;flex:none;white-space:nowrap}
+  .tag.combo{border-color:var(--amber-border);background:var(--amber-bg);color:var(--amber)}
+  .tag.lock{border-color:#f1c7c3;background:#fff1f0;color:var(--red)}
+  .group{display:flex;align-items:center;gap:6px;flex:1;min-width:0}
+  .deps-center{display:flex;flex-direction:column;gap:0}
+  .card{border:1px solid var(--border);border-radius:12px;padding:10px 14px;margin-bottom:12px;background:#fff}
+  .card h3{font-size:12px;font-weight:600;margin-bottom:8px;color:var(--text)}
+  .kv{display:flex;gap:8px;align-items:baseline;font-size:12.5px}
+  .kv .dim{color:var(--faint)}
+  .node{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:10px;padding:7px 10px;cursor:pointer;background:#fff;margin-bottom:4px;text-align:left;font:inherit;width:100%;color:var(--text)}
+  .node:hover{background:var(--hover)}
+  .node.on{border-color:var(--primary);box-shadow:0 0 0 1px var(--primary) inset;background:var(--primary-bg)}
+  .node .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+  .node .meta{font-size:11px;color:var(--faint);flex:none}
+  .node .belongs{font-size:11px;color:var(--faint);font-weight:400;margin-left:4px}
+  .node-wrap{margin-bottom:6px}
+  .arrow{display:flex;align-items:center;gap:10px;color:var(--faint);margin:2px 0 8px 4px;font-size:12px}
+  .arrow .line{flex:1;height:1px;background:var(--border2)}
+  .arrow .glyph{font-size:16px;line-height:1}
+  .group-label{font-size:12px;font-weight:600;color:var(--dim);margin:10px 0 6px;display:flex;align-items:center;gap:6px}
+  .empty{border:1px dashed var(--border2);border-radius:10px;padding:16px;text-align:center;color:var(--faint);font-size:12px}
+  .empty button{margin-top:8px}
+  .btn{border:1px solid var(--border2);background:#fff;border-radius:8px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer;color:var(--text)}
+  .btn.primary{background:var(--primary);border-color:var(--primary);color:#fff}
+  .btn.ghost{border-color:transparent;background:transparent;color:var(--dim)}
+  .btn:hover{background:var(--hover)}
+  .wave-item{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:8px;padding:6px 10px;margin-bottom:4px;cursor:pointer;background:#fff;font:inherit;width:100%;text-align:left;color:var(--text);font-size:12.5px}
+  .wave-item:hover{background:var(--hover)}
+  .tree{border:1px solid var(--border);border-radius:14px;padding:6px;background:#fff;height:100%;overflow:auto}
+  .trow{display:flex;align-items:center;gap:8px;height:34px;padding:0 8px;border-radius:8px;cursor:pointer}
+  .trow:hover{background:var(--hover)}
+  .trow.depth1{padding-left:30px}.trow.depth2{padding-left:48px}
+  .trow .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .trow .meter{width:56px;height:4px;border-radius:2px;background:#eef0f3;overflow:hidden;flex:none}
+  .trow .meter i{display:block;height:100%;background:var(--primary)}
+  .trow .num{font-size:11px;color:var(--faint);flex:none;width:30px;text-align:right}
+  .today-row{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin-bottom:6px;background:#fff}
+  .today-row .idx{width:20px;height:20px;border-radius:50%;border:1px solid var(--border2);display:grid;place-items:center;font-size:11px;color:var(--dim);flex:none}
+  .today-row .body{flex:1;min-width:0}
+  .today-row .t{font-weight:500;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+  .today-row .p{font-size:11px;color:var(--faint);margin-top:2px}
+  .drawer{border:1px solid var(--border);border-radius:14px;padding:14px 16px;background:#fff;height:100%;overflow:auto}
+  .drawer .crumb{font-size:11px;color:var(--faint);margin-bottom:8px}
+  .drawer h2{font-size:17px;margin-bottom:8px}
+  .drawer .meta{display:flex;gap:8px;align-items:center;margin-bottom:10px;color:var(--dim);font-size:12px;flex-wrap:wrap}
+  .hr{height:1px;background:var(--border);margin:12px 0}
+  .detail h3{font-size:12px;font-weight:600;color:var(--dim);margin:12px 0 6px}
+  .hint{padding:6px 10px;border-radius:8px;background:var(--panel);color:var(--dim);font-size:11.5px;margin-bottom:10px}
+  .blocked-note{display:inline-flex;align-items:center;gap:4px;color:var(--red);font-size:11.5px}
+  .pill{display:inline-flex;gap:4px;align-items:center;padding:1px 8px;border-radius:10px;background:var(--panel2);color:var(--dim);font-size:11px}
+  .split{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+  .hidden{display:none!important}
+  .flow{display:flex;flex-direction:column;align-items:stretch}
+  .flow .node{margin-bottom:0}
+  .flow .gap{height:6px}
+  .toggle{display:inline-flex;gap:6px;align-items:center;font-size:12px;color:var(--dim);margin-left:auto}
+  @media (max-width:1200px){.deps-layout{grid-template-columns:minmax(0,1fr)}}
+</style>
+</head>
+<body>
+<div class="banner">原型 · 假数据 · 刷新复原 · 修订：左侧不再单列「等上游」分组；容器进「今天」不混进可推进；依赖只是软提示；去掉「下一步」卡片</div>
+<div class="topbar">
+  <h1>主线</h1>
+  <div class="tabs" id="tabs">
+    <button data-view="deps" class="on">依赖</button>
+    <button data-view="today">今日</button>
+    <button data-view="tree">结构树</button>
+    <button data-view="drawer">任务抽屉</button>
+  </div>
+  <span class="views">原型视图：点上面的页签切换</span>
+</div>
+
+<!-- 依赖视图 -->
+<div class="deps-layout" id="view-deps">
+  <div id="dep-left" class="col"></div>
+  <div id="dep-center" class="col"></div>
+  <div id="dep-right" class="col"></div>
+</div>
+<div id="view-today" class="main hidden"><div class="col" style="grid-column:1/3" id="today-list"></div><div class="col"><div class="card"><h3>说明</h3><div class="kv"><span class="dim">容器今天可以被排进来，但行上必须显示「N 个子任务 · M 个未完成」；有子任务的容器不进可推进的叶子。</span></div></div></div></div>
+<div id="view-tree" class="main hidden" style="grid-template-columns:1fr"><div class="col"><div class="tree" id="tree"></div></div></div>
+<div id="view-drawer" class="main hidden" style="grid-template-columns:1fr 420px"><div class="col"><div class="hint">这是任务抽屉单独预览。左边空着，右边抽屉里看容器标记与「属于」。</div></div><div class="col"><div class="drawer" id="drawer"></div></div></div>
+
+<script>
+/* 假数据：需求梳理是容器，下面 2 个直接子任务；另外再造根级叶子和依赖。 */
+const tasks = [
+  {id:'t1', title:'需求梳理', status:'doing', parentId:null, today:true},
+  {id:'t2', title:'用户调研', status:'done', parentId:'t1'},
+  {id:'t3', title:'竞品分析', status:'todo', parentId:'t1', depends:['t2']},
+  {id:'t4', title:'需求文档', status:'todo', parentId:'t1', depends:['t2','t3']},
+  {id:'t5', title:'开发', status:'todo', root:true, depends:['t4']},
+  {id:'t6', title:'写接口', status:'todo', parentId:'t5'},
+  {id:'t7', title:'补测试', status:'todo', parentId:'t5'},
+  {id:'t8', title:'上线公告', status:'todo', depends:['t3']},
+  {id:'t9', title:'架构设计', status:'todo', parentId:null},
+  {id:'t10', title:'调研报告', status:'todo', parentId:'t9'},
+  {id:'t11', title:'排查线上超时', status:'todo', root:true, today:true, depends:['t9']},
+  {id:'t12', title:'用户反馈整理', status:'todo', root:true},
+];
+const byId = Object.fromEntries(tasks.map(t=>[t.id,t]));
+const kidsOf = (id) => tasks.filter(t=>t.parentId===id);
+const isLeaf = (id) => kidsOf(id).length === 0;
+const counts = (id) => { const k = kidsOf(id); return {n:k.length, open:k.filter(x=>x.status!=='done'&&x.status!=='dropped').length}; };
+const isBlocked = (id) => (byId[id].depends||[]).some(d => byId[d] && byId[d].status !== 'done');
+const upstream = (id) => (byId[id].depends||[]).map(d=>byId[d]).filter(Boolean);
+const downstream = (id) => tasks.filter(t=>(t.depends||[]).includes(id));
+const STATUS = {todo:'未开始', doing:'进行中', done:'已完成'};
+const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+let pick = 't4';
+
+function pathOf(id){ const out=[]; let p=byId[id].parentId; const g=new Set([id]); while(p && !g.has(p)){ g.add(p); const t=byId[p]; if(!t) break; out.unshift(t.title); p=t.parentId; } return out; }
+function belongsText(id){ return dom(id).map(t=>t.title).join(' / '); }
+function dom(id){ const out=[]; let p=byId[id].parentId; const g=new Set([id]); while(p&&!g.has(p)){ g.add(p); const t=byId[p]; if(!t) break; out.unshift(t); p=t.parentId; } return out; }
+
+function baseTitle(t){
+  if (t.parentId) return `<span class="dot ${t.status}"></span><span class="txt"><span>${esc(t.title)}</span><span class="subline">属于：${esc(belongsText(t.id))}</span></span>`;
+  return `<span class="dot ${t.status}"></span><span class="txt"><span>${esc(t.title)}</span></span>`;
+}
+
+function depsLeft(){
+  const today = tasks.filter(t=>t.today && t.status!=='done');
+  const allOpen = tasks.filter(t=>t.status!=='done' && t.status!=='dropped');
+  const leaves = allOpen.filter(t=>isLeaf(t.id));
+  const todayIds = new Set(today.map(t=>t.id));
+  // 「可推进」就是所有未关闭、未暂停的叶子，今天已排的也在其中（带序号）；
+  // 被依赖卡住的不另设分组，留在原位，行上只给软提示。
+  const ordered = [...today, ...leaves.filter(t=>!todayIds.has(t.id))];
+  const item = (t, rank) => {
+    const c = counts(t.id);
+    const lock = isBlocked(t.id) ? `<span class="tag lock">🔒 等 ${esc(upstream(t.id).filter(d=>d.status!=='done').map(d=>d.title).join('、'))}</span>` : '';
+    const doneUp = (byId[t.id].depends||[]).filter(d=>byId[d] && byId[d].status==='done');
+    const extra = !lock && doneUp.length ? `<span class="tag" style="border-color:#bfe3cf;background:#f0faf4;color:var(--green)">上游已完成</span>` : '';
+    const combo = !isLeaf(t.id) ? `<span class="tag combo">${c.n} 子任务·${c.open} 未完成</span>` : '';
+    return `<button class="item ${t.id===pick?'on':''}" data-pick="${t.id}">
+      <span class="rank">${rank??''}</span>${baseTitle(t)}${combo}${lock}${extra}
+    </button>`;
+  };
+  let html = '';
+  html += `<div class="sec">可推进的 ${ordered.length} 件 · 今天已排的带序号</div>`;
+  html += ordered.map((t,i)=>{
+    const rank = todayIds.has(t.id) ? today.indexOf(t)+1 : null;
+    return item(t, rank);
+  }).join('') || `<div class="empty">没有可推进的叶子</div>`;
+  html += `<div class="sec">容器 · 不能开工，只作为分组参考</div>`;
+  html += allOpen.filter(t=>!isLeaf(t.id)).map(t=>item(t)).join('') || `<div class="empty">没有容器</div>`;
+  document.getElementById('dep-left').innerHTML = html;
+}
+
+function node(t, isCurrent){
+  const up = isCurrent ? '' : '';
+  const kind = isLeaf(t.id)
+    ? ''
+    : `<span class="tag combo">${counts(t.id).n} 子任务</span>`;
+  const lock = isBlocked(t.id) && !isCurrent ? `<span class="tag lock" title="被依赖阻塞，但只是软提示">🔒</span>` : '';
+  const belongs = t.parentId ? `<span class="belongs">属于：${esc(belongsText(t.id))}</span>` : '';
+  return `<div class="node-wrap"><button class="node ${isCurrent?'on':''}" data-pick="${t.id}">
+    <span class="dot ${t.status}"></span><span class="name">${esc(t.title)}</span>${belongs}${kind}${lock}
+    <span class="meta">${STATUS[t.status]}</span>
+  </button></div>`;
+}
+function depsCenter(){
+  const t = byId[pick]; if(!t) return;
+  const up = upstream(pick); const down = downstream(pick);
+  const blocked = up.some(d=>d.status!=='done');
+  const belongs = t.parentId ? `<div class="kv" style="margin-bottom:6px"><span class="dim">属于：</span><a href="#" data-pick="${t.parentId}">${esc(belongsText(t.id))}</a></div>` : '';
+  document.getElementById('dep-center').innerHTML = `
+    <div class="hint">只画横向依赖（depends）。父子关系不画进上游/下游；被阻塞只是软提示。</div>
+    <div class="group-label">上游 · 先做完这些（${up.length}）</div>
+    ${up.length ? up.map(d=>node(d)).join('') : `<div class="empty">没有上游：这件事现在就能开工。<br><button class="btn ghost">＋ 加上游</button></div>`}
+    <div class="arrow"><span class="glyph">↓</span><span class="line"></span></div>
+    <div class="group-label">当前 ${blocked ? '<span class="blocked-note">● 等上游（软提示）</span>' : ''}</div>
+    ${belongs}
+    ${node(t, true)}
+    ${down.length ? `<div class="arrow"><span class="glyph">↓</span><span class="line"></span></div><div class="group-label">下游 · 做完这件事再说（${down.length}）</div>${down.map(d=>node(d)).join('')}` : ''}
+  `;
+}
+function depsRight(){
+  const todayIds = new Set(tasks.filter(t=>t.today).map(t=>t.id));
+  const wave = tasks.filter(t=>t.status!=='done' && isLeaf(t.id) && !isBlocked(t.id) && !todayIds.has(t.id));
+  document.getElementById('dep-right').innerHTML = `
+    <div class="card">
+      <h3>下一波 · ${wave.length} 件叶子</h3>
+      <div class="kv" style="margin-bottom:8px"><span class="dim">不卡在任何人后面，今天还没排。</span></div>
+      ${wave.map(t=>`<button class="wave-item" data-pick="${t.id}"><span class="dot ${t.status}"></span>${esc(t.title)}${t.parentId?`<span style="color:var(--faint);font-size:11px">属于：${esc(belongsText(t.id))}</span>`:''}</button>`).join('') || '<div class="empty">没有</div>'}
+      <div class="split"><button class="btn primary">把这一波加进今天</button></div>
+    </div>
+    <div class="card">
+      <h3>相关</h3>
+      <div class="kv"><span class="dim">没有相关任务</span></div>
+    </div>
+    <div class="card">
+      <h3>这条链上的执行者</h3>
+      <div class="kv"><span class="dim">这条链上还没有执行者</span></div>
+    </div>
+  `;
+}
+
+function renderDeps(){ depsLeft(); depsCenter(); depsRight(); }
+
+function renderToday(){
+  const today = tasks.filter(t=>t.today);
+  const row = (t,i)=>{
+    const c = counts(t.id);
+    const combo = !isLeaf(t.id) ? `<span class="tag combo">${c.n} 子任务·${c.open} 未完成</span>` : '';
+    const lock = isBlocked(t.id) ? `<span class="tag lock">🔒 等 ${esc(upstream(t.id).filter(d=>d.status!=='done').map(d=>d.title).join('、'))}</span>` : '';
+    const path = t.parentId ? `<div class="p">${esc(belongsText(t.id))} / ${esc(t.title)}</div>` : '';
+    return `<div class="today-row">
+      <span class="idx">${i+1}</span>
+      <div class="body">
+        <div class="t"><span class="dot ${t.status}"></span>${esc(t.title)}${combo}${lock}</div>
+        ${path}
+      </div>
+      <button class="btn ghost">移出</button>
+    </div>`;
+  };
+  document.getElementById('today-list').innerHTML = `
+    <div class="sec">今天</div>
+    ${today.map(row).join('')}
+    <div class="card" style="margin-top:12px"><h3>今日的候选（示意）</h3>
+      <div class="kv"><span class="dim">候选里不会出现容器；想排容器，从「结构树」或抽屉里手动「加入今天」。</span></div>
+    </div>
+  `;
+}
+
+function renderTree(){
+  const rows = [];
+  const walk = (t, depth) => {
+    rows.push({t, depth, c: counts(t.id)});
+    kidsOf(t.id).forEach(k=>walk(k, depth+1));
+  };
+  tasks.filter(t=>!t.parentId).forEach(r=>walk(r,0));
+  document.getElementById('tree').innerHTML = rows.map(({t,depth,c})=>{
+    const meter = isLeaf(t.id) ? '' : `<span class="meter"><i style="width:${c.n?Math.round((c.n-c.open)/c.n*100):0}%"></i></span><span class="num">${c.n-c.open}/${c.n}</span>`;
+    return `<div class="trow depth${depth}" data-pick="${t.id}">
+      <span class="dot ${t.status}"></span><span class="name">${esc(t.title)}</span>
+      ${!isLeaf(t.id)?`<span class="tag combo">${c.n} 子任务·${c.open} 未完成</span>`:''}
+      ${meter}
+    </div>`;
+  }).join('');
+}
+
+function renderDrawer(){
+  const t = byId[pick];
+  const c = counts(t.id);
+  const combo = !isLeaf(t.id) ? `<span class="tag combo" style="display:inline-flex">${c.n} 子任务·${c.open} 未完成</span>` : '';
+  const up = upstream(t.id);
+  document.getElementById('drawer').innerHTML = `
+    <div class="crumb">${esc(belongsText(t.id)) || '根任务'}</div>
+    <h2>${esc(t.title)}</h2>
+    <div class="meta"><span class="dot ${t.status}"></span>${STATUS[t.status]} ${combo}
+      ${isBlocked(t.id)?`<span class="tag lock">🔒 等 ${esc(up.filter(d=>d.status!=='done').map(d=>d.title).join('、'))}</span>`:''}
+    </div>
+    ${!isLeaf(t.id)?`<div class="hint">容器：有 ${c.n} 个直接子任务，${c.open} 个未完成。它自己不是叶子，可推进的叶子列表只列出叶子。</div>`:''}
+    <div class="split">
+      <button class="btn">▶ 开始做</button><button class="btn">完成</button><button class="btn ghost">关闭</button>
+    </div>
+    <div class="hr"></div>
+    <h3>这件事</h3>
+    <div class="kv"><span class="dim">标题</span><span>${esc(t.title)}</span></div>
+    <div class="kv" style="margin-top:6px"><span class="dim">目标</span><span style="color:var(--faint)">点开写一句目标</span></div>
+    <div class="hr"></div>
+    <h3>上游（等它，软提示）</h3>
+    ${up.length ? up.map(d=>`<div class="kv">${node(d)}</div>`).join('') : `<div class="kv"><span class="dim">没有上游</span></div>`}
+    <div class="hr"></div>
+    <h3>子任务（${c.n}）</h3>
+    ${kidsOf(t.id).map(k=>`<div class="kv"><span class="dot ${k.status}"></span><span>${esc(k.title)}</span><span class="dim">${STATUS[k.status]}</span></div>`).join('') || '<span class="dim">没有子任务</span>'}
+    <div class="hr"></div>
+    <h3>放在哪</h3>
+    <div class="split"><button class="btn primary">${t.today?'已在今天':'加入今天'}</button>${!isLeaf(t.id)?'<button class="btn ghost">容器可加入今天，会标出子任务数</button>':''}</div>
+  `;
+}
+
+function setView(v){
+  ['deps','today','tree','drawer'].forEach(k=>document.getElementById('view-'+k).classList.toggle('hidden', k!==v));
+  document.querySelectorAll('#tabs button').forEach(b=>b.classList.toggle('on', b.dataset.view===v));
+}
+document.getElementById('tabs').addEventListener('click', e=>{
+  const b = e.target.closest('button'); if(!b) return; setView(b.dataset.view);
+});
+document.addEventListener('click', e=>{
+  const p = e.target.closest('[data-pick]'); if(!p) return;
+  e.preventDefault();
+  pick = p.dataset.pick;
+  renderDeps(); renderTree(); renderDrawer();
+});
+renderDeps(); renderToday(); renderTree();
+pick = 't4'; renderDeps(); renderTree(); renderDrawer();
+setView('deps');
+</script>
+</body>
+</html>
