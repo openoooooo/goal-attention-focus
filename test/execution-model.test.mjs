@@ -1,5 +1,6 @@
 // 执行模型 v3 (docs/EXECUTION-MODEL.md): slots / queue_rows, carry, today's
-// order, ✓, 下一步, scheduling, blocked rows, and the drop-the-database rule.
+// order, ✓, legacy next rows (read-only), scheduling, blocked rows, and the
+// drop-the-database rule.
 //
 // Every test drives the FocusService and the GoalGraphService the way the routes
 // do, with a movable "today" so the sweep can be replayed across days.
@@ -303,54 +304,65 @@ test('the ✓ flips pushed only; it never touches the task status and can be und
   assert.equal(service.eventsOf(a.id).filter((event) => event.kind === 'status').length, 0);
 });
 
-// -- §6 next ------------------------------------------------------------------------
+// -- §6 legacy next rows (read-only; the UI is gone) --------------------------------
 
-test('next is a queue of its own; a closed task cannot enter it', async () => {
+/** Seed one legacy `next` queue row directly into the stored table. */
+const legacyNext = (focus, taskId, order = 1) => focus.queueRows.put(
+  `next:${taskId}`,
+  { id: `next:${taskId}`, queue: 'next', taskId, order, createdAt: now() },
+);
+
+test('the next queue has no write API and stays stored read-only', async () => {
   const { focus, service, task } = await make();
   const a = await task('a');
   const b = await task('b');
-  await focus.addNext({ taskId: a.id });
-  await focus.addNext({ taskId: b.id });
-  assert.deepEqual((await focus.next()).map((row) => [row.task.title, row.order]), [['a', 1], ['b', 1]]);
-  await focus.moveNext(a.id, { position: 2 });
+  await legacyNext(focus, a.id, 1);
+  await legacyNext(focus, b.id, 2);
+  for (const name of ['addNext', 'removeNext', 'moveNext', 'scheduleNext']) {
+    assert.equal(typeof focus[name], 'undefined', `${name} is gone`);
+  }
+  // Read-only compatibility: existing rows are still listed, in order.
   assert.deepEqual((await focus.next()).map((row) => [row.task.title, row.order]), [['b', 2], ['a', 1]]);
-  await assert.rejects(focus.addNext({ taskId: a.id }), { code: 'duplicate' });
+  // Normal today operations leave the legacy queue and its rows untouched.
+  await focus.add({ taskId: a.id });
+  await focus.move(a.id, { position: 1 });
+  await focus.remove(a.id);
+  await focus.add({ taskId: b.id, date: '2026-12-02' });
+  assert.deepEqual((await focus.next()).map((row) => [row.task.title, row.order]), [['b', 2], ['a', 1]]);
+  assert.ok(focus.queueRows.get(`next:${a.id}`), 'legacy row a stays');
+  assert.ok(focus.queueRows.get(`next:${b.id}`), 'legacy row b stays');
+  // A closed task's legacy row stays stored, hidden from the live list.
   await service.updateTask(b.id, { status: 'dropped' });
-  const c = await task('c');
-  await service.updateTask(c.id, { status: 'done' });
-  await assert.rejects(focus.addNext({ taskId: c.id }), { code: 'terminal' });
-  // A closed task keeps its row (nothing is moved behind the user's back); it is
-  // not offered as next work and cannot be scheduled any more.
-  assert.ok(focus.queueRows.get(`next:${b.id}`), 'the row is still there');
-  assert.deepEqual((await focus.next()).map((row) => row.task.title), ['a'], 'only live work is listed');
-  await assert.rejects(focus.scheduleNext(b.id, { date: '2026-12-02' }), { code: 'terminal' });
-  assert.equal((await focus.removeNext(a.id)).removed, true);
-  assert.equal((await focus.next()).length, 0);
+  assert.deepEqual((await focus.next()).map((row) => row.task.title), ['a']);
+  assert.ok(focus.queueRows.get(`next:${b.id}`), 'closed legacy row stays stored');
+  // Deleting a task still cleans up its own rows (existing cascade).
+  await service.deleteTask(a.id);
+  assert.equal(focus.queueRows.get(`next:${a.id}`), undefined);
 });
 
-test('giving a next row a date moves that very row into the day (no copy)', async () => {
+test('legacy next rows stay readable with plannedOn and are never moved on read', async () => {
   const { focus, task } = await make();
   const a = await task('a');
-  const b = await task('b');
-  await focus.addNext({ taskId: b.id });
-  await focus.addNext({ taskId: a.id });
-  await focus.moveNext(a.id, { position: 1 });
-  const before = focus.queueRows.get(`next:${a.id}`);
-  const result = await focus.scheduleNext(a.id, { date: '2026-12-02', intent: '把它做完' });
-  assert.equal(focus.queueRows.get(`next:${a.id}`), undefined, 'not both in next and on a day');
-  const after = focus.queueRows.get(`2026-12-02:${a.id}`);
-  assert.ok(after, `the row lives on, under the day (keys: ${[...focus.queueRows.keys()].join(', ')})`);
-  assert.equal(after.order, before.order, 'its position is kept');
-  assert.equal(after.createdAt, before.createdAt);
-  assert.deepEqual(slotLines(focus, a.id), ['2026-12-02:plan:-']);
-  assert.equal(focus.slotOf(a.id, '2026-12-02').intent, '把它做完');
-  assert.equal(result.queue, `2026-12-02:${a.id}`);
-  assert.deepEqual((await focus.next()).map((row) => row.task.title), ['b']);
-  assert.deepEqual(titles(focus.dayList('2026-12-02')), ['a']);
-  // Scheduling the same task again for that day is a duplicate, not a second slot.
-  await focus.addNext({ taskId: a.id });
-  await assert.rejects(focus.scheduleNext(a.id, { date: '2026-12-02' }), { code: 'duplicate' });
-  assert.equal((await focus.next()).find((row) => row.taskId === a.id).plannedOn, '2026-12-02');
+  await legacyNext(focus, a.id);
+  await focus.add({ taskId: a.id, date: '2026-12-02' });
+  const [row] = await focus.next();
+  assert.equal(row.task.title, 'a');
+  assert.equal(row.plannedOn, '2026-12-02');
+  assert.equal(focus.queueRows.get(`next:${a.id}`).queue, 'next', 'reading does not move or delete the legacy row');
+});
+
+test('the today UI no longer renders or calls the next queue', async () => {
+  const fs = await import('node:fs');
+  const { fileURLToPath } = await import('node:url');
+  const source = fs.readFileSync(fileURLToPath(new URL('../client.js', import.meta.url)), 'utf8');
+  for (const token of [
+    'NextPanel', 'gg-next', 'gg-cand-next', 'drawer-add-next', 'nextRows', 'nextOpen',
+    'onToggleNext', 'onNextAdd', 'onNextRemove', 'onNextMove', 'onScheduleNext',
+    'onAddCandidateToNext', 'next-schedule', 'next-remove', 'next-toggle', '/next',
+    '下一步是预备层', '今天空了就往下看下一步', '从下一步拿掉', '已在下一步', '放进下一步（',
+  ]) {
+    assert.equal(source.includes(token), false, `client.js still contains ${token}`);
+  }
 });
 
 // -- §9 blocked ---------------------------------------------------------------------
@@ -373,15 +385,15 @@ test('a blocked today row keeps its place and shows up in the blocked tail', asy
 
 // -- closing / deleting -------------------------------------------------------------
 
-test('closing a task clears today but keeps the plan: later days and the next row', async () => {
+test('closing a task clears today but keeps the plan and any legacy next row', async () => {
   const { focus, service, task } = await make();
   const a = await task('A');
   await focus.add({ taskId: a.id });
   await focus.add({ taskId: a.id, date: '2026-12-03' });
-  await focus.addNext({ taskId: a.id });
+  await legacyNext(focus, a.id);
   await service.updateTask(a.id, { status: 'done' });
   assert.equal(focus.slotOf(a.id, '2026-12-01'), undefined);
-  assert.ok(focus.queueRows.get(`next:${a.id}`), 'the next row stays (it is not next work any more)');
+  assert.ok(focus.queueRows.get(`next:${a.id}`), 'the legacy next row stays stored');
   assert.deepEqual(await focus.next(), []);
   assert.ok(focus.queueRows.get(`2026-12-03:${a.id}`), 'the plan stays on the day');
   assert.deepEqual(titles(focus.dayList('2026-12-03')), ['A']);
@@ -393,7 +405,7 @@ test('deleting a task takes every slot and queue row with it', async () => {
   const a = await task('A');
   await focus.add({ taskId: a.id });
   await focus.add({ taskId: a.id, date: '2026-12-02' });
-  await focus.addNext({ taskId: a.id });
+  await legacyNext(focus, a.id);
   await service.deleteTask(a.id);
   assert.deepEqual(focus.slotRecords().filter((slot) => slot.taskId === a.id), []);
   assert.deepEqual(focus.queueRowRecords().filter((row) => row.taskId === a.id), []);
@@ -463,7 +475,7 @@ test('health reports slots, queue rows, next size and the watermark', async () =
   const { service, focus, task, reopen } = await make();
   const a = await task('A');
   await focus.add({ taskId: a.id });
-  await focus.addNext({ taskId: a.id });
+  await legacyNext(focus, a.id);
   reopen('2026-12-02');
   await service.attachFocus(service.focusService, { scan: false });
   await service.focusService.scan();

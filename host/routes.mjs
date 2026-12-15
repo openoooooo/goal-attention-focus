@@ -192,9 +192,12 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
     if (parts.length === 3 && action === 'settle' && method === 'POST') return { data: await service.settleTask(id, body) };
   }
 
-  // -- execution model (docs/EXECUTION-MODEL.md §12): today / next ------------
+  // -- execution model (docs/EXECUTION-MODEL.md §12): today / legacy next ------
   // Both lists are projections (§2.4): GET /today sweeps unfinished earlier days
   // into today first (once per calendar day), then assembles today's order.
+  // `next` / `blocked` stay in the response and GET /next stays readable for
+  // existing stored `next` rows; the UI ignores them, and no write route for
+  // `next` remains.
   if (head === 'today') {
     const focus = required(extras.focus, '今日服务');
     if (parts.length === 1 && method === 'GET') {
@@ -218,11 +221,8 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
 
   if (head === 'next') {
     const focus = required(extras.focus, '下一步服务');
+    // Read-only compatibility: legacy next rows stay readable, never mutated.
     if (parts.length === 1 && method === 'GET') return { data: await focus.next() };
-    if (parts.length === 1 && method === 'POST') return { data: await focus.addNext(body) };
-    if (parts.length === 2 && method === 'DELETE') return { data: await focus.removeNext(id) };
-    if (parts.length === 3 && action === 'schedule' && method === 'POST') return { data: await focus.scheduleNext(id, body) };
-    if (parts.length === 3 && action === 'move' && method === 'POST') return { data: await focus.moveNext(id, body) };
   }
 
   if (head === 'sessionbar' && parts.length === 1 && method === 'GET') {

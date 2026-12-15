@@ -97,14 +97,12 @@ export async function seedGraph(page, stamp) {
 export async function clearDay(page, { keep } = {}) {
   // Seeded tasks are titled `<name> <stamp>`: with `keep`, only this run's rows go.
   const titleOf = (row) => !keep || Object.values(keep.task).some((task) => task.title === (row.task?.title ?? ''));
-  // One pass over every list that can hold a row: today, the next 3 days, 下一步.
+  // One pass over every list that can hold a row: today and the next 3 days.
   for (const offset of [0, 1, 2, 3]) {
     const day = dayFromToday(offset);
     const list = (await api(page, `/today?date=${day}`)).body.data;
     for (const row of Array.isArray(list) ? list : []) if (titleOf(row)) await api(page, `/today/${row.taskId}?date=${day}`, 'DELETE');
   }
-  const next = (await api(page, '/next')).body.data;
-  for (const row of Array.isArray(next) ? next : []) if (titleOf(row)) await api(page, `/next/${row.taskId}`, 'DELETE');
 }
 
 /**
