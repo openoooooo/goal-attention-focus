@@ -155,6 +155,12 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
 
   if (head === 'sessions') {
     if (!executors) throw new ApiError('unavailable', '会话服务不可用');
+    // Titles are a separate, bounded background read: the picker paints its
+    // metadata rows first (issue #21) and fills titles in small capped batches.
+    if (parts.length === 2 && action === undefined && id === 'titles' && method === 'GET') {
+      const ids = (url.searchParams.get('ids') ?? '').split(',').map((value) => value.trim()).filter(Boolean);
+      return { data: await executors.titles(ids) };
+    }
     if (parts.length === 1 && method === 'GET') {
       // `?workspaceId=` is a server-side narrowing; the page also filters, so a
       // stale id can never empty the list by accident.

@@ -158,17 +158,19 @@ export function apply(ctx, config) {
       service.metaTable = () => days.table('meta');
       /**
        * Titles for a batch of sessions, folded with the reader's bounded work.
+       * The signal carries the caller's deadline into the observation.
        * @param {string[]} sessionIds - DSH session ids.
+       * @param {AbortSignal} [signal] - deadline/cancellation for the read.
        * @returns {Promise<Map<string, string>>} id → title (absent when none).
        */
-      const titlesFor = (sessionIds) => titlesOf(sessionIds);
+      const titlesFor = (sessionIds, signal) => titlesOf(sessionIds, signal);
       // Late-bound closures: these services activate after this effect, so
       // capturing the current bindings would freeze the empty defaults.
       const executors = new ExecutorService(service, {
         listSessions: () => listSessions(),
         listLiveSessions: () => listLiveSessions(),
         listWorkspaces: () => listWorkspaces(),
-        titlesFor: (sessionIds) => titlesFor(sessionIds),
+        titlesFor: (sessionIds, signal) => titlesFor(sessionIds, signal),
       });
       const localDay = () => {
         const now = new Date();
