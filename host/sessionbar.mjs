@@ -73,11 +73,18 @@ export class SessionBar {
     // Annotate only when a mount is a session; a failed read leaves
     // `liveRunning`/`liveExists` null so grouping can fall back to the stored
     // state. These fields are derived per request, never persisted.
+    // Auto labels follow the current session title at read time (stored rows
+    // are never rewritten by a poll). Manual labels, orphaned sessions and
+    // failed/empty title reads keep the stored label.
+    const displayLabels = await this.executors.displayLabels(rows, live);
     for (const row of rows) {
       const isSession = typeof row.sessionId === 'string' && row.sessionId !== '';
       const liveRow = isSession ? live?.get(row.sessionId) : undefined;
       row.liveRunning = isSession ? (live === null ? null : liveRow?.running === true) : null;
       row.liveExists = isSession ? (live === null ? null : liveRow !== undefined) : null;
+      const label = displayLabels.get(row.id) ?? row.label;
+      row.label = label;
+      row.displayLabel = label;
     }
     // A receipt is a reason to look at the bar even when nothing is mounted on
     // the task (a receipt can be written by the human, by a tool, or after the

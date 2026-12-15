@@ -1817,9 +1817,18 @@ window.__ModuleLoader__.load({
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2)' }, 'data-testid': 'gg-timeline' },
           h('h3', { style: { margin: '0 0 6px', fontSize: 12, fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' } }, '时间线'),
           events.length === 0 ? h('div', { className: 'gg-dim' }, '还没有记录')
-            : h('ul', { className: 'gg-timeline' }, events.slice(0, 20).map((event) => h('li', { key: event.id },
-              h('time', null, `${event.day.slice(5)} ${fmtClock(event.at ?? event.day)}`),
-              h('span', { style: { whiteSpace: 'pre-wrap' } }, `${EVENT_LABEL[event.kind] ?? event.kind}${event.text ? ` · ${event.text}` : ''}`))))),
+            : h('ul', { className: 'gg-timeline' }, events.slice(0, 20).map((event) => {
+              // Stored attach text stays the historical fact; the timeline names
+              // the executor with its latest display label while it still exists.
+              let text = event.displayText ?? event.text;
+              if (event.kind === 'attach' && event.refId) {
+                const mount = executors.find((row) => row.id === event.refId);
+                if (mount?.label) text = `添加「${mount.label}」`;
+              }
+              return h('li', { key: event.id },
+                h('time', null, `${event.day.slice(5)} ${fmtClock(event.at ?? event.day)}`),
+                h('span', { style: { whiteSpace: 'pre-wrap' } }, `${EVENT_LABEL[event.kind] ?? event.kind}${text ? ` · ${text}` : ''}`));
+            }))),
       );
     }
 
@@ -1938,7 +1947,7 @@ window.__ModuleLoader__.load({
               },
               h('span', { className: `gg-dot ${groupDot(group)}` }),
               h('div', { className: 'gg-sm' },
-                h('div', { className: 'gg-l' }, row.label || row.sessionId),
+                h('div', { className: 'gg-l' }, row.displayLabel || row.label || row.sessionId),
                 h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
               h('button', {
                 type: 'button', className: `gg-btn tiny ${action === 'answer' ? 'primary' : 'ghost'}`,
@@ -2628,6 +2637,30 @@ window.__ModuleLoader__.load({
       const selectedTask = inventory.find((task) => task.id === selected) ?? null;
       const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
       const execGroups = React.useMemo(() => execGroupsOf(bar), [bar]); // executor id → bar group
+      /**
+       * Executors with the session bar's latest derived names. The bar is polled
+       * every few seconds while the board is not, so a session renamed in DSH
+       * updates the bar, today chip, drawer and dependency chain together without
+       * reloading the graph (or rewriting the stored executor row).
+       */
+      const displayExecutors = React.useMemo(() => {
+        if (!executors.length) return executors;
+        const liveLabels = new Map();
+        for (const group of ['waiting', 'running', 'idle']) {
+          for (const row of bar?.groups?.[group] ?? []) {
+            if (!row?.sessionId || !row.id) continue;
+            const name = row.displayLabel || row.label;
+            if (name) liveLabels.set(row.id, name);
+          }
+        }
+        if (!liveLabels.size) return executors;
+        return executors.map((executor) => {
+          if (executor.kind === 'human' || !executor.sessionId) return executor;
+          const live = liveLabels.get(executor.id);
+          if (!live || live === executor.label) return executor;
+          return { ...executor, label: live, displayLabel: live };
+        });
+      }, [executors, bar]);
       const candidates = candidatesOf(inventory, links, { rows: todayRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       /** Task the session picker list was loaded for (null: none yet). */
@@ -3103,7 +3136,11 @@ window.__ModuleLoader__.load({
           return (stateRef.current.barRows ?? []).map((row) => {
             if (!row.sessionId) return '-';
             const present = ids ? ids.includes(row.sessionId) : Boolean(list.byId[row.sessionId]);
-            return `${row.sessionId}:${present ? (list.byId[row.sessionId]?.running === true ? 1 : 0) : 'x'}`;
+            const summary = present ? list.byId[row.sessionId] : null;
+            // A rename changes the row's title: reload the bar for the new name,
+            // while unrelated metadata still does not trigger a read.
+            const title = summary?.title || summary?.displayTitle || '';
+            return `${row.sessionId}:${present ? (summary?.running === true ? 1 : 0) : 'x'}:${title}`;
           }).join('|');
         };
         let lastSignature = '';
@@ -3810,7 +3847,7 @@ return h('div', { className: 'gg-page' },
                 view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
-                rows: todayRows, tasks: inventory, links, executors, execGroups, candidates, selected,
+                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups, candidates, selected,
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
                 onOpen: openTask,
@@ -3853,7 +3890,7 @@ return h('div', { className: 'gg-page' },
                         h(Btn, { icon: 'plus', variant: 'primary', onClick: (event) => void createGraph(event), disabled: busy || !newGraph.trim() }, '建图')))
                     : h('div', { className: 'gg-empty compact' }, h('span', { className: 'gg-dim' }, '正在读取图列表…')))
                   : h(TreeView, {
-                    graph, tasks, links, executors, selected,
+                    graph, tasks, links, executors: displayExecutors, selected,
                     onSelect: (task) => void openTask(task.id),
                     // The row's ↑↓ and the flyout's move targets are the page's writes.
                     onMove: moveSibling,
@@ -3871,7 +3908,7 @@ return h('div', { className: 'gg-page' },
                     onAddRoot: () => openCreate(null),
                   })) : null,
               view === 'deps' ? h(DepsView, {
-                rows: todayRows, tasks: inventory, links, executors, execGroups,
+                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups,
                 pick: depPick, setPick: setDepPick, onOpen: openTask,
                 onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
                 onCreateTask: () => openCreate(null),
@@ -3913,7 +3950,7 @@ return h('div', { className: 'gg-page' },
               onWatching: openSessionBarAdd,
             }) : null,
             selectedTask ? h(TaskDrawer, {
-              graph, tasks: inventory, task: selectedTask, links, executors, execGroups,
+              graph, tasks: inventory, task: selectedTask, links, executors: displayExecutors, execGroups,
               events: detail.events ?? (events[selectedTask.id] ?? []),
               receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
               onClose: () => setSelected(null),
