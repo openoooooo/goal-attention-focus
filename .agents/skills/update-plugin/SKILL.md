@@ -31,12 +31,29 @@ git describe --tags               # v0.1.6
 
 ## 生效
 
-插件在 DSH 启动时加载，改完要重启加载它的实例才生效。重启会打断进行中的会话，
-所以时机由用户定，把命令给他就行：
+插件分两半加载，生效方式不同，先看这次 `pull` 改到了哪一半，再决定要不要重启。
+
+### 先判断改到了哪一半
+
+```bash
+cd ~/dsh_plugin/stable-goal-attention-focus
+git diff --name-only <旧tag>..<新tag> | grep -E '^(host/|index\.mjs|cordis\.patch\.yml$|package\.json$)'
+```
+
+| 改到的文件 | 这是哪一半 | 怎么生效 |
+|---|---|---|
+| 只有 `client.js`（以及 `locale/`、`icon.svg` 等静态资源） | 浏览器端 | **不用重启**。DSH 的 client-modules 监听 `client.js`，内容版本号（rev，按文件内容/大小/mtime 算）一变就给页面发新 bundle，页面刷新或热替换即拿到新代码 |
+| `host/*.mjs`、`index.mjs` | Host 端（DSH 的 Node 进程） | **要重启**。`apply(ctx)` 只在启动时跑一次，ESM import 后模块缓存；profile 的 HMR 只监听 `package.json` / `cordis.patch.yml`，不监听插件包里的 `.mjs` |
+| `cordis.patch.yml`、`package.json` | 插件清单 / 注入的 bundle 列表 | 要重启（或让 profile reload）才重新合成 |
+
+照旧可以重启（**但会打断进行中的会话**）：
 
 ```bash
 ps -eo pid,args | grep "[d]sh web"     # 用原来的 DSH_HOME 和全部参数重启
 ```
+
+给用户的话里说清楚：这次改了哪一半、要不要重启、哪些改动刷新页面就能看到、哪些必须重启；
+时机由用户定，命令发给他，不要自己重启。
 
 ## 回滚
 
