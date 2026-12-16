@@ -32,6 +32,21 @@ DSH_HOME=/home/zzz/dsh_env-gg dsh --profile goalgraph-test --no-open --port 8040
 不要 `kill` 当前实例，也不要改它的 `DSH_HOME`（你的环境里通常就有 `DSH_HOME`，启动新实例时
 要显式指定，别让它继承）。
 
+## 跑 `npm test` 前先去掉 `DSH_HOME`
+
+DSH 会话里的 shell 工具会注入 `DSH_HOME=<当前实例的 DSH_HOME>`。`test/execution-model.test.mjs`
+曾经（issue #30/#31 之前）在继承这个变量时调用 `reset-focus-store.mjs` 的 `main([])`，会**悄悄删掉
+`$DSH_HOME/storages/maingraph_{core,run,focus,days}.json`** 而测试仍然全绿——2026-12-16 的正式数据
+就是这样丢的。
+
+所以在本项目跑纯逻辑测试时一律用：
+
+```bash
+env -u DSH_HOME npm test
+```
+
+或者确保 `DSH_HOME` 指向一个临时目录。修复（#31）合入后这条仍保留：测试永远不该碰真实 profile 的存储。
+
 ## 证据截图：上传到 issue/PR 附件，不要提交到仓库
 
 UI 改动的 before/after 截图是**评审证据**，不是代码：不要放 `docs/evidence/`，也不要在分支里
