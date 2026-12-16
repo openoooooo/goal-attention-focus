@@ -463,6 +463,10 @@ window.__ModuleLoader__.load({
     .gg-exec-ico{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
     .gg-exec-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
     .gg-exec-sub{font-size:11px;color:var(--dsw-alias-label-tertiary)}
+    .gg-exec-rename{display:flex;flex-direction:column;gap:4px;width:100%}
+    .gg-exec-rename-input{height:26px;padding:0 8px;font-size:12px}
+    .gg-exec-rename-actions{display:flex;align-items:center;gap:4px;justify-content:flex-end}
+    .gg-exec-rename-actions .gg-exec-sub{margin-right:auto}
     /* ---- 今日 ----------------------------------------------------------- */
     .gg-today{display:flex;flex-direction:column;gap:10px}
     .gg-today>.gg-sec{margin:2px 2px 0;font-size:11px;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary)}
@@ -1681,11 +1685,94 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * One executor row in the task drawer, with an inline rename editor.
+     *
+     * The edited name is this mount's display name ("它在这件事上做什么"),
+     * never the DSH session title. Enter saves, Esc cancels, and an empty name
+     * cannot be saved (the host PATCH rejects it as well). A human row has no
+     * status/open action, matching its "name on the task" semantics.
+     */
+    function ExecutorRow({ executor, group, onOpenSession, onDetach, onRename }) {
+      const [draft, setDraft] = React.useState(null);
+      const [saving, setSaving] = React.useState(false);
+      const editing = draft !== null;
+      const human = executor.kind === 'human';
+      const trimmed = editing ? draft.trim() : '';
+      const canSave = trimmed !== '' && !saving;
+      const start = () => { setDraft(executor.label || executor.sessionId || ''); };
+      const cancel = () => { if (!saving) setDraft(null); };
+      const save = async () => {
+        if (!canSave) return;
+        setSaving(true);
+        try {
+          const ok = await onRename(executor, trimmed);
+          if (ok) setDraft(null);
+        } finally {
+          setSaving(false);
+        }
+      };
+      const name = executor.label || (human ? '人' : executor.sessionId || '未命名');
+      return h('div', {
+        className: 'gg-exec-row',
+        'data-testid': human ? 'gg-exec-row-human' : 'gg-exec-row-session',
+        'data-executor-id': executor.id,
+      },
+      h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, human ? '👤' : h(Icon, { name: 'message', small: true })),
+      h('div', { className: 'gg-exec-meta' },
+        editing
+          ? h('form', {
+            className: 'gg-exec-rename', 'data-testid': 'gg-exec-rename-form',
+            onSubmit: (event) => { event.preventDefault(); void save(); },
+          },
+          h('input', {
+            className: 'gg-input gg-exec-rename-input',
+            'data-testid': 'gg-exec-rename-input', 'aria-label': '执行者显示名',
+            placeholder: '它在这件事上做什么（显示名）', autoFocus: true,
+            value: draft, maxLength: 80, disabled: saving,
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown: (event) => {
+              if (event.key === 'Escape') { event.preventDefault(); cancel(); }
+              if (event.key === 'Enter') { event.preventDefault(); void save(); }
+            },
+          }),
+          h('div', { className: 'gg-exec-rename-actions' },
+            trimmed === ''
+              ? h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-rename-hint' }, '名字不能为空')
+              : null,
+            h('button', {
+              type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-rename-cancel',
+              disabled: saving, onClick: cancel,
+            }, '取消'),
+            h('button', {
+              type: 'submit', className: 'gg-btn tiny', 'data-testid': 'gg-exec-rename-save', disabled: !canSave,
+            }, '保存')))
+          : h(React.Fragment, null,
+            h('b', { className: 'gg-exec-label', title: executor.label }, name),
+            human
+              ? h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')
+              : h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group]))),
+      !human && executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
+      !editing
+        ? h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+          h('button', {
+            type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-rename',
+            title: '改它在这件事上做什么的显示名（不修改 DSH 会话标题）',
+            disabled: saving, onClick: start,
+          }, '改名'),
+          !human && executor.sessionId && !executor.orphaned
+            ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
+            : null,
+          h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除'))
+        : null);
+    }
+
+    /**
      * 右侧任务抽屉。It is an overlay: it sits next to 今日's session bar, so a
      * receipt can be judged without leaving the day's order (HANDOFF §3.6).
      */
     function TaskDrawer({
       graph, tasks, task, links, executors, execGroups, events, receiptEvents, onClose, onLog, onAddExecutor,
+      onRenameExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
     }) {
@@ -1790,26 +1877,10 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-card', 'data-testid': 'gg-executors' },
           h('h3', null, `执行者 ${mine.length}`),
           mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有执行者：可以加一个人，或交给一个会话')
-            : mine.map(({ executor, group }) => executor.kind === 'human'
-              // A human is only a name on the task: no status, no session, no 打开.
-              ? h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-human' },
-                h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, '👤'),
-                h('div', { className: 'gg-exec-meta' },
-                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || '人'),
-                  h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')),
-                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
-                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))
-              : h('div', { key: executor.id, className: 'gg-exec-row', 'data-testid': 'gg-exec-row-session' },
-                h('span', { className: 'gg-exec-ico' }, h(Icon, { name: 'message', small: true })),
-                h('div', { className: 'gg-exec-meta' },
-                  h('b', { className: 'gg-exec-label', title: executor.label }, executor.label || executor.sessionId || '未命名'),
-                  h('span', { className: 'gg-exec-sub', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group])),
-                executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
-                h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
-                  executor.sessionId && !executor.orphaned
-                    ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
-                    : null,
-                  h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除')))),
+            : mine.map(({ executor, group }) => h(ExecutorRow, {
+              key: executor.id, executor, group,
+              onOpenSession, onDetach, onRename: onRenameExecutor,
+            })),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 4, flexWrap: 'wrap' } },
             h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-add-executor',
               onClick: () => onAddExecutor(task) }, '＋ 添加执行者'))),
@@ -1817,9 +1888,18 @@ window.__ModuleLoader__.load({
         h('div', { style: { marginTop: 16, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l2)' }, 'data-testid': 'gg-timeline' },
           h('h3', { style: { margin: '0 0 6px', fontSize: 12, fontWeight: 500, color: 'var(--dsw-alias-label-secondary)' } }, '时间线'),
           events.length === 0 ? h('div', { className: 'gg-dim' }, '还没有记录')
-            : h('ul', { className: 'gg-timeline' }, events.slice(0, 20).map((event) => h('li', { key: event.id },
-              h('time', null, `${event.day.slice(5)} ${fmtClock(event.at ?? event.day)}`),
-              h('span', { style: { whiteSpace: 'pre-wrap' } }, `${EVENT_LABEL[event.kind] ?? event.kind}${event.text ? ` · ${event.text}` : ''}`))))),
+            : h('ul', { className: 'gg-timeline' }, events.slice(0, 20).map((event) => {
+              // Stored attach text stays the historical fact; the timeline names
+              // the executor with its latest display label while it still exists.
+              let text = event.displayText ?? event.text;
+              if (event.kind === 'attach' && event.refId) {
+                const mount = executors.find((row) => row.id === event.refId);
+                if (mount?.label) text = `添加「${mount.label}」`;
+              }
+              return h('li', { key: event.id },
+                h('time', null, `${event.day.slice(5)} ${fmtClock(event.at ?? event.day)}`),
+                h('span', { style: { whiteSpace: 'pre-wrap' } }, `${EVENT_LABEL[event.kind] ?? event.kind}${text ? ` · ${text}` : ''}`));
+            }))),
       );
     }
 
@@ -1938,7 +2018,7 @@ window.__ModuleLoader__.load({
               },
               h('span', { className: `gg-dot ${groupDot(group)}` }),
               h('div', { className: 'gg-sm' },
-                h('div', { className: 'gg-l' }, row.label || row.sessionId),
+                h('div', { className: 'gg-l' }, row.displayLabel || row.label || row.sessionId),
                 h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
               h('button', {
                 type: 'button', className: `gg-btn tiny ${action === 'answer' ? 'primary' : 'ghost'}`,
@@ -2628,6 +2708,30 @@ window.__ModuleLoader__.load({
       const selectedTask = inventory.find((task) => task.id === selected) ?? null;
       const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
       const execGroups = React.useMemo(() => execGroupsOf(bar), [bar]); // executor id → bar group
+      /**
+       * Executors with the session bar's latest derived names. The bar is polled
+       * every few seconds while the board is not, so a session renamed in DSH
+       * updates the bar, today chip, drawer and dependency chain together without
+       * reloading the graph (or rewriting the stored executor row).
+       */
+      const displayExecutors = React.useMemo(() => {
+        if (!executors.length) return executors;
+        const liveLabels = new Map();
+        for (const group of ['waiting', 'running', 'idle']) {
+          for (const row of bar?.groups?.[group] ?? []) {
+            if (!row?.sessionId || !row.id) continue;
+            const name = row.displayLabel || row.label;
+            if (name) liveLabels.set(row.id, name);
+          }
+        }
+        if (!liveLabels.size) return executors;
+        return executors.map((executor) => {
+          if (executor.kind === 'human' || !executor.sessionId) return executor;
+          const live = liveLabels.get(executor.id);
+          if (!live || live === executor.label) return executor;
+          return { ...executor, label: live, displayLabel: live };
+        });
+      }, [executors, bar]);
       const candidates = candidatesOf(inventory, links, { rows: todayRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       /** Task the session picker list was loaded for (null: none yet). */
@@ -3103,7 +3207,11 @@ window.__ModuleLoader__.load({
           return (stateRef.current.barRows ?? []).map((row) => {
             if (!row.sessionId) return '-';
             const present = ids ? ids.includes(row.sessionId) : Boolean(list.byId[row.sessionId]);
-            return `${row.sessionId}:${present ? (list.byId[row.sessionId]?.running === true ? 1 : 0) : 'x'}`;
+            const summary = present ? list.byId[row.sessionId] : null;
+            // A rename changes the row's title: reload the bar for the new name,
+            // while unrelated metadata still does not trigger a read.
+            const title = summary?.title || summary?.displayTitle || '';
+            return `${row.sessionId}:${present ? (summary?.running === true ? 1 : 0) : 'x'}:${title}`;
           }).join('|');
         };
         let lastSignature = '';
@@ -3387,6 +3495,35 @@ window.__ModuleLoader__.load({
         if (!entry) { setLogging(taskId); return; }
         await run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔');
         setLogging(null);
+      };
+
+      /**
+       * Rename one mount (session or human). An explicit edit pins `label` as
+       * manual in the host, so later session-title refreshes never overwrite it;
+       * a successful save refreshes the board, session bar and open task.
+       * @param {object} executor - the mount row.
+       * @param {string} label - the new display name.
+       * @returns {Promise<boolean>} whether the save succeeded.
+       */
+      const renameExecutor = async (executor, label) => {
+        const next = String(label ?? '').trim();
+        if (!next) {
+          setError('执行者名字不能为空');
+          return false;
+        }
+        setBusy(true);
+        try {
+          await call(`/executors/${executor.id}`, 'PATCH', { label: next });
+          await refresh();
+          setError(null);
+          setToast(`已改名为「${next}」`);
+          return true;
+        } catch (cause) {
+          setError(cause.message);
+          return false;
+        } finally {
+          setBusy(false);
+        }
       };
 
       /** Answer a waiting session from the bar (peek) without leaving 主线. */
@@ -3810,7 +3947,7 @@ return h('div', { className: 'gg-page' },
                 view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
-                rows: todayRows, tasks: inventory, links, executors, execGroups, candidates, selected,
+                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups, candidates, selected,
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
                 onOpen: openTask,
@@ -3853,7 +3990,7 @@ return h('div', { className: 'gg-page' },
                         h(Btn, { icon: 'plus', variant: 'primary', onClick: (event) => void createGraph(event), disabled: busy || !newGraph.trim() }, '建图')))
                     : h('div', { className: 'gg-empty compact' }, h('span', { className: 'gg-dim' }, '正在读取图列表…')))
                   : h(TreeView, {
-                    graph, tasks, links, executors, selected,
+                    graph, tasks, links, executors: displayExecutors, selected,
                     onSelect: (task) => void openTask(task.id),
                     // The row's ↑↓ and the flyout's move targets are the page's writes.
                     onMove: moveSibling,
@@ -3871,7 +4008,7 @@ return h('div', { className: 'gg-page' },
                     onAddRoot: () => openCreate(null),
                   })) : null,
               view === 'deps' ? h(DepsView, {
-                rows: todayRows, tasks: inventory, links, executors, execGroups,
+                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups,
                 pick: depPick, setPick: setDepPick, onOpen: openTask,
                 onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
                 onCreateTask: () => openCreate(null),
@@ -3913,12 +4050,13 @@ return h('div', { className: 'gg-page' },
               onWatching: openSessionBarAdd,
             }) : null,
             selectedTask ? h(TaskDrawer, {
-              graph, tasks: inventory, task: selectedTask, links, executors, execGroups,
+              graph, tasks: inventory, task: selectedTask, links, executors: displayExecutors, execGroups,
               events: detail.events ?? (events[selectedTask.id] ?? []),
               receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
               onClose: () => setSelected(null),
               onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
               onAddExecutor: (task) => openAddExecutor(task, { mode: 'existing' }),
+              onRenameExecutor: renameExecutor,
               onOpenSession: openSession,
               onDetach: (executor) => {
                 // Reload the picker after a session left this task, so reopening

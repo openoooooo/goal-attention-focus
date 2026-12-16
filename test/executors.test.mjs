@@ -25,13 +25,14 @@ function make(overrides = {}) {
   const service = new GoalGraphService({ ...domains, now: () => 1000 });
   const executors = new ExecutorService(service, {
     listSessions: overrides.listSessions ?? (async () => SESSIONS),
+    listLiveSessions: overrides.listLiveSessions,
     listWorkspaces: overrides.listWorkspaces ?? (() => WORKSPACES),
     titlesFor: overrides.titlesFor ?? (async (ids) => new Map(ids.filter((id) => TITLES.has(id)).map((id) => [id, TITLES.get(id)]))),
     titleBudgetMs: overrides.titleBudgetMs,
     titleReadChunk: overrides.titleReadChunk,
     titleCacheTtlMs: overrides.titleCacheTtlMs,
   });
-  return { service, executors };
+  return { service, executors, domains };
 }
 
 test('picker lists every session immediately, newest first, with workspace titles', async () => {
@@ -277,4 +278,188 @@ test('a failed title read leaves rows untitled instead of failing the request', 
   const { titles, pending } = await executors.titles(['a', 'b']);
   assert.deepEqual(titles, {});
   assert.deepEqual(pending, ['a', 'b']);
+});
+
+/** A mutable Host session list and title map for the live-label tests. */
+function liveHarness(initialTitle = '旧标题') {
+  const state = {
+    sessions: [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1', title: initialTitle }],
+    titles: new Map([['s1', initialTitle]]),
+    titleFails: false,
+  };
+  const { service, executors, domains } = make({
+    listSessions: async () => state.sessions,
+    listLiveSessions: async () => state.sessions,
+    titlesFor: async (ids) => {
+      if (state.titleFails) throw new Error('title corpus unavailable');
+      return new Map(ids.filter((id) => state.titles.has(id)).map((id) => [id, state.titles.get(id)]));
+    },
+  });
+  return { service, executors, domains, state };
+}
+
+test('an auto label follows a rename on later reads without rewriting the stored row', async () => {
+  const { service, executors, state } = liveHarness('头脑风暴');
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  assert.equal(mount.label, '头脑风暴');
+  assert.equal(mount.labelSource, 'title');
+  const stored = executors.ofTask(task.id)[0];
+
+  state.sessions = [{ ...state.sessions[0], title: '头脑风暴技能优化' }];
+  const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '头脑风暴技能优化');
+  assert.equal(decorated.displayLabel, '头脑风暴技能优化');
+  assert.equal(executors.ofTask(task.id)[0], stored, 'reading never writes the executor row');
+  assert.equal(stored.label, '头脑风暴', 'the stored label stays the add-time label');
+});
+
+test('when the Host row has no title, the bounded title read supplies a fresh rename', async () => {
+  const { service, executors, state } = liveHarness('旧名');
+  state.sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  assert.equal(mount.label, '旧名');
+  assert.equal(mount.labelSource, 'title');
+
+  state.titles = new Map([['s1', '新名']]);
+  const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '新名');
+  assert.equal(decorated.displayLabel, '新名');
+});
+
+test('the Host list displayTitle is a title fallback before the log read', async () => {
+  const { service, executors, state } = liveHarness('标题');
+  state.sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1', title: '标题', displayTitle: '显示标题' }];
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+  state.sessions = [{ ...state.sessions[0], title: undefined, displayTitle: '新显示标题' }];
+  const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '新显示标题');
+});
+
+test('a user-entered label is never overwritten by a session rename', async () => {
+  const { service, executors, state } = liveHarness('旧名');
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const manual = await executors.attach(task.id, { sessionId: 's1', label: '我来联调' });
+  assert.equal(manual.labelSource, 'manual');
+  state.sessions = [{ ...state.sessions[0], title: '新名' }];
+  let [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '我来联调');
+  assert.equal(decorated.displayLabel, '我来联调');
+
+  // Editing an auto-derived label also pins it as manual for good.
+  const auto = await executors.attach(task.id, { sessionId: 's-new' });
+  assert.equal(auto.labelSource, 'title');
+  await executors.update(auto.id, { label: '改过的名字' });
+  assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).labelSource, 'manual');
+  [decorated] = (await executors.decorateExecutors(executors.ofTask(task.id))).filter((row) => row.id === auto.id);
+  assert.equal(decorated.label, '改过的名字');
+
+  // An empty or whitespace-only rename is refused and leaves the row as it was.
+  await assert.rejects(executors.update(auto.id, { label: '   ' }), { code: 'invalid', message: /不能为空/ });
+  assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).label, '改过的名字');
+  assert.equal(executors.ofTask(task.id).find((row) => row.id === auto.id).labelSource, 'manual');
+});
+
+test('orphaned sessions, unreadable lists and failed title reads keep the stored label', async () => {
+  const { service, executors, state } = liveHarness('原标题');
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+
+  // Host row has no title and the title read fails.
+  state.sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  state.titleFails = true;
+  let [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '原标题');
+  assert.equal(decorated.displayLabel, '原标题');
+
+  // Empty title from the title read keeps it as well.
+  state.titleFails = false;
+  state.titles = new Map();
+  [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '原标题');
+
+  // The session is gone from the Host list (orphaned).
+  state.sessions = [];
+  [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '原标题');
+  assert.equal(decorated.displayLabel, '原标题');
+
+  // The live list itself cannot be read.
+  const failing = new ExecutorService(service, {
+    listSessions: async () => { throw new Error('list unavailable'); },
+    listLiveSessions: async () => { throw new Error('list unavailable'); },
+    listWorkspaces: () => [],
+    titlesFor: async () => new Map(),
+  });
+  [decorated] = await failing.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '原标题');
+});
+
+test('legacy rows without labelSource follow only unmistakable title labels', async () => {
+  const { service, executors, state } = liveHarness('旧标题');
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  state.sessions = [{ ...state.sessions[0], title: '旧标题' }];
+  const auto = await executors.attach(task.id, { sessionId: 's1' });
+  const manual = await executors.attach(task.id, { sessionId: 's-new' });
+  const manualRow = await executors.attach(task.id, { sessionId: 's-old', label: '我自己写的' });
+  const { labelSource: _a, ...legacyAuto } = auto;
+  const { labelSource: _m, ...legacyManual } = manualRow;
+  await executors.executors.put(auto.id, legacyAuto);
+  await executors.executors.put(manualRow.id, { ...legacyManual, label: '我自己写的' });
+  // Keep the second session untitled so only the explicit label is present.
+  state.sessions = [
+    { ...state.sessions[0], title: '旧标题' },
+    { sessionId: 's-new', updatedAt: 1, running: false, blank: false, cwd: '/w1' },
+    { sessionId: 's-old', updatedAt: 1, running: false, blank: false, cwd: '/w1' },
+  ];
+  let rows = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(rows.find((row) => row.id === auto.id).label, '旧标题');
+  assert.equal(rows.find((row) => row.id === manual.id).label, 's-new');
+  assert.equal(rows.find((row) => row.id === manualRow.id).label, '我自己写的');
+
+  // Once recognized as title-derived, a later rename keeps following it.
+  state.sessions = [
+    { ...state.sessions[0], title: '新标题' },
+    ...state.sessions.slice(1),
+  ];
+  rows = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(rows.find((row) => row.id === auto.id).label, '新标题');
+  assert.equal(rows.find((row) => row.id === manualRow.id).label, '我自己写的');
+  assert.equal(rows.find((row) => row.id === manual.id).label, 's-new');
+});
+
+test('the live title read stays capped and chunked like the other title reads', async () => {
+  const seen = [];
+  const { executors } = make({
+    titlesFor: async (ids, signal) => { seen.push([ids.slice(), Boolean(signal)]); return new Map(); },
+    titleReadChunk: 3,
+  });
+  const ids = Array.from({ length: TITLE_IDS_MAX + 2 }, (_, index) => `s${index}`);
+  await executors.readLiveTitles(ids);
+  assert.equal(seen.length, Math.ceil(TITLE_IDS_MAX / 3));
+  assert.equal(seen.flatMap(([chunk]) => chunk).length, TITLE_IDS_MAX);
+  assert.ok(seen.every(([, hasSignal]) => hasSignal), 'each observation is bounded by a deadline signal');
+});
+
+test('attach records title vs manual source and timeline display follows the latest name', async () => {
+  const { service, executors, state } = liveHarness('旧名');
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+  state.sessions = [{ ...state.sessions[0], title: '新名' }];
+  const rows = await executors.decorateExecutors(executors.ofTask(task.id));
+  const labels = new Map(rows.map((row) => [row.id, row.displayLabel]));
+  const stored = service.eventsOf(task.id).find((event) => event.kind === 'attach');
+  assert.equal(stored.text, '添加「旧名」', 'the stored event keeps the add-time fact');
+  const [displayed] = executors.decorateEvents([stored], labels);
+  assert.equal(displayed.text, '添加「旧名」', 'decoration copies, never rewrites text');
+  assert.equal(displayed.displayText, '添加「新名」');
 });

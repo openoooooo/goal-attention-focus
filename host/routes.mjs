@@ -116,7 +116,7 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
 
   if (head === 'tasks') {
     if (parts.length === 1 && method === 'POST') return { data: await service.createTask(body) };
-    if (parts.length === 2 && method === 'GET') return taskDetail(service, id);
+    if (parts.length === 2 && method === 'GET') return await taskDetail(service, id, executors);
     if (parts.length === 2 && method === 'PATCH') return { data: await service.updateTask(id, body) };
     if (parts.length === 2 && method === 'DELETE') return { data: await service.deleteTask(id) };
     if (parts.length === 3 && action === 'move' && method === 'POST') return { data: await service.moveTask(id, body) };
@@ -143,7 +143,16 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
     return { data: service.listTasks(id) };
   }
   if (head === 'graphs' && id && parts.length === 3 && action === 'board' && method === 'GET') {
-    return { data: service.board(id) };
+    const board = service.board(id);
+    if (executors) {
+      const rows = await executors.decorateExecutors(board.executors);
+      const labelsById = new Map(rows.map((row) => [row.id, row.displayLabel ?? row.label]));
+      board.executors = rows;
+      board.events = Object.fromEntries(Object.entries(board.events).map(([taskId, events]) => (
+        [taskId, executors.decorateEvents(events, labelsById)]
+      )));
+    }
+    return { data: board };
   }
 
   if (head === 'workspaces' && parts.length === 1 && method === 'GET') {
@@ -267,16 +276,23 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
  * One task with its timeline and derived facts.
  * @param {import('./service.mjs').GoalGraphService} service - API service.
  * @param {string} id - task id.
- * @returns {object} detail payload.
+ * @param {import('./executors.mjs').ExecutorService} [executors] - mounts, for current executor names.
+ * @returns {Promise<object>} detail payload.
  */
-function taskDetail(service, id) {
+async function taskDetail(service, id, executors) {
   const task = service.requireTask(id);
+  let events = service.eventsOf(id, 100);
+  if (executors) {
+    const rows = await executors.decorateExecutors(executors.ofTask(task.id));
+    const labelsById = new Map(rows.map((row) => [row.id, row.displayLabel ?? row.label]));
+    events = executors.decorateEvents(events, labelsById);
+  }
   return {
     data: {
       task,
       ancestors: service.ancestorsOf(id),
       blocked: service.isBlocked(task),
-      events: service.eventsOf(id, 100),
+      events,
       upstream: service.upstreamOf(task.id).map((tid) => service.tasks.get(tid)).filter(Boolean),
     },
   };

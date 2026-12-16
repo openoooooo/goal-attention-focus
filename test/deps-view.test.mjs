@@ -257,6 +257,16 @@ function fakeFetch(world) {
     if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
     if (method === 'GET' && path === '/sessionbar') return respond({ groups: { waiting: [], running: [], idle: [] } });
     if (method === 'GET' && /^\/tasks\/[^/]+$/.test(path)) return respond({ events: [], ancestors: [], blocked: false });
+    if (method === 'PATCH' && /^\/executors\/[^/]+$/.test(path)) {
+      const id = path.split('/').pop();
+      const row = world.executors.find((item) => item.id === id);
+      if (!row) return respond(null, { ok: false });
+      if (body?.label !== undefined) {
+        row.label = String(body.label).trim();
+        row.labelSource = 'manual';
+      }
+      return respond(row);
+    }
     return respond(null);
   };
 }
@@ -466,4 +476,92 @@ test('today view shows container counts and keeps 等上游 as a soft hint', asy
   assert.ok(blockedRow, 'blocked leaf row is rendered');
   assert.match(page.text(blockedRow), /等上游/);
   assert.equal(page.text(blockedRow).includes('子任务 ·'), false, 'a leaf today row has no container badge');
+});
+
+test('drawer executor rows rename inline with Enter/Esc, reject empty names, and sync views', async () => {
+  const world = makeWorld();
+  world.executors.push(
+    {
+      id: 'e-session', taskId: 'l6', kind: 'session', sessionId: 's1', personId: null,
+      label: '自动名', labelSource: 'title', intent: '', state: 'idle', note: '',
+      orphaned: false, lastActiveAt: 1, createdAt: 1, updatedAt: 1,
+    },
+    {
+      id: 'e-human', taskId: 'l6', kind: 'human', sessionId: null, personId: null,
+      label: '张三', labelSource: 'manual', intent: '', state: 'idle', note: '负责联调',
+      orphaned: false, lastActiveAt: null, createdAt: 2, updatedAt: 2,
+    },
+  );
+  const page = await mount(world);
+  const settle = async (turns = 24) => {
+    for (let turn = 0; turn < turns; turn += 1) { await tick(); page.render(); }
+  };
+  const within = (root, predicate) => {
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) { stack.push(...node); continue; }
+      if (predicate(node)) return node;
+      if (node.props?.children) stack.push(node.props.children);
+    }
+    return null;
+  };
+  const rowOfTask = (title) => page.byTestId('gg-day-row').find((node) => page.text(node).includes(title));
+  within(rowOfTask('今日必做'), (node) => node.props?.className === 'gg-day-main').props.onClick();
+  await settle();
+  const drawer = page.byTestId('gg-drawer')[0];
+  assert.ok(drawer, 'drawer opens');
+  assert.match(page.text(drawer), /自动名/);
+  assert.match(page.text(drawer), /张三/);
+  assert.equal(page.byTestId('gg-exec-rename').length, 2, 'session and human rows both offer 改名');
+
+  const execRow = (id) => page.nodes().find((node) => node.props?.['data-executor-id'] === id && node.props?.className === 'gg-exec-row');
+  // Esc cancels editing without a PATCH.
+  within(execRow('e-session'), (node) => node.props?.['data-testid'] === 'gg-exec-rename').props.onClick();
+  page.render();
+  let input = page.byTestId('gg-exec-rename-input')[0];
+  assert.equal(input.props.value, '自动名');
+  input.props.onKeyDown({ key: 'Escape', preventDefault() {} });
+  page.render();
+  assert.equal(page.byTestId('gg-exec-rename-input').length, 0, 'Esc cancels');
+  assert.equal(world.calls.some((call) => call.method === 'PATCH'), false, 'no PATCH on Esc');
+
+  // Empty rename cannot be saved; typing a name then Enter saves via PATCH.
+  within(execRow('e-session'), (node) => node.props?.['data-testid'] === 'gg-exec-rename').props.onClick();
+  page.render();
+  input = page.byTestId('gg-exec-rename-input')[0];
+  input.props.onChange({ target: { value: '   ' } });
+  page.render();
+  assert.equal(page.byTestId('gg-exec-rename-hint')[0] && page.text(page.byTestId('gg-exec-rename-hint')[0]), '名字不能为空');
+  assert.equal(page.byTestId('gg-exec-rename-save')[0].props.disabled, true, 'empty save is disabled');
+  page.byTestId('gg-exec-rename-input')[0].props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  await settle(4);
+  assert.equal(world.calls.some((call) => call.method === 'PATCH'), false, 'empty Enter does not save');
+  page.byTestId('gg-exec-rename-input')[0].props.onChange({ target: { value: ' 手动新名 ' } });
+  page.render();
+  page.byTestId('gg-exec-rename-input')[0].props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  await settle();
+  const sessionPatch = world.calls.find((call) => call.method === 'PATCH' && call.path === '/executors/e-session');
+  assert.deepEqual(sessionPatch?.body, { label: '手动新名' });
+  assert.equal(world.executors.find((row) => row.id === 'e-session').labelSource, 'manual');
+  assert.equal(page.byTestId('gg-exec-rename-input').length, 0, 'saved row leaves edit mode');
+  assert.match(page.text(page.byTestId('gg-drawer')[0]), /手动新名/);
+  assert.match(page.text(rowOfTask('今日必做')), /手动新名/, 'today chip follows the rename');
+
+  // Human executors can be renamed too.
+  within(execRow('e-human'), (node) => node.props?.['data-testid'] === 'gg-exec-rename').props.onClick();
+  page.render();
+  const humanInput = page.byTestId('gg-exec-rename-input')[0];
+  assert.equal(humanInput.props.value, '张三');
+  humanInput.props.onChange({ target: { value: '李四' } });
+  page.render();
+  page.byTestId('gg-exec-rename-input')[0].props.onKeyDown({ key: 'Enter', preventDefault() {} });
+  await settle();
+  const humanPatch = world.calls.find((call) => call.method === 'PATCH' && call.path === '/executors/e-human');
+  assert.deepEqual(humanPatch?.body, { label: '李四' });
+  assert.match(page.text(page.byTestId('gg-drawer')[0]), /李四/);
+  assert.match(page.text(rowOfTask('今日必做')), /李四/, 'human chip follows the rename');
+  const other = world.calls.filter((call) => call.method === 'PATCH' && call.path === '/executors/e-human');
+  assert.equal(other.length, 1, 'human saved once');
 });
