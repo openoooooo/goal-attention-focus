@@ -202,8 +202,8 @@ function fakeFetch(url, init = {}) {
   }
   if (path === '/graphs') return Promise.resolve(respond(world.graphs));
   if (path.startsWith('/today')) return Promise.resolve(respond([]));
-  // (the 今日 view reads `next` / `blocked` from the same body; `respond([])` has
-  // no such keys, and the page treats a missing list as empty.)
+  // (the 今日 view only reads `data` from the same body; legacy `next` /
+  // `blocked` keys are ignored.)
   if (path === '/inbox') return Promise.resolve(respond([]));
   if (path === '/sessions') return Promise.resolve(respond({ sessions: [], workspaces: [] }));
   if (/^\/graphs\/[^/]+\/board$/.test(path)) return Promise.resolve(respond({ graph: world.graphs[0] ?? null, tasks: [], links: [], executors: [], events: {} }));

@@ -29,8 +29,8 @@ try {
   // ✓ on one row (new code only; the old one has no push mark).
   const pushed = await api(page, `/today/${task.downstream.id}/pushed`, 'POST', { pushed: true });
   if (pushed.status !== 200) log(`${tag}: no push mark (${pushed.body?.error})`);
-  // 下一步 and 后天 (new code only).
-  for (const [path, body] of [['/next', { taskId: task.report.id }], ['/today', { taskId: task.pay.id, date: dayFromToday(2) }]]) {
+  // 后天 (new code only).
+  for (const [path, body] of [['/today', { taskId: task.pay.id, date: dayFromToday(2) }]]) {
     const res = await api(page, path, 'POST', body);
     if (res.status !== 200) log(`${tag}: ${path} refused (${res.body?.error})`);
   }

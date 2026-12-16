@@ -19,7 +19,7 @@ dsh-goal-graph/
 │   ├── domains.mjs       三个 domain 的 zod 表定义（执行模型：maingraph_focus → slots / queue_rows）
 │   ├── domains-days.mjs  `days`（一天一句复盘 / 上次回看）
 │   ├── service.mjs       图/任务/依赖/事件的全部规则（不碰 HTTP）
-│   ├── focus.mjs         执行层：执行日（slots）/ 队列（queue_rows）/ 今日 / 下一步 / carry
+│   ├── focus.mjs         执行层：执行日（slots）/ 队列（queue_rows）/ 今日 / carry（遗留 next 只读）
 │   ├── receipts.mjs      回执与人的四个判断
 │   ├── sessionbar.mjs    会话栏分组（等你 / 在跑 / 空闲）
 │   ├── delegate.mjs      上下文包 + 建会话 + 投递 + 挂载
@@ -87,7 +87,7 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 | 进度 | `progressOf`：done 叶子 / (全部叶子 − dropped 叶子) |
 | `log` 文本必填 | 路由层拦截 + 事件层只写非空 |
 | 推动日 | `TOUCH_KINDS` 白名单，按天去重 |
-| 执行日 / 今日 / 下一步 | `host/focus.mjs`，唯一权威是 [`docs/EXECUTION-MODEL.md`](docs/EXECUTION-MODEL.md)：`start` 随 `startAt` 写入；`carry` 启动/打开页面扫一次；今日 = 当天 slots 按 `queue_rows.order` 降序、同序按标题；✓ 只写 `slot.pushed`；下一步出队 = 给它填日期（同一行改 `queue`）；阻塞留在原位并在下一步下方再列一遍 |
+| 执行日 / 今日 | `host/focus.mjs`，唯一权威是 [`docs/EXECUTION-MODEL.md`](docs/EXECUTION-MODEL.md)：`start` 随 `startAt` 写入；`carry` 启动/打开页面扫一次；今日 = 当天 slots 按 `queue_rows.order` 降序、同序按标题；✓ 只写 `slot.pushed`；阻塞留在原位并标记。遗留下一步（`queue_rows` 的 `next` 行）数据保留只读，界面和写入接口已按 issue #24 删除 |
 | 会话不是节点 | `executors.mjs` 只写自己的行，**从不**调用 `create/rename/prompt`；测试里比对会话日志字节不变 |
 
 ## 5. 已知限制（v0.1 有意的边界）
@@ -111,7 +111,8 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
    node scripts/reset-focus-store.mjs "$DSH_HOME"   # 实例开着也能跑；别的 DSH 状态不动
    ```
 7. **执行模型 v3 已落地**（[`docs/EXECUTION-MODEL.md`](docs/EXECUTION-MODEL.md)）：今日页 = 当天执行日列表
-   （`✓ 推动`、`安排：今天/明天/后天/大后天`、↑↓、移出）+ 今日页底部可折叠的 `下一步`（含被阻塞的今日任务）。
+   （`✓ 推动`、`安排：今天/明天/后天/大后天`、↑↓、移出）；「下一步」队列与入口已按 issue #24 移除，
+   已有 `next` 数据保留只读兼容。
    已知边界（按 §10 / §13 有意不做）：没有日历视图；“未来 3 天”没有独立视图，只在页头用
    `今天/明天/后天/大后天` 切换看成那天已排的列表；第 4 天以后不给选（改 `startAt`）；carry 只在
    启动/打开今日页时扫一次，页面长时间开着跨过午夜不会自己刷新；`移出当天` 的撤销写回的是当天的
@@ -120,7 +121,7 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 ## 6. 验证
 
 ```bash
-npm test          # 56 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 下一步 / 开始日 / 新库与清库脚本）
+npm test          # 103 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
 node scripts/step12-interaction.mjs   # 32 条交互（今日工作台、回执判断、暂停/完成、候选、收件箱）
 
 # 执行模型：自己起的一次性实例（独立 DSH_HOME + profile 副本 + 8050/8051 端口），跑完自动停并删 profile
