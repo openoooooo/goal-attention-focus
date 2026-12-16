@@ -7,8 +7,12 @@
  * it the project starts again from an empty store. It is a plain command, no
  * version checking and no preview:
  *
- *   node scripts/reset-focus-store.mjs                       # $DSH_HOME of this shell
- *   node scripts/reset-focus-store.mjs /path/to/DSH_HOME     # or an explicit home
+ *   node scripts/reset-focus-store.mjs /path/to/DSH_HOME
+ *
+ * The home must be passed explicitly. There is deliberately no fallback to the
+ * DSH_HOME environment variable: a test or script running inside a DSH shell
+ * inherits it, and a bare invocation must never silently delete the active
+ * profile's database (issue #31).
  *
  * It can run while the instance is up (the plugin holds the old data in memory;
  * restart the instance afterwards). It deletes the plugin's four storage units
@@ -50,9 +54,9 @@ export function dropDatabase(home) {
  * @returns {number} exit code.
  */
 export function main(argv) {
-  const home = argv[0] || process.env.DSH_HOME;
+  const home = argv?.[0];
   if (!home) {
-    say('没有指定 DSH_HOME：运行 `node scripts/reset-focus-store.mjs <DSH_HOME>`，或在有 DSH_HOME 的环境里运行。');
+    say('没有指定 DSH_HOME：用法 `node scripts/reset-focus-store.mjs <DSH_HOME>`（必须显式传入 home 路径，不读取环境变量）。');
     return 1;
   }
   const root = path.join(path.resolve(home), 'storages');
