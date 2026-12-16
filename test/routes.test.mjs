@@ -121,6 +121,46 @@ test('GET /sessions/titles with no ids is an empty answer, not a read', async ()
   assert.equal(read, false);
 });
 
+test('board and task detail carry current executor names while stored attach text stays unchanged', async () => {
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now: () => 1000 });
+  const sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1', title: '旧名' }];
+  const executors = new ExecutorService(service, {
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    listWorkspaces: () => WORKSPACES,
+    titlesFor: async () => new Map(),
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  assert.equal(mount.labelSource, 'title');
+  sessions[0].title = '新名';
+
+  const handler = createApiHandler(service, { executors });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/goal-graph/api`;
+  try {
+    const board = await (await fetch(`${base}/graphs/${graph.id}/board`)).json();
+    assert.equal(board.ok, true);
+    assert.equal(board.data.executors[0].label, '新名');
+    assert.equal(board.data.executors[0].displayLabel, '新名');
+    const boardAttach = board.data.events[task.id].find((event) => event.kind === 'attach');
+    assert.equal(boardAttach.text, '添加「旧名」');
+    assert.equal(boardAttach.displayText, '添加「新名」');
+
+    const detail = await (await fetch(`${base}/tasks/${task.id}`)).json();
+    assert.equal(detail.ok, true);
+    const detailAttach = detail.data.events.find((event) => event.kind === 'attach');
+    assert.equal(detailAttach.text, '添加「旧名」');
+    assert.equal(detailAttach.displayText, '添加「新名」');
+    assert.equal(service.eventsOf(task.id).find((event) => event.kind === 'attach').text, '添加「旧名」');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('legacy next rows stay readable through GET but have no write route', async () => {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now: () => 1000 });

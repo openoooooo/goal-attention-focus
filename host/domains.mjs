@@ -104,6 +104,12 @@ const ExecutorRecord = z.object({
   personId: z.string().nullable(),
   /** What this attachment is doing — our own label, never the DSH session title. */
   label: z.string(),
+  /**
+   * Where `label` came from: `'title'` means it was derived from the session
+   * title and may follow later renames; `'manual'` means a human wrote it and it
+   * is never overwritten. Absent on records written before this field existed.
+   */
+  labelSource: z.enum(['title', 'manual']).optional(),
   intent: z.string(),
   state: z.enum(['running', 'waiting', 'failed', 'idle']),
   note: z.string(),
