@@ -441,6 +441,11 @@ test('the database command deletes the four goal-graph units and nothing else', 
   const path = await import('node:path');
   const { main, DATABASE_FILES } = await import('../scripts/reset-focus-store.mjs');
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-drop-'));
+  const savedDshHome = process.env.DSH_HOME;
+  const restoreDshHome = () => {
+    if (savedDshHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = savedDshHome;
+  };
   try {
     const root = path.join(home, 'storages');
     fs.mkdirSync(path.join(root, 'session_projcache'), { recursive: true });
@@ -448,22 +453,71 @@ test('the database command deletes the four goal-graph units and nothing else', 
       fs.writeFileSync(path.join(root, `${name}.json`), JSON.stringify({ unit: { name, version: 1 }, tables: {} }));
     }
     fs.writeFileSync(path.join(root, 'session_projcache', 'x.json'), '{}');
-    const quiet = () => { const write = process.stdout.write; process.stdout.write = () => true; return () => { process.stdout.write = write; }; };
-    let restore = quiet();
-    const noHome = main([]);
-    restore();
-    if (!process.env.DSH_HOME) assert.equal(noHome, 1, 'no home named: refuses');
-    restore = quiet();
-    const code = main([home]);
-    restore();
-    assert.equal(code, 0);
+    // Capture stdout and silence the command for the duration of `fn`.
+    const run = (fn) => {
+      const write = process.stdout.write;
+      let output = '';
+      process.stdout.write = (chunk) => { output += String(chunk); return true; };
+      try { return { code: fn(), output }; } finally { process.stdout.write = write; }
+    };
+    // A bare invocation never reads DSH_HOME — neither when it is unset nor
+    // when it is inherited from the shell — and leaves every file alone.
+    restoreDshHome();
+    delete process.env.DSH_HOME;
+    const bare = run(() => main([]));
+    assert.equal(bare.code, 1, 'no home named: refuses');
+    assert.match(bare.output, /reset-focus-store\.mjs <DSH_HOME>/, 'prints usage to stdout');
+    for (const name of DATABASE_FILES) assert.equal(fs.existsSync(path.join(root, `${name}.json`)), true, `${name}.json untouched`);
+    process.env.DSH_HOME = home;
+    const withEnv = run(() => main([]));
+    restoreDshHome();
+    assert.equal(withEnv.code, 1, 'DSH_HOME is not a fallback');
+    for (const name of DATABASE_FILES) assert.equal(fs.existsSync(path.join(root, `${name}.json`)), true, `${name}.json untouched even with DSH_HOME set`);
+    assert.equal(run(() => main([home])).code, 0);
     for (const name of DATABASE_FILES) assert.equal(fs.existsSync(path.join(root, `${name}.json`)), false, name);
     assert.equal(fs.existsSync(path.join(root, 'workspace.json')), true, 'other DSH state stays');
     assert.equal(fs.existsSync(path.join(root, 'session_projcache', 'x.json')), true);
     // Idempotent: a second run finds nothing and still succeeds.
-    restore = quiet();
-    assert.equal(main([home]), 0);
-    restore();
+    assert.equal(run(() => main([home])).code, 0);
+  } finally {
+    restoreDshHome();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a test run inheriting DSH_HOME never deletes that home\'s maingraph files', { skip: process.env.GG_RESET_REGRESSION_CHILD === '1' }, async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gg-test-home-'));
+  try {
+    const root = path.join(home, 'storages');
+    fs.mkdirSync(root, { recursive: true });
+    const expected = new Map();
+    for (const name of ['maingraph_core', 'maingraph_run', 'maingraph_focus', 'maingraph_days']) {
+      const body = JSON.stringify({ unit: { name, version: 1 }, tables: {} });
+      fs.writeFileSync(path.join(root, `${name}.json`), body);
+      expected.set(`${name}.json`, body);
+    }
+    const testFile = fileURLToPath(import.meta.url);
+    // Run this test file in a child process with DSH_HOME set to the throwaway
+    // home, the way `npm test` runs inside a DSH shell. The child skips this
+    // test (via the env marker) so the nested run terminates; dropping the
+    // inherited NODE_TEST_* markers makes its exit code reflect its results.
+    const env = Object.fromEntries(Object.entries({ ...process.env, DSH_HOME: home, GG_RESET_REGRESSION_CHILD: '1' })
+      .filter(([key]) => !key.startsWith('NODE_TEST_')));
+    execFileSync(process.execPath, ['--test', testFile], {
+      cwd: path.dirname(path.dirname(testFile)),
+      env,
+      stdio: 'pipe',
+    });
+    for (const [file, body] of expected) {
+      const target = path.join(root, file);
+      assert.equal(fs.existsSync(target), true, `${file} must survive a test run with DSH_HOME=${home}`);
+      assert.equal(fs.readFileSync(target, 'utf8'), body, `${file} content must stay unchanged`);
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
