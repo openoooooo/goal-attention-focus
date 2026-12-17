@@ -10,6 +10,7 @@
  */
 import { DOMAINS } from './host/domains.mjs';
 import { daysDomain } from './host/domains-days.mjs';
+import { guardGoalGraphStorage } from './host/storage-guard.mjs';
 import { GoalGraphService } from './host/service.mjs';
 import { ExecutorService } from './host/executors.mjs';
 import { FocusService } from './host/focus.mjs';
@@ -145,6 +146,13 @@ export function apply(ctx, config) {
     /** @type {Array<import('@deepseek-ai/dsh-storage-domain').Domain<any>>} */
     const opened = [];
     const ready = (async () => {
+      try {
+        const homePath = typeof ctx.get === 'function' ? ctx.get('dshHomePath') : undefined;
+        const storageHome = typeof homePath === 'function' ? homePath() : (process.env.DSH_HOME || undefined);
+        guardGoalGraphStorage(storageHome, ctx.logger);
+      } catch (error) {
+        ctx.logger?.warn?.(`[goal-graph] storage guard failed: ${String(error?.message ?? error)}`);
+      }
       for (const spec of [...DOMAINS, daysDomain]) {
         const domain = await ctx.storageDomain.open(spec);
         if (disposed) {

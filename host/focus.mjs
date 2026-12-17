@@ -1,20 +1,19 @@
 /**
- * 执行层：执行日（slots）、队列顺序（queue_rows）、今日与下一步。
+ * 执行层：执行日（slots）、队列顺序（queue_rows）、今日。
  *
  * The authority for what this file must do is `docs/EXECUTION-MODEL.md` (v3):
  *
  *   §2.2 slots       one row per (task, day); `intent` belongs to that day;
  *                    `source` ∈ start / carry / manual / plan; `pushed` is the ✓.
  *   §2.3 queue_rows  order per queue (`next` or a day); bigger is earlier,
- *                    `1` is the lowest; one row per (queue, task).
+ *                    `1` is the lowest; one row per (queue, task). Legacy `next`
+ *                    rows stay stored read-only; the UI no longer edits them.
  *   §3   where a day comes from: setting `startAt` writes a `start` slot right
  *        there; the carry sweep rolls unfinished earlier days into today once
  *        per "last seen" day; 加入今天 / 排到某天 write `manual` / `plan`.
  *   §4   today = the slots of today, ordered by `queue_rows.order` (descending,
  *        same order by title with `localeCompare`), a missing row counts as 1.
  *   §5   dragging rewrites one queue to 1..n and only writes rows that changed.
- *   §6   next is a queue without dates; giving a next row a date turns that same
- *        row into the day's queue (`queue` changes, nothing is copied).
  *   §7   the ✓ flips `pushed` only; it never touches the task's status.
  *   §9   blocked rows keep their place and are marked; nothing is moved.
  *
@@ -243,9 +242,11 @@ export class FocusService {
   }
 
   /**
-   * The standby queue: its tasks in order (§6). A closed task keeps its row but
-   * is reported as closed; a task already planted on one of the next 3 days
-   * says which day (it left `next` for that day when it was given the date).
+   * Read-only view of any legacy `next` rows kept in `queue_rows` (§6): its
+   * tasks in order. The UI no longer shows or edits this queue, but existing
+   * stored rows remain readable so no queued work is lost. A closed task keeps
+   * its row but is reported as closed; a task already planted on one of the
+   * next 3 days says which day.
    * @returns {object[]} `{taskId, order, task, plannedOn}` rows.
    */
   async next() {
@@ -266,8 +267,8 @@ export class FocusService {
   }
 
   /**
-   * The blocked rows of today, in today's order (§9: they stay in place and
-   * also show under 下一步 — this is that second list).
+   * The blocked rows of today, in today's order (§9: they stay in place and are
+   * marked; this projection remains available read-only).
    * @returns {object[]} today's blocked rows.
    */
   blockedToday() {
@@ -500,68 +501,6 @@ export class FocusService {
     return this.dayList(day);
   }
 
-  /**
-   * 下一步 (§6): put a task in the standby queue.
-   * @param {{taskId: string, position?: number}} input - request.
-   * @returns {Promise<object>} the row.
-   */
-  async addNext(input) {
-    const taskId = needString(input, 'taskId');
-    const task = this.service.requireTask(taskId);
-    if (TERMINAL.has(task.status)) throw new ApiError('terminal', '已完成/已关闭的任务不能放进下一步');
-    if (this.queueRows.get(`${NEXT_QUEUE}:${taskId}`)) throw new ApiError('duplicate', '这件事已经在下一步里');
-    await this.enqueue(NEXT_QUEUE, taskId, Number.isInteger(input?.position) ? input.position : undefined);
-    return (await this.next()).find((row) => row.taskId === taskId);
-  }
-
-  /**
-   * Take a task out of 下一步 (the row is deleted; the rest renumber).
-   * @param {string} taskId - task.
-   * @returns {Promise<{removed: boolean}>} whether a row existed.
-   */
-  async removeNext(taskId) {
-    return { removed: await this.dropFromQueue(NEXT_QUEUE, taskId) };
-  }
-
-  /**
-   * Reorder 下一步 the way a drop does (§5, 1..n).
-   * @param {string} taskId - the dragged row.
-   * @param {{position: number}} input - request.
-   * @returns {Promise<object[]>} the queue after the move.
-   */
-  async moveNext(taskId, input) {
-    if (!this.queueRows.get(`${NEXT_QUEUE}:${taskId}`)) throw new ApiError('not-found', '这件事不在下一步里');
-    if (!Number.isInteger(input?.position)) throw new ApiError('invalid', 'position 必须是整数');
-    const ids = this.queueOf(NEXT_QUEUE).map((row) => row.taskId);
-    this.applyPosition(ids, taskId, input.position);
-    await this.rewriteQueue(NEXT_QUEUE, ids);
-    return this.next();
-  }
-
-  /**
-   * Give a 下一步 row a date (§6): write the slot (`plan`) and move the very
-   * same queue row from `next` into that day, keeping its position there.
-   * @param {string} taskId - task.
-   * @param {{date: string}} input - the day.
-   * @returns {Promise<object>} `{slot, queue}` after the move.
-   */
-  async scheduleNext(taskId, input) {
-    if (!this.queueRows.get(`${NEXT_QUEUE}:${taskId}`)) throw new ApiError('not-found', '这件事不在下一步里');
-    const task = this.service.requireTask(taskId);
-    if (TERMINAL.has(task.status)) throw new ApiError('terminal', '已完成/已关闭的任务不能排进某天');
-    const day = this.requireDay(input?.date);
-    if (this.slotOf(taskId, day)) throw new ApiError('duplicate', day === this.dayOf() ? '这件事已经在今天的列表里' : '这件事已经排在那一天了');
-    const row = this.queueRows.get(`${NEXT_QUEUE}:${taskId}`);
-    await this.writeSlot({ taskId, day, source: 'plan', intent: input?.intent });
-    // Write the day's row first, then drop the next row: a failure in between
-    // leaves the task in next (re-schedulable), never with no row at all.
-    const id = `${day}:${taskId}`;
-    await this.queueRows.put(id, { ...row, id, queue: day });
-    if (row.id !== id) await this.queueRows.delete(row.id);
-    await this.service.appendEvent(taskId, 'focus_add', { actor: 'human', text: (input?.intent ?? '') || null, payload: null });
-    return { slot: this.dayList(day).find((item) => item.taskId === taskId) ?? null, queue: id };
-  }
-
   // -- hooks from the graph service --------------------------------------------
 
   /**
@@ -590,8 +529,8 @@ export class FocusService {
   /**
    * A task became `done`/`dropped`: its today row leaves today's list (a closed
    * task is not today's work). Nothing else is touched — later planned days and
-   * the 下一步 row stay as the plan; `next()` simply stops listing closed work and
-   * everything that schedules refuses it.
+   * any legacy `next` row stay as stored; `next()` simply stops listing closed
+   * work and everything that schedules refuses it.
    * @param {string} taskId - the closed task.
    * @returns {Promise<void>} resolves after the writes.
    */

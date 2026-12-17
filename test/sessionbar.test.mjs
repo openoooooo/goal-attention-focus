@@ -29,11 +29,11 @@ const sessionRow = (sessionId, running, updatedAt = 1) => ({
  * @param {{sessions?: object[], fail?: boolean}} [options] - initial live list / read failure.
  * @returns {object} service, mounts, receipts, bar, live list box, domains.
  */
-function make({ sessions = [], fail = false } = {}) {
+function make({ sessions = [], fail = false, titlesFor } = {}) {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now: () => T0 });
   const live = { rows: sessions, fail };
-  const calls = { live: 0 };
+  const calls = { live: 0, titles: 0 };
   const read = async () => {
     if (live.fail) throw new Error('session list unavailable');
     return live.rows;
@@ -43,7 +43,10 @@ function make({ sessions = [], fail = false } = {}) {
     // Counted separately: the bar may only pay for a live read when a session is mounted.
     listLiveSessions: async () => { calls.live += 1; return read(); },
     listWorkspaces: () => [],
-    titlesFor: async () => new Map(),
+    titlesFor: async (ids, signal) => {
+      calls.titles += 1;
+      return titlesFor ? titlesFor(ids, signal) : new Map();
+    },
   });
   const receipts = new ReceiptService(service);
   const bar = new SessionBar(service, executors, receipts);
@@ -249,6 +252,87 @@ test('an empty or human-only bar does not pay for a live session-list read', asy
   assert.equal(listed.counts.running, 0);
   assert.deepEqual(listed.counts, { waiting: 0, running: 0, idle: 0 });
   assert.deepEqual(Object.values(listed.groups).flat(), []);
+});
+
+test('bar rows show the current session title for auto labels without rewriting the mount', async () => {
+  const { service, executors, bar, live } = make({
+    sessions: [{ sessionId: 's1', running: false, updatedAt: 1, title: '旧标题' }],
+  });
+  const { graph, a } = await twoTasks(service);
+  const mount = await executors.attach(a.id, { sessionId: 's1' });
+  assert.equal(mount.labelSource, 'title');
+  assert.equal(mount.label, '旧标题');
+  const stored = executors.ofTask(a.id)[0];
+
+  live.rows = [{ sessionId: 's1', running: false, updatedAt: 2, title: '头脑风暴技能优化' }];
+  const listed = await bar.list({ graphId: graph.id });
+  const row = rowIn(listed, 'idle', a.id);
+  assert.equal(row.label, '头脑风暴技能优化');
+  assert.equal(row.displayLabel, '头脑风暴技能优化');
+  assert.equal(executors.ofTask(a.id)[0], stored, 'polling never writes the executor row');
+});
+
+test('the bar follows a rename supplied only by the bounded title reader', async () => {
+  let title = '旧名';
+  const { service, executors, bar } = make({
+    sessions: [{ sessionId: 's1', running: false, updatedAt: 1 }],
+    titlesFor: async (ids) => new Map(ids.map((id) => [id, title])),
+  });
+  const { graph, a } = await twoTasks(service);
+  await executors.attach(a.id, { sessionId: 's1' });
+  assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '旧名');
+
+  title = '新名';
+  const listed = await bar.list({ graphId: graph.id });
+  assert.equal(rowIn(listed, 'idle', a.id).label, '新名');
+});
+
+test('a manual label stays on the bar through a rename', async () => {
+  const { service, executors, bar, live } = make({
+    sessions: [{ sessionId: 's1', running: false, updatedAt: 1, title: '旧标题' }],
+  });
+  const { graph, a } = await twoTasks(service);
+  await executors.attach(a.id, { sessionId: 's1', label: '我来写文档' });
+  live.rows = [{ sessionId: 's1', running: false, updatedAt: 2, title: '新标题' }];
+  const listed = await bar.list({ graphId: graph.id });
+  const row = rowIn(listed, 'idle', a.id);
+  assert.equal(row.label, '我来写文档');
+  assert.equal(row.displayLabel, '我来写文档');
+});
+
+test('the bar keeps the stored label when the session is orphaned or its title read fails', async () => {
+  for (const mode of ['orphaned', 'title-fails', 'empty-title', 'list-fails']) {
+    const failTitle = mode === 'title-fails';
+    const { service, executors, bar, live } = make({
+      sessions: [{ sessionId: 's1', running: false, updatedAt: 1, title: '旧标题' }],
+      titlesFor: async () => {
+        if (failTitle) throw new Error('title corpus unavailable');
+        return new Map();
+      },
+    });
+    const { graph, a } = await twoTasks(service);
+    await executors.attach(a.id, { sessionId: 's1' });
+    if (mode === 'orphaned') live.rows = [];
+    if (mode === 'list-fails') live.fail = true;
+    if (mode === 'empty-title' || mode === 'title-fails') {
+      live.rows = [{ sessionId: 's1', running: false, updatedAt: 2, title: '   ' }];
+    }
+    const listed = await bar.list({ graphId: graph.id });
+    const row = listed.groups.idle.find((item) => item.taskId === a.id);
+    assert.equal(row?.label, '旧标题', mode);
+    assert.equal(row?.displayLabel, '旧标题', mode);
+  }
+});
+
+test('a synthetic receipt row is not decorated with an executor name', async () => {
+  const { service, receipts, bar } = make({ sessions: [] });
+  const { graph, a } = await twoTasks(service);
+  await receipts.record(a.id, { text: '结论：完成' });
+  const listed = await bar.list({ graphId: graph.id });
+  const row = rowIn(listed, 'waiting', a.id);
+  assert.equal(row.id, `receipt:${a.id}`);
+  assert.equal(row.label, '回执 · A');
+  assert.equal(row.displayLabel, undefined);
 });
 
 test('a row without a running flag keeps the old state meaning, while a human mount is not a bar row', async () => {

@@ -4,6 +4,11 @@
 > 与 `HANDOFF.md` 冲突时以本文为准（HANDOFF §3.1 的今日顺序、§5.3 的依赖“下一波”仍各自有效，但“今日有哪些、怎么排”以本文为准）。
 > 状态：**已与用户逐条对齐，等待实现。**
 > 最后更新：2026-12-12
+>
+> **2026-12-15（issue #24）**：今日页底部的「下一步」队列及所有「放进下一步」入口已从 UI 删除。
+> 存储表与字段不变，`queue_rows` 里已有的 `next` 行原样保留只读（`GET /next`、`GET /today` 的 `next`、
+> health 的计数；写入接口 `POST/DELETE /next…` 已删除）。下文 §6、§8、§9、§12、§13 里关于
+> 下一步交互与写入的描述仅作历史 / 数据模型参考。
 
 ---
 
@@ -272,10 +277,7 @@ queue_rows  (id, queue, taskId, order, createdAt)
 | 改 intent | `POST /today/:taskId/intent` |
 | 打勾 | `POST /today/:taskId/pushed {pushed}` |
 | 拖动 | `POST /today/:taskId/move {position, date?}` |
-| 下一步列表 | `GET /next` |
-| 加入下一步 | `POST /next {taskId, position?}` |
-| 下一步出队（填日期） | `POST /next/:taskId/schedule {date}` |
-| 移出下一步 | `DELETE /next/:taskId` |
+| 下一步列表（遗留只读） | `GET /next`（写入接口已按 issue #24 删除） |
 
 接口**不保留旧语义兼容**：上面就是最终形态，旧 `/today` 的 `state='done'` 语义删除。
 

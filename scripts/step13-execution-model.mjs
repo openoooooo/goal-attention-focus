@@ -8,14 +8,13 @@
 //   4  the ✓ can be undone
 //   5  安排 → 后天 plans the same task for 后天 too (today's rows untouched); the
 //      day switch shows 后天's own list
-//   6  放进下一步 from the drawer; it shows under 今日
-//   7  安排 → 明天 on a next row: the row leaves next, 明天 has it
+//   6  no 放进下一步 entry remains; legacy next API is read-only
 //   8  moves rewrite today as 1..n (the last row offers no ↓)
 //   10 移出当天 removes the row and the undo brings it back
-//   11 a blocked row keeps its place, is marked, and appears under 下一步
+//   11 a blocked row keeps its place and is marked (no 下一步 tail)
 //   12 排期不补历史: a past day is refused; the sweep itself is step13b-carry.mjs
-//   14 health reports slots / queue rows / next / watermark; no legacy table
-//   16 the 下一步 block folds / unfolds; the evening prompt counts unpushed rows
+//   14 health reports slots / queue rows / legacy next / watermark; no legacy table
+//   16 the evening prompt counts unpushed rows; no 下一步 block exists
 //   17 no page errors
 import { open, goto, openPanel, openView, SHOTS, log } from './_pw.mjs';
 import { check, summary } from './_check.mjs';
@@ -32,7 +31,7 @@ const todayOf = async (page) => (await api(page, '/today')).body.data.map((row) 
  * @param {import('playwright').Page} page - the page.
  * @param {string} title - the task title the row shows.
  * @param {string} act - `data-act` value.
- * @param {string} [list] - `gg-day-row` (default) or `gg-next-row`.
+ * @param {string} [list] - `gg-day-row` (default).
  */
 const clickRow = async (page, title, act, list = 'gg-day-row') => {
   const ok = await page.evaluate(([t, a, scope]) => {
@@ -48,9 +47,6 @@ const clickRow = async (page, title, act, list = 'gg-day-row') => {
 
 /** The painted order of today's rows (titles top to bottom). */
 const paintedToday = (page) => page.evaluate(() => [...document.querySelectorAll('[data-testid="gg-day-row"] .gg-day-title > span:nth-child(2)')].map((node) => node.textContent));
-
-/** Row titles painted under 下一步. */
-const paintedNext = (page) => page.evaluate(() => [...document.querySelectorAll('[data-testid="gg-next-list"] [data-testid="gg-next-row"] .gg-next-name')].map((node) => node.textContent));
 
 const { browser, page, failures } = await open({ width: 1600, height: 1100 });
 try {
@@ -167,47 +163,36 @@ try {
   await page.evaluate(() => document.querySelector('[data-act="switch-day"][data-offset="0"]')?.click());
   await page.waitForTimeout(700);
   const backIsToday = await page.locator('.gg-seg-b[data-act="switch-day"][data-offset="0"]').getAttribute('aria-pressed');
-  const nextVisible = await page.locator('[data-testid="gg-next"]').count();
-  check('5f 今天 switches back to the live list (下一步 follows)', backIsToday === 'true' && nextVisible === 1,
-    JSON.stringify([backIsToday, nextVisible]));
+  const nextPanels = await page.locator('[data-testid="gg-next"]').count();
+  check('5f 今天 switches back to the live list (no 下一步 panel)', backIsToday === 'true' && nextPanels === 0,
+    JSON.stringify([backIsToday, nextPanels]));
 
-  // -- 6: 放进下一步 → the drawer shows it under 今日 --------------------------
+  // -- 6: no 放进下一步 entry remains; legacy next API is read-only -----------
   await openView(page, '结构树');
   await page.evaluate((title) => {
     const row = [...document.querySelectorAll('.gg-row')].find((node) => node.querySelector('.gg-name')?.textContent === title);
     row?.click();
   }, task.report.title);
   await page.waitForTimeout(900);
-  await page.locator('[data-act="drawer-add-next"]').click({ timeout: 8000 });
-  await page.waitForTimeout(1400);
-  const next = (await api(page, '/next')).body.data.map((row) => row.task.title);
-  check('6a 放进下一步 writes a next row', JSON.stringify(next) === JSON.stringify([task.report.title]), JSON.stringify(next));
+  const treeNextButtons = await page.locator('[data-act="add-next"]').count();
+  const drawerNextButtons = await page.locator('[data-act="drawer-add-next"]').count();
+  const drawerNextText = await page.locator('[data-testid="gg-drawer"]').innerText().catch(() => '');
+  check('6a 结构树 and 任务抽屉 have no 放进下一步 entry', treeNextButtons === 0 && drawerNextButtons === 0
+    && !/放进下一步|已在下一步/.test(drawerNextText), JSON.stringify([treeNextButtons, drawerNextButtons]));
   await page.keyboard.press('Escape');
   await openView(page, '今日');
   await page.waitForTimeout(700);
-  check('6b 下一步 under 今日 paints it', JSON.stringify(await paintedNext(page)) === JSON.stringify([task.report.title]), JSON.stringify(await paintedNext(page)));
-
-  // -- 7: a next row is given a day (it leaves next) ---------------------------
-  const nextSegment = await page.evaluate((title) => {
-    const row = [...document.querySelectorAll('[data-testid="gg-next-row"]')].find((node) => node.textContent.includes(title));
-    return row ? [...row.querySelectorAll('[data-testid="gg-next-schedule"] button')].map((node) => node.textContent) : null;
-  }, task.report.title);
-  check('7a next rows offer the 3 future days (no 今天: it has no date yet)', JSON.stringify(nextSegment) === JSON.stringify(['明天', '后天', '大后天']),
-    JSON.stringify(nextSegment));
-  const clicked7 = await page.evaluate((title) => {
-    const row = [...document.querySelectorAll('[data-testid="gg-next-row"]')].find((node) => node.textContent.includes(title));
-    const button = row?.querySelector('[data-testid="gg-next-schedule"] [data-offset="1"]');
-    if (!button) return false;
-    button.click();
-    return true;
-  }, task.report.title);
-  await page.waitForTimeout(1400);
-  const tomorrow = (await api(page, `/today?date=${DAYS.明天}`)).body.data.map((row) => [row.task.title, row.source]);
-  const nextAfter = (await api(page, '/next')).body.data.map((row) => row.task.title);
-  const reportOnTomorrow = tomorrow.filter(([title]) => title === task.report.title);
-  check('7b 安排 → 明天 moves it out of next into 明天', clicked7 && JSON.stringify(reportOnTomorrow) === JSON.stringify([[task.report.title, 'plan']])
-    && !nextAfter.includes(task.report.title), JSON.stringify({ tomorrow, nextAfter }));
-  check('7c the page drops the row from 下一步', (await paintedNext(page)).length === 0, JSON.stringify(await paintedNext(page)));
+  const candNext = await page.locator('.gg-cand-next').count();
+  const pageNextText = await page.locator('.gg-page').innerText().catch(() => '');
+  check('6b 今日 has no candidate 下一步 button and no 下一步 section', candNext === 0
+    && (await page.locator('[data-testid="gg-cand"] [aria-label*="下一步"]').count()) === 0
+    && !pageNextText.includes('下一步'),
+  JSON.stringify([candNext, pageNextText.includes('下一步')]));
+  const writeNext = await api(page, '/next', 'POST', { taskId: task.report.id });
+  const readNext = (await api(page, '/next')).body;
+  check('6c next write API is gone; read API stays read-only', writeNext.status === 400
+    && Array.isArray(readNext.data) && !readNext.data.some((row) => row.taskId === task.report.id),
+  JSON.stringify([writeNext.status, readNext.data?.length]));
 
   // -- 8: ↑ / ↓ (/move) rewrite today as 1..n --------------------------------
   // Today is [支付链路, 登录链路] at 1..1 (title order): a move to position 1
@@ -258,8 +243,9 @@ try {
   const blockedTail = await page.evaluate(() => [...document.querySelectorAll('[data-testid="gg-next-blocked-row"]')].map((node) => node.textContent));
   const blockedApi = (await api(page, '/today')).body;
   check('11a the blocked row keeps its place and is marked 🔒', Boolean(blockedPainted) && /等上游|🔒/.test(blockedPainted.text), JSON.stringify(blockedPainted?.index));
-  check('11b it is listed under 下一步 as well', blockedTail.some((text) => text.includes(task.downstream.title))
-    && blockedApi.blocked.some((row) => row.task.title === task.downstream.title), JSON.stringify(blockedTail));
+  check('11b it stays in today only (no 下一步 tail); read-only API still projects it',
+    blockedTail.length === 0 && !blockedApi.next?.some((row) => row.taskId === task.downstream.id)
+      && blockedApi.blocked.some((row) => row.task.title === task.downstream.title), JSON.stringify(blockedTail));
   await page.screenshot({ path: `${SHOTS}/zz-em-step13-today.png` });
 
   // -- 12: 排期不补历史, and an unfinished day is left alone ---------------------
@@ -282,17 +268,12 @@ try {
     ['slots', 'queueRows', 'next', 'lastSeen'].every((key) => key in focusHealth2) && !('focus' in focusHealth2),
   JSON.stringify(focusHealth2));
 
-  // -- 16: the block folds (the fold is page state, not a stored fact) ---------
-  const openHeight = (await page.locator('[data-testid="gg-next"]').boundingBox())?.height ?? 0;
-  const before = await page.locator('[data-testid="gg-next-list"]').count();
-  await page.evaluate(() => document.querySelector('[data-act="next-toggle"]')?.click());
-  await page.waitForTimeout(400);
-  const after = await page.locator('[data-testid="gg-next-list"]').count();
-  const foldedHeight = (await page.locator('[data-testid="gg-next"]').boundingBox())?.height ?? 0;
-  check('16 下一步 folds and unfolds', before === 1 && after === 0 && foldedHeight < openHeight, `${before}→${after}, ${openHeight}→${foldedHeight}`);
+  // -- 16: the evening prompt; no 下一步 block remains --------------------------
   // The evening prompt: today's rows that were not pushed (one: 登录链路).
   const evening = await page.locator('[data-testid="gg-evening"]').innerText().catch(() => '');
-  check('16b an unpushed-row prompt appears once the day has pushes', /没打勾/.test(evening), evening);
+  check('16 an unpushed-row prompt appears once the day has pushes', /没打勾/.test(evening), evening);
+  check('16b no 下一步 block remains on 今日', (await page.locator('[data-testid="gg-next"]').count()) === 0,
+    String(await page.locator('[data-testid="gg-next"]').count()));
 
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
   check('17 no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));

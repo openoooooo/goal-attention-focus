@@ -45,6 +45,55 @@ function labelFromTitle(title) {
   return head.length > LABEL_FROM_TITLE ? `${head.slice(0, LABEL_FROM_TITLE)}…` : head;
 }
 
+/**
+ * The current title carried by one Host session-list row, if any.
+ *
+ * Newer Hosts put the durable title (or their human display label) on the list
+ * row; older ones carry neither. A bare session id is not a title. When this is
+ * empty the caller falls back to the bounded log-backed title read.
+ * @param {any} row - one Host session-list row.
+ * @returns {string} the title, or '' when the row carries none.
+ */
+function titleFromSessionRow(row) {
+  if (!row || typeof row !== 'object') return '';
+  const title = typeof row.title === 'string' ? row.title.trim() : '';
+  if (title) return title;
+  const displayTitle = typeof row.displayTitle === 'string' ? row.displayTitle.trim() : '';
+  if (displayTitle && displayTitle !== row.sessionId) return displayTitle;
+  return '';
+}
+
+/**
+ * Whether an executor's label should follow the session's current title.
+ *
+ * `labelSource` is authoritative for rows written with it. Rows from before the
+ * field existed only follow when the stored label is unmistakably derived from
+ * the title (the fallback id/未命名, or the folded current title); any other
+ * legacy label could be a user-entered one and is never overwritten. Once a
+ * legacy row is recognised, the caller remembers it for the process lifetime
+ * (and on the next rename it keeps following instead of reverting).
+ * @param {object} executor - stored executor row.
+ * @param {string} currentTitle - current session title, or '' when unknown.
+ * @param {Set<string>} inferred - executor ids inferred from legacy rows.
+ * @returns {boolean} whether the label may be replaced from the title.
+ */
+function followsTitle(executor, currentTitle, inferred) {
+  if (executor?.kind !== 'session' || typeof executor.sessionId !== 'string' || executor.sessionId === '') return false;
+  if (executor.labelSource === 'manual') return false;
+  if (executor.labelSource === 'title') return true;
+  if (inferred?.has(executor.id)) return true;
+  if (!executor.label || executor.label === executor.sessionId || executor.label === '未命名') {
+    inferred?.add(executor.id);
+    return true;
+  }
+  const folded = labelFromTitle(currentTitle);
+  if (folded && executor.label === folded) {
+    inferred?.add(executor.id);
+    return true;
+  }
+  return false;
+}
+
 /** Session states a mount can carry, mirroring the record vocabulary. */
 const STATES = new Set(['running', 'waiting', 'failed', 'idle']);
 
@@ -83,6 +132,12 @@ export class ExecutorService {
      * cached too, so a session without one is not re-read on every open.
      */
     this.titleCache = new Map();
+    /**
+     * Legacy rows (no `labelSource`) whose unfolded label matched their title:
+     * remembered so a later rename keeps following instead of snapping back to
+     * the stored legacy text. Never persisted, never written to a row.
+     */
+    this.legacyTitleLabels = new Set();
   }
 
   get executors() { return this.service.executors; }
@@ -135,6 +190,7 @@ export class ExecutorService {
     const state = human ? 'idle' : (STATES.has(input?.state) ? input.state : 'idle');
     const at = this.service.now();
     const summary = human ? null : await this.summarize(sessionId);
+    const manualLabel = human || label !== '';
     const record = {
       id: newId(),
       taskId,
@@ -142,6 +198,8 @@ export class ExecutorService {
       sessionId,
       personId: null,
       label: human ? label : (label || labelFromTitle(summary?.title) || sessionId || '未命名'),
+      /** Only a label derived from the session title follows later renames. */
+      labelSource: manualLabel ? 'manual' : 'title',
       intent: String(input?.intent ?? '').trim(),
       state,
       note: typeof input?.note === 'string' ? input.note : '',
@@ -171,7 +229,13 @@ export class ExecutorService {
     const current = this.executors.get(executorId);
     if (!current) throw new ApiError('not-found', '执行者不存在');
     const next = { ...current, updatedAt: this.service.now() };
-    if (input?.label !== undefined) next.label = String(input.label);
+    if (input?.label !== undefined) {
+      const label = String(input.label).trim();
+      if (!label) throw new ApiError('invalid', '执行者名字不能为空');
+      next.label = label;
+      // An explicit edit pins the label: it must never be replaced by a title.
+      next.labelSource = 'manual';
+    }
     if (input?.intent !== undefined) next.intent = String(input.intent);
     if (input?.note !== undefined) next.note = String(input.note);
     if (input?.state !== undefined) {
@@ -217,6 +281,127 @@ export class ExecutorService {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * One fresh bounded title observation for live display labels.
+   *
+   * Unlike `titles()` (the picker's read), this is not served from the long
+   * 5-minute cache: a rename must show up on the next bar read. It still obeys
+   * the same caps — at most {@link TITLE_IDS_MAX} ids, {@link TITLE_READ_CHUNK}
+   * per observation and the request's wall-clock budget (issues #8 / #21).
+   * @param {string[]} sessionIds - ids whose Host list row carried no title.
+   * @returns {Promise<Map<string, string>>} id → title for those that answered.
+   */
+  async readLiveTitles(sessionIds) {
+    const wanted = [...new Set(sessionIds ?? [])]
+      .filter((id) => typeof id === 'string' && id !== '')
+      .slice(0, TITLE_IDS_MAX);
+    const titles = new Map();
+    if (wanted.length === 0) return titles;
+    const deadline = Date.now() + this.titleBudgetMs;
+    for (let index = 0; index < wanted.length; index += this.titleReadChunk) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const chunk = wanted.slice(index, index + this.titleReadChunk);
+      let read;
+      try {
+        read = await this.readTitlesWithin(chunk, remaining);
+      } catch {
+        read = null;
+      }
+      if (!read) break;
+      for (const [sessionId, title] of read) {
+        if (typeof title === 'string' && title.trim() !== '') titles.set(sessionId, title);
+      }
+    }
+    return titles;
+  }
+
+  /**
+   * Display names for a set of executor rows, derived at read time.
+   *
+   * An auto-labelled session executor follows the current Host session title
+   * (`title`, else `displayTitle`, else the bounded title read above). A manual
+   * label is never changed. When the live list is unreadable, the session is
+   * gone from it, or no usable title arrives, the stored label is kept: a row
+   * never becomes empty or 「未命名」. Nothing is written to storage.
+   * @param {object[]} rows - executor (or bar) rows.
+   * @param {Map<string, any>|null} live - sessionId → Host list row; null when unreadable.
+   * @returns {Promise<Map<string, string>>} executor id → display label.
+   */
+  async displayLabels(rows, live) {
+    const list = Array.isArray(rows) ? rows : [];
+    const labels = new Map();
+    for (const row of list) {
+      if (!row || typeof row.id !== 'string') continue;
+      if (typeof row.label === 'string') labels.set(row.id, row.label);
+    }
+    if (!(live instanceof Map) || list.length === 0) return labels;
+    const titles = new Map();
+    const missing = [];
+    for (const row of list) {
+      if (!row || typeof row.id !== 'string') continue;
+      if (row.kind === 'human' || typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+      if (row.labelSource === 'manual') continue;
+      const liveRow = live.get(row.sessionId);
+      // Gone from the Host list (orphaned): keep the label it already had.
+      if (!liveRow) continue;
+      const title = titleFromSessionRow(liveRow);
+      if (title) titles.set(row.sessionId, title);
+      else if (!missing.includes(row.sessionId)) missing.push(row.sessionId);
+    }
+    if (missing.length) {
+      const read = await this.readLiveTitles(missing);
+      for (const [sessionId, title] of read) if (!titles.has(sessionId)) titles.set(sessionId, title);
+    }
+    for (const row of list) {
+      if (!row || typeof row.id !== 'string') continue;
+      if (row.kind === 'human' || typeof row.sessionId !== 'string' || row.sessionId === '') continue;
+      if (row.labelSource === 'manual') continue;
+      const title = titles.get(row.sessionId) ?? '';
+      if (!followsTitle(row, title, this.legacyTitleLabels)) continue;
+      const folded = labelFromTitle(title);
+      if (folded) labels.set(row.id, folded);
+    }
+    return labels;
+  }
+
+  /**
+   * Copies of executor rows carrying their derived `displayLabel`; the
+   * compatible `label` field carries the same display name so existing clients
+   * follow a rename without knowing about the new field. Stored rows and old
+   * events are untouched.
+   * @param {object[]} rows - executor rows.
+   * @returns {Promise<object[]>} decorated copies.
+   */
+  async decorateExecutors(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    const hasSession = list.some((row) => row && typeof row.sessionId === 'string' && row.sessionId !== '');
+    const live = hasSession ? await this.liveSessions() : null;
+    const labels = await this.displayLabels(list, live);
+    return list.map((row) => {
+      const label = labels.get(row?.id) ?? row?.label ?? '';
+      return { ...row, label, displayLabel: label };
+    });
+  }
+
+  /**
+   * Copies of timeline events whose executor name reflects the latest label.
+   * The stored `text` remains the historical fact (requirement: attach text is
+   * not rewritten); `displayText` is the read-time view for the timeline.
+   * @param {object[]} events - timeline events.
+   * @param {Map<string, string>} labelsById - executor id → current display name.
+   * @returns {object[]} decorated copies.
+   */
+  decorateEvents(events, labelsById = new Map()) {
+    if (!Array.isArray(events)) return events;
+    return events.map((event) => {
+      if (!event || event.kind !== 'attach' || !event.refId) return event;
+      const label = labelsById.get(event.refId);
+      if (!label) return event;
+      return { ...event, displayText: `添加「${label}」` };
+    });
   }
 
   /**
@@ -328,8 +513,8 @@ export class ExecutorService {
   }
 
   /**
-   * One session's title and activity. The Host session list carries no title,
-   * so the title comes from the log-backed title read.
+   * One session's title and activity. Prefer a title the Host list row itself
+   * carries; older Hosts carry none, so fall back to the log-backed title read.
    * @param {string} sessionId - session.
    * @returns {Promise<{exists: boolean, title?: string, updatedAt?: number}>} the summary.
    */
@@ -337,7 +522,7 @@ export class ExecutorService {
     try {
       const sessions = await this.listSessions();
       const found = sessions.find((session) => session.sessionId === sessionId);
-      const title = await this.readOneTitle(sessionId);
+      const title = titleFromSessionRow(found) || await this.readOneTitle(sessionId);
       if (!found) return { exists: false, title };
       return { exists: true, title, updatedAt: found.updatedAt };
     } catch {
