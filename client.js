@@ -607,6 +607,8 @@ window.__ModuleLoader__.load({
     .gg-drawer-meta{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:12px;font-size:11px;color:var(--dsw-alias-label-tertiary)}
     .gg-split{display:flex;gap:6px;align-items:center;margin:2px 0 0;padding:6px;border-radius:10px;background:var(--dsw-alias-bg-layer-2)}
     .gg-split .gg-spacer{flex:1}
+    .gg-place{flex-wrap:wrap}
+    .gg-place .gg-btn.block{flex:1 1 auto;width:auto;min-width:0}
     /* ---- session bar ---------------------------------------------------- */
     .gg-bar-sessions{width:300px;flex:none;border-left:1px solid var(--dsw-alias-border-l2);overflow:auto;padding:16px;background:var(--dsw-alias-bg-base);display:flex;flex-direction:column;gap:14px}
     /* Phone sheet: the toggle is the only visible row while collapsed. */
@@ -1012,13 +1014,13 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * The tasks already planned for a day, as far as this page knows: today's rows
-     * say it for themselves; for 明天 / 后天 / 大后天 the plan rows this page
-     * wrote say it. A task planned only from another page is unknown here; the
-     * API refuses the duplicate and the error banner shows it.
+     * The tasks already planned for a day: today's rows say it for themselves;
+     * for 明天 / 后天 / 大后天 the day rows read from the host (`GET /today?date=`)
+     * say it. Keeping that source on the host means a page refresh still knows
+     * what is already planned.
      * @param {string} day - the target day.
      * @param {any[]} todayRows - today's rows.
-     * @param {Array<{taskId: string, day: string}>} [extraRows] - plan rows this page wrote.
+     * @param {Array<{taskId: string, day: string}>} [extraRows] - the future days' rows.
      * @returns {Set<string>} task ids planned for that day.
      */
     function plannedFor(day, todayRows, extra = []) {
@@ -1091,10 +1093,10 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gg-intent' }, h(Icon, { name: 'route', small: true }),
             h('input', {
               value: row.intent, placeholder: '推到：今天要推到哪一步', 'aria-label': '推到哪', 'data-testid': 'gg-day-intent',
-              onChange: (event) => onIntent(task.id, event.target.value),
+              onChange: (event) => onIntent(task.id, event.target.value, planDay),
               // Clicking away (the natural gesture) flushes the debounced write
               // immediately; there is no separate "save" to forget.
-              onBlur: () => onIntentCommit(task.id),
+              onBlur: () => onIntentCommit(task.id, planDay),
               onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
             })),
           mine.length
@@ -1131,7 +1133,7 @@ window.__ModuleLoader__.load({
               'aria-pressed': row.pushed ? 'true' : 'false', 'data-testid': 'gg-day-push',
               'aria-label': row.pushed ? '今天已推动，再点取消' : '推动',
               title: row.pushed ? '今天推动了这件事（再点一次取消）' : '今天推动了这件事',
-              onClick: (event) => { event.stopPropagation(); onPushed(task.id, !row.pushed); },
+              onClick: (event) => { event.stopPropagation(); onPushed(task.id, !row.pushed, planDay); },
             }, h(Icon, { name: 'check', small: true }), h('span', { className: 'lbl' }, '推动')),
             h('div', {
               role: 'group', 'aria-label': '安排日期', className: 'gg-seg',
@@ -1157,13 +1159,13 @@ window.__ModuleLoader__.load({
             h('span', { style: { flex: 1 } }),
             h('span', { className: 'gg-more' },
               h(Btn, { icon: 'up', variant: 'ghost', 'data-act': 'day-up', title: '上移一位', 'aria-label': '上移一位', disabled: index === 0,
-                onClick: (event) => { event.stopPropagation(); onMove(task.id, index); } }, '↑ 上移'),
+                onClick: (event) => { event.stopPropagation(); onMove(task.id, index, planDay); } }, '↑ 上移'),
               index < rows.length - 1
                 ? h(Btn, { icon: 'down', variant: 'ghost', 'data-act': 'day-down', title: '下移一位', 'aria-label': '下移一位',
-                  onClick: (event) => { event.stopPropagation(); onMove(task.id, index + 2); } }, '↓ 下移')
+                  onClick: (event) => { event.stopPropagation(); onMove(task.id, index + 2, planDay); } }, '↓ 下移')
                 : null,
               h(Btn, { icon: 'close', variant: 'ghost danger', 'data-act': 'day-remove', title: '从今天拿掉（任务本身还在，可撤销）',
-                'aria-label': '移出当天', onClick: (event) => { event.stopPropagation(); onRemove(task.id); } }, '移出当天'))));
+                'aria-label': '移出当天', onClick: (event) => { event.stopPropagation(); onRemove(task.id, planDay); } }, '移出当天'))));
       };
 
       /** The live evening prompt: today's rows that were not pushed. */
@@ -1775,6 +1777,7 @@ window.__ModuleLoader__.load({
       onRenameExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
+      onSchedule, dayPlans = [],
     }) {
       if (!task) {
         return h('div', { className: 'gg-side empty' },
@@ -1830,13 +1833,30 @@ window.__ModuleLoader__.load({
             h(Btn, { icon: 'close', variant: 'ghost', onClick: () => onSetStatus('dropped') }, '关闭'),
             h(Btn, { icon: park ? 'undo' : 'pause', variant: 'ghost', onClick: () => (park ? onUnpark(task.id) : onPark(task)) }, park ? '恢复' : '暂停'))
           : null,
-        // Where does this go? 加入今天 (execution layer). The drawer is where a
-        // task is read.
+        // Where does this go? 加入今天 (execution layer) and 明天 / 后天 / 大后天
+        // (plan a day through the same POST /today). The drawer is where a task is
+        // read; a day already planned stays marked, from the host's day rows.
         open && onAddToday
           ? h('div', { className: 'gg-split gg-place', style: { marginTop: 8 } },
             h(Btn, { icon: 'today', variant: inToday ? 'ghost' : 'primary', className: 'block', disabled: Boolean(inToday),
               'data-act': 'drawer-add-today', onClick: () => onAddToday(task.id) },
-            inToday ? '已在今天' : '加入今天'))
+            inToday ? '已在今天' : '加入今天'),
+            onSchedule ? h('div', {
+              role: 'group', 'aria-label': '排到以后', className: 'gg-seg',
+              'data-testid': 'gg-drawer-schedule',
+            },
+            [1, 2, 3].map((offset) => {
+              const day = dayFromToday(offset);
+              const planned = plannedFor(day, [], dayPlans).has(task.id);
+              return h('button', {
+                key: offset, type: 'button', className: 'gg-seg-b',
+                'data-act': 'drawer-schedule-day', 'data-offset': String(offset), 'data-day': day,
+                'aria-pressed': planned ? 'true' : 'false', 'aria-label': `排到${dayLabel(offset)}`,
+                disabled: planned,
+                title: planned ? `已经排在${dayWord(offset)}` : `排到${dayLabel(offset)}`,
+                onClick: (event) => { event.stopPropagation(); if (!planned) onSchedule(task.id, day); },
+              }, dayWord(offset));
+            })) : null)
           : null,
         receipt ? h('div', { className: 'gg-card', 'data-testid': 'gg-receipt' },
           h('h3', null, '回执 · 等你判断'),
@@ -2622,6 +2642,15 @@ window.__ModuleLoader__.load({
       /** Today's rows (today's slots, ordered by today's queue). */
       const [todayRows, setTodayRows] = React.useState([]);
       /**
+       * The next three days' rows (明天 / 后天 / 大后天), keyed by day, read from
+       * `GET /today?date=`: the drawer's planned marks and the 今日 day switch use
+       * them, so a page refresh still knows what is already planned.
+       */
+      const [aheadRows, setAheadRows] = React.useState({});
+      /** Every planned slot on those days (`{taskId, day}`), for 安排日期 / 抽屉. */
+      const dayPlans = React.useMemo(() => Object.entries(aheadRows).flatMap(([day, rows]) =>
+        (Array.isArray(rows) ? rows : []).map((row) => ({ taskId: row.taskId, day }))), [aheadRows]);
+      /**
        * The day being arranged: null = 今天 (the live execution list), else the
        * target day's `YYYY-MM-DD`. It is an arrangement lens, not a calendar
        * (EXECUTION-MODEL §10): it lists that day's slots — empty until a row is
@@ -3129,7 +3158,8 @@ window.__ModuleLoader__.load({
         const isCurrent = () => seq === refreshSeq.current;
         try {
           const yesterday = localDayOf(Date.now() - 86_400_000);
-          const [graphList, , inboxTasks, tail] = await Promise.all([
+          const aheadDays = [1, 2, 3].map((offset) => dayFromToday(offset));
+          const [graphList, , inboxTasks, tail, ...aheadLists] = await Promise.all([
             call('/graphs'),
             // Today first: its sweep (unfinished earlier days → today) must land
             // before the open graph's board is read, or the board's first paint
@@ -3137,6 +3167,9 @@ window.__ModuleLoader__.load({
             todayCall(),
             call('/inbox'),
             call(`/today?date=${encodeURIComponent(yesterday)}`).catch(() => []),
+            // 明天 / 后天 / 大后天: server rows for the drawer's planned marks and
+            // the 今日 day switch; a refresh restores both.
+            ...aheadDays.map((day) => call(`/today?date=${encodeURIComponent(day)}`).catch(() => [])),
           ]);
           // A newer refresh owns the page now: its graph list is the truth.
           if (!isCurrent()) return;
@@ -3144,6 +3177,10 @@ window.__ModuleLoader__.load({
           setGraphsLoaded(true);
           setInbox(inboxTasks);
           setYesterdayIds((tail ?? []).map((row) => row.taskId));
+          setAheadRows(Object.fromEntries(aheadDays.map((day, index) => [
+            day,
+            Array.isArray(aheadLists[index]) ? aheadLists[index] : [],
+          ])));
           const ranked = [...graphList].sort((left, right) => right.updatedAt - left.updatedAt);
           const wanted = id ?? stateRef.current.graphId;
           const next = wanted && graphList.some((item) => item.id === wanted) ? wanted : (ranked[0]?.id ?? graphList[0]?.id ?? null);
@@ -3670,9 +3707,6 @@ window.__ModuleLoader__.load({
         return () => document.removeEventListener('keydown', onKey);
       }, []);
 
-      /** Days this page planned a task for (taskId + day), for the 安排 segment (§13). */
-      const [dayPlans, setDayPlans] = React.useState([]);
-
       /** Flash one row after a write, so a move is visible even when the order did not change. */
       const flash = (taskId) => {
         setMovedId(taskId);
@@ -3685,54 +3719,74 @@ window.__ModuleLoader__.load({
         await call('/today', 'POST', { taskId });
       }, '已加入今天');
 
-      /** Move one row to a 1-based position in today's list (§5 full renumber). */
-      const moveToday = (taskId, position) => run(async () => {
+      /** Move one row to a 1-based position in a day's list (§5 full renumber). */
+      const moveToday = (taskId, position, date) => run(async () => {
         flash(taskId);
-        await call(`/today/${taskId}/move`, 'POST', { position });
+        await call(`/today/${taskId}/move`, 'POST', { position, ...(date ? { date } : {}) });
       });
 
       /** The ✓ (§7): flips the day's push mark; the task's status is untouched. */
-      const setPushed = (taskId, pushed) => {
-        setTodayRows((rows) => rows.map((row) => (row.taskId === taskId ? { ...row, pushed } : row)));
-        return run(() => call(`/today/${taskId}/pushed`, 'POST', { pushed }));
+      const setPushed = (taskId, pushed, date) => {
+        if (!date) setTodayRows((rows) => rows.map((row) => (row.taskId === taskId ? { ...row, pushed } : row)));
+        return run(() => call(`/today/${taskId}/pushed`, 'POST', { pushed, ...(date ? { date } : {}) }));
       };
 
       /**
-       * ▼ 安排日期 on a today row: give the same task another execution day (§2.2;
-       * a task may be planned for several days). The row stays in today.
+       * 排到某天: give the task another execution day (§2.2; a task may be planned
+       * for several days). Used by a today row's 安排日期 and the drawer's day
+       * buttons; the row (if any) stays where it is.
        * @param {string} taskId - the task.
        * @param {string} date - the target day (明天 / 后天 / 大后天).
        */
       const scheduleTodayRow = (taskId, date) => run(async () => {
-        await call('/today', 'POST', { taskId, date });
-        setDayPlans((rows) => [...rows, { taskId, day: date }]);
+        const added = await call('/today', 'POST', { taskId, date });
+        // Show the plan at once; the refresh that follows replaces it with the
+        // host's ordered rows for that day.
+        setAheadRows((rows) => ({
+          ...rows,
+          [date]: [...(rows[date] ?? []), added ?? { taskId, day: date }],
+        }));
       }, `已排到${dayWord(dayOffset(date))}`);
 
       /**
-       * Keep the sentence of one today row. Every keystroke updates the row
-       * locally (so the input never lags) and the write is debounced; a blur
-       * flushes it immediately, so clicking away never loses the sentence.
+       * Keep the sentence of one row. Every keystroke updates the row locally
+       * (so the input never lags) and the write is debounced; a blur flushes it
+       * immediately, so clicking away never loses the sentence. `date` names a
+       * future day's row; absent is today.
        */
       const intentRef = React.useRef({ timer: null, pending: new Map() });
-      const flushIntent = React.useCallback(async (taskId) => {
+      const flushIntent = React.useCallback(async (taskId, date) => {
         const pending = intentRef.current.pending;
-        if (!pending.has(taskId)) return;
-        const intent = pending.get(taskId);
-        pending.delete(taskId);
+        const key = `${date ?? ''}:${taskId}`;
+        if (!pending.has(key)) return;
+        const intent = pending.get(key);
+        pending.delete(key);
         try {
-          await call(`/today/${taskId}/intent`, 'POST', { intent });
-          setTodayRows(await call('/today'));
+          await call(`/today/${taskId}/intent`, 'POST', { intent, ...(date ? { date } : {}) });
+          if (date) {
+            const rows = await call(`/today?date=${encodeURIComponent(date)}`);
+            setAheadRows((current) => ({ ...current, [date]: Array.isArray(rows) ? rows : [] }));
+          } else {
+            setTodayRows(await call('/today'));
+          }
         } catch (cause) {
           setError(cause.message);
         }
       }, []);
-      const setIntent = (taskId, intent) => {
-        setTodayRows((rows) => rows.map((row) => (row.taskId === taskId ? { ...row, intent } : row)));
-        intentRef.current.pending.set(taskId, intent);
+      const setIntent = (taskId, intent, date) => {
+        if (date) {
+          setAheadRows((current) => ({
+            ...current,
+            [date]: (current[date] ?? []).map((row) => (row.taskId === taskId ? { ...row, intent } : row)),
+          }));
+        } else {
+          setTodayRows((rows) => rows.map((row) => (row.taskId === taskId ? { ...row, intent } : row)));
+        }
+        intentRef.current.pending.set(`${date ?? ''}:${taskId}`, { taskId, date, intent });
         if (intentRef.current.timer) clearTimeout(intentRef.current.timer);
         intentRef.current.timer = setTimeout(() => {
           intentRef.current.timer = null;
-          for (const id of [...intentRef.current.pending.keys()]) void flushIntent(id);
+          for (const entry of [...intentRef.current.pending.values()]) void flushIntent(entry.taskId, entry.date);
         }, 600);
       };
       React.useEffect(() => () => {
@@ -3947,18 +4001,22 @@ return h('div', { className: 'gg-page' },
                 view === 'inbox' ? h('span', { className: 'gg-dim', style: { fontSize: 12 } }, '按 / 聚焦输入框') : null,
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
-                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups, candidates, selected,
+                rows: planDay ? (aheadRows[planDay] ?? []) : todayRows,
+                tasks: inventory, links, executors: displayExecutors, execGroups, candidates, selected,
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
                 onOpen: openTask,
                 onMove: moveToday,
                 // 移出 is one click and reversible: the toast carries the undo back
-                // (undo plans today again; the same-day sweep never re-adds a removed
-                // row, §3.1).
-                onRemove: (taskId) => void runUndoable(() => call(`/today/${taskId}`, 'DELETE'), '已移出今天',
-                  async () => { await call('/today', 'POST', { taskId }); }, '已放回今天'),
+                // (undo plans the day again; the same-day sweep never re-adds a
+                // removed row, §3.1).
+                onRemove: (taskId, date) => void runUndoable(
+                  () => call(`/today/${taskId}${date ? `?date=${encodeURIComponent(date)}` : ''}`, 'DELETE'),
+                  date ? `已移出${dayWord(dayOffset(date))}` : '已移出今天',
+                  async () => { await call('/today', 'POST', { taskId, ...(date ? { date } : {}) }); },
+                  date ? `已放回${dayWord(dayOffset(date))}` : '已放回今天'),
                 onIntent: setIntent,
-                onIntentCommit: (taskId) => void flushIntent(taskId),
+                onIntentCommit: (taskId, date) => void flushIntent(taskId, date),
                 onPushed: setPushed,
                 onSchedule: scheduleTodayRow,
                 dayPlans,
@@ -4083,10 +4141,13 @@ return h('div', { className: 'gg-page' },
               onJudge: judge,
               onAddToday: (taskId) => void addToToday(taskId),
               inToday: todayRows.some((row) => row.taskId === selectedTask.id),
+              onSchedule: scheduleTodayRow,
+              dayPlans,
               onMoveTask: (task) => setModal({ kind: 'move', task }),
             }) : null),
           // The footer is a hints strip, not a second action bar: while the drawer is
-          // open it already carries 加入今天 / 交给 Agent / 加上游 / 移到… / 添加执行者.
+          // open it already carries 加入今天 / 明天 / 后天 / 大后天 / 交给 Agent /
+          // 加上游 / 移到… / 添加执行者.
           // It sits on the shell (not inside the scrolling body) so it stays put.
           h('footer', { className: 'gg-foot' },
             h(Icon, { name: selectedTask ? 'spark' : 'graph', small: true }),
