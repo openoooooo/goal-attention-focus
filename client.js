@@ -3032,6 +3032,96 @@ window.__ModuleLoader__.load({
       }, []);
 
       /**
+       * Per-task collapse toggles in flight: taskId → `{ desired, confirmed,
+       * running }`. The tree paints `desired` optimistically; the async loop
+       * serializes PATCHes per task so rapid clicks settle on the last value and
+       * never race on the server (issue #36).
+       */
+      const collapsePending = React.useRef(new Map());
+
+      /** Update a task's fields in every local copy the page renders. */
+      const patchTaskLocal = React.useCallback((taskId, fields) => {
+        setTasks((current) => current.map((task) => (task?.id === taskId ? { ...task, ...fields } : task)));
+        setTodayRows((current) => current.map((row) => (
+          row?.task?.id === taskId ? { ...row, task: { ...row.task, ...fields } } : row
+        )));
+        setInbox((current) => current.map((task) => (task?.id === taskId ? { ...task, ...fields } : task)));
+        setDetail((current) => (
+          current?.task?.id === taskId ? { ...current, task: { ...current.task, ...fields } } : current
+        ));
+      }, []);
+
+      /** Overlay an in-flight optimistic collapse value on freshly loaded tasks. */
+      const withPendingCollapses = React.useCallback((list) => {
+        if (!Array.isArray(list) || collapsePending.current.size === 0) return list;
+        return list.map((task) => {
+          const entry = task && collapsePending.current.get(task.id);
+          return entry && Boolean(task.collapsed) !== entry.desired ? { ...task, collapsed: entry.desired } : task;
+        });
+      }, []);
+
+      /** The same overlay for today rows, whose task is nested under `row.task`. */
+      const withPendingCollapseRows = React.useCallback((rows) => {
+        if (!Array.isArray(rows) || collapsePending.current.size === 0) return rows;
+        return rows.map((row) => {
+          const entry = row?.task && collapsePending.current.get(row.task.id);
+          return entry && Boolean(row.task.collapsed) !== entry.desired
+            ? { ...row, task: { ...row.task, collapsed: entry.desired } }
+            : row;
+        });
+      }, []);
+
+      /**
+       * Toggle one task's branch immediately (caret / arrow keys) and PATCH it.
+       *
+       * The tree repaints on the local state at once, so expand/collapse never
+       * waits for the full-page refresh (issue #36). A failed write rolls back
+       * to the last server-confirmed value and reports the error; a second click
+       * during an in-flight PATCH queues the next desired value instead of
+       * racing it, so rapid clicks always settle on the last one clicked.
+       * @param {object} task - the task row whose branch toggles.
+       * @returns {void}
+       */
+      const toggleCollapsed = (task) => {
+        const id = task?.id;
+        if (typeof id !== 'string' || id === '') return;
+        const pending = collapsePending.current;
+        let entry = pending.get(id);
+        if (!entry) {
+          entry = { desired: Boolean(task.collapsed), confirmed: Boolean(task.collapsed), running: false };
+          pending.set(id, entry);
+        }
+        entry.desired = !entry.desired;
+        patchTaskLocal(id, { collapsed: entry.desired });
+        if (entry.running) return;
+        entry.running = true;
+        void (async () => {
+          try {
+            while (true) {
+              const target = entry.desired;
+              try {
+                const updated = await call(`/tasks/${id}`, 'PATCH', { collapsed: target });
+                entry.confirmed = updated?.collapsed !== undefined ? Boolean(updated.collapsed) : target;
+                if (entry.desired !== target) continue; // a newer click owns the result
+                patchTaskLocal(id, { collapsed: entry.confirmed });
+                setError(null);
+                break;
+              } catch (cause) {
+                if (entry.desired !== target) continue; // retry with the latest click
+                entry.desired = entry.confirmed;
+                patchTaskLocal(id, { collapsed: entry.confirmed });
+                setError(cause?.message ?? '折叠状态没有保存');
+                break;
+              }
+            }
+          } finally {
+            entry.running = false;
+            pending.delete(id);
+          }
+        })();
+      };
+
+      /**
        * Load one graph: tasks, links, executors and events, then its session bar.
        * The bar always reloads: it is the thing a judgement changes, and a stale
        * bar ("still 等你" after 接受) is what the old `quiet` refresh caused.
@@ -3053,7 +3143,7 @@ window.__ModuleLoader__.load({
         // A newer refresh/switch owns the page: its graph must not be overwritten
         // by a board that was requested earlier (the stale-response race).
         if (!isCurrent()) return;
-        setTasks(board.tasks);
+        setTasks(withPendingCollapses(board.tasks));
         setLinks(board.links);
         setExecutors(board.executors);
         setEvents(board.events ?? {});
@@ -3064,7 +3154,7 @@ window.__ModuleLoader__.load({
         // `setBar(promise)` would store the promise (our own POSTs resolve to
         // `undefined`, which would blank the bar the same way).
         await loadBar(id);
-      }, [loadBar]);
+      }, [loadBar, withPendingCollapses]);
 
       /**
        * Re-read the open task's detail (events, upstream, and `reviewedAt` — the
@@ -3105,9 +3195,9 @@ window.__ModuleLoader__.load({
         const json = await response.json().catch(() => null);
         if (!response.ok || !json?.ok) throw new Error(json?.message || `HTTP ${response.status}`);
         // `data` is today's rows; legacy `next` / `blocked` fields are ignored.
-        setTodayRows(Array.isArray(json.data) ? json.data : []);
+        setTodayRows(withPendingCollapseRows(Array.isArray(json.data) ? json.data : []));
         return json.data;
-      }, []);
+      }, [withPendingCollapseRows]);
 
       /** Newest refresh wins: an older response must not repaint the page. */
       const refreshSeq = React.useRef(0);
@@ -3721,7 +3811,7 @@ window.__ModuleLoader__.load({
         pending.delete(taskId);
         try {
           await call(`/today/${taskId}/intent`, 'POST', { intent });
-          setTodayRows(await call('/today'));
+          setTodayRows(withPendingCollapseRows(await call('/today')));
         } catch (cause) {
           setError(cause.message);
         }
@@ -4000,7 +4090,7 @@ return h('div', { className: 'gg-page' },
                       else setModal({ kind: 'move', task });
                     },
                     showMove: (task) => setModal({ kind: 'move', task }),
-                    onToggle: (task) => void run(() => call(`/tasks/${task.id}`, 'PATCH', { collapsed: !task.collapsed })),
+                    onToggle: toggleCollapsed,
                     onAddChild: (task) => setModal({ kind: 'create', parent: task }),
                     onAddToday: (task) => void addToToday(task.id),
                     dropHint, drag,

@@ -161,6 +161,119 @@ test('board and task detail carry current executor names while stored attach tex
   }
 });
 
+test('board, task detail and sessionbar never wait on slow title reads, and one background read serves them', async () => {
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now: () => 1000 });
+  const { ReceiptService } = await import('../host/receipts.mjs');
+  const { SessionBar } = await import('../host/sessionbar.mjs');
+  const sessions = Array.from({ length: 20 }, (_, index) => ({
+    sessionId: `s${index}`, updatedAt: index + 1, running: false, blank: false, cwd: '/w1',
+  }));
+  let clock = 10_000;
+  let prefix = '原标题';
+  let slow = false;
+  let reads = 0;
+  let active = 0;
+  let maxActive = 0;
+  const executors = new ExecutorService(service, {
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    listWorkspaces: () => WORKSPACES,
+    titlesFor: async (ids, signal) => {
+      reads += 1;
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        if (slow) {
+          await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 2000);
+            signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+          });
+        }
+        return new Map(ids.map((id) => [id, `${prefix} ${id}`]));
+      } finally {
+        active -= 1;
+      }
+    },
+    titleBudgetMs: 120,
+    liveTitleCacheTtlMs: 15_000,
+    now: () => clock,
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const parent = await service.createTask({ graphId: graph.id, title: 'parent' });
+  const child = await service.createTask({ graphId: graph.id, parentId: parent.id, title: 'child' });
+  for (let index = 0; index < 20; index += 1) {
+    await executors.attach(index < 10 ? parent.id : child.id, { sessionId: `s${index}` });
+  }
+  const manual = await executors.attach(child.id, { sessionId: 's0', label: '手动名' });
+  assert.equal(manual.labelSource, 'manual');
+  const receipts = new ReceiptService(service);
+  const bar = new SessionBar(service, executors, receipts);
+  const handler = createApiHandler(service, { executors, extras: { bar } });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/goal-graph/api`;
+  const timed = async (path) => {
+    const started = Date.now();
+    const response = await fetch(`${base}${path}`);
+    return { status: response.status, json: await response.json(), ms: Date.now() - started };
+  };
+  try {
+    slow = true;
+    reads = 0;
+    maxActive = 0;
+
+    const board = await timed(`/graphs/${graph.id}/board`);
+    assert.equal(board.status, 200);
+    assert.ok(board.ms < 500, `board answered in ${board.ms} ms`);
+    assert.equal(board.json.data.executors[0].label, '原标题 s0');
+    assert.equal(board.json.data.executors.find((row) => row.id === manual.id).label, '手动名');
+
+    const detail = await timed(`/tasks/${parent.id}`);
+    assert.equal(detail.status, 200);
+    assert.ok(detail.ms < 500, `task detail answered in ${detail.ms} ms`);
+    assert.ok(detail.json.data.events.some((event) => event.kind === 'attach'));
+
+    const sessionbar = await timed(`/sessionbar?graphId=${graph.id}`);
+    assert.equal(sessionbar.status, 200);
+    assert.ok(sessionbar.ms < 500, `sessionbar answered in ${sessionbar.ms} ms`);
+    const barRows = Object.values(sessionbar.json.data.groups).flat();
+    assert.equal(barRows.length, 21);
+    assert.equal(barRows.find((row) => row.sessionId === 's0' && row.label === '手动名')?.label, '手动名');
+
+    // Repeated polls while the slow read is in flight or just timed out must not
+    // stack more slow reads, and the manual label must never change.
+    await executors.waitForLiveTitleRefresh();
+    for (let index = 0; index < 5; index += 1) {
+      await timed(`/sessionbar?graphId=${graph.id}`);
+      clock += 2_000; // still inside the TTL of the recorded miss
+    }
+    assert.equal(reads, 1, 'one bounded background observation serves every hot route and poll');
+    assert.equal(maxActive, 1, 'slow title reads never run concurrently');
+
+    // After the TTL the next request still answers fast with the old names and
+    // schedules one refresh; the poll after it shows the renamed titles while
+    // the manual label stays pinned.
+    slow = false;
+    prefix = '新标题';
+    clock += 20_000;
+    const staleBoard = await timed(`/graphs/${graph.id}/board`);
+    assert.ok(staleBoard.ms < 500);
+    assert.equal(staleBoard.json.data.executors[0].label, '原标题 s0');
+    await executors.waitForLiveTitleRefresh();
+    const freshBoard = await timed(`/graphs/${graph.id}/board`);
+    assert.equal(freshBoard.json.data.executors[0].label, '新标题 s0');
+    assert.equal(freshBoard.json.data.executors.find((row) => row.id === manual.id).label, '手动名');
+    const freshBar = await timed(`/sessionbar?graphId=${graph.id}`);
+    const freshRows = Object.values(freshBar.json.data.groups).flat();
+    assert.ok(freshRows.filter((row) => row.id !== manual.id && row.sessionId).every((row) => row.label.startsWith('新标题')));
+    assert.equal(freshRows.find((row) => row.id === manual.id).label, '手动名');
+    assert.equal(maxActive, 1, 'refreshes stay sequential');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('legacy next rows stay readable through GET but have no write route', async () => {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now: () => 1000 });

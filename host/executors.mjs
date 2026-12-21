@@ -34,6 +34,19 @@ export const TITLE_CACHE_TTL_MS = 5 * 60_000;
 export const TITLE_EMPTY_TTL_MS = 60_000;
 
 /**
+ * How long a live display label's title is reused before a background refresh.
+ *
+ * The session bar polls every 3 s: waiting for a log-backed title fold on each
+ * poll kept the host busy in slow reads forever (issue #36). A short TTL keeps
+ * a rename landing within this window while one bounded background observation
+ * is shared by every request that needs it.
+ */
+export const LIVE_TITLE_CACHE_TTL_MS = 15_000;
+
+/** Upper bound of entries kept in either in-process title cache. */
+export const TITLE_CACHE_MAX_ENTRIES = 500;
+
+/**
  * A mount label derived from a session title: first sentence, clipped.
  * @param {string} title - the session's own title.
  * @returns {string} a short label, or '' when there is nothing usable.
@@ -111,10 +124,14 @@ export class ExecutorService {
    * @param {number} [options.titleBudgetMs] - one title-fill request's wall clock.
    * @param {number} [options.titleReadChunk] - sessions per bounded observation.
    * @param {number} [options.titleCacheTtlMs] - how long a read title is reused.
+   * @param {number} [options.liveTitleCacheTtlMs] - how long a live display title is reused.
+   * @param {number} [options.titleCacheMaxEntries] - bound on cached title entries.
+   * @param {() => number} [options.now] - clock (tests inject a controllable one).
    */
   constructor(service, {
     listSessions, listWorkspaces, titlesFor, listLiveSessions,
     titleBudgetMs = TITLE_BUDGET_MS, titleReadChunk = TITLE_READ_CHUNK, titleCacheTtlMs = TITLE_CACHE_TTL_MS,
+    liveTitleCacheTtlMs = LIVE_TITLE_CACHE_TTL_MS, titleCacheMaxEntries = TITLE_CACHE_MAX_ENTRIES, now = Date.now,
   }) {
     this.service = service;
     this.listSessions = listSessions;
@@ -125,6 +142,9 @@ export class ExecutorService {
     this.titleBudgetMs = titleBudgetMs;
     this.titleReadChunk = Math.max(1, titleReadChunk);
     this.titleCacheTtlMs = titleCacheTtlMs;
+    this.liveTitleCacheTtlMs = liveTitleCacheTtlMs;
+    this.titleCacheMaxEntries = Math.max(1, Math.floor(titleCacheMaxEntries) || TITLE_CACHE_MAX_ENTRIES);
+    this.now = typeof now === 'function' ? now : Date.now;
     /**
      * Folded titles by session id, with the time they were read. The picker is
      * reopened repeatedly in one session; folding the same logs again every
@@ -132,6 +152,18 @@ export class ExecutorService {
      * cached too, so a session without one is not re-read on every open.
      */
     this.titleCache = new Map();
+    /**
+     * Live display titles for auto-labelled mounts (issue #36): sessionId →
+     * `{ title, at }`. Read requests never wait on the log-backed title reader;
+     * they serve this cache (stale values included while a refresh runs) and
+     * schedule at most one bounded background refresh per id.
+     */
+    this.liveTitleCache = new Map();
+    /** Ids queued for the single background refresh loop, in request order. */
+    this.liveTitleQueue = [];
+    this.liveTitleQueued = new Set();
+    this.liveTitleInFlight = new Set();
+    this.liveTitleRefreshPromise = null;
     /**
      * Legacy rows (no `labelSource`) whose unfolded label matched their title:
      * remembered so a later rename keeps following instead of snapping back to
@@ -284,12 +316,13 @@ export class ExecutorService {
   }
 
   /**
-   * One fresh bounded title observation for live display labels.
+   * One fresh bounded title observation, chunked and capped.
    *
-   * Unlike `titles()` (the picker's read), this is not served from the long
-   * 5-minute cache: a rename must show up on the next bar read. It still obeys
-   * the same caps — at most {@link TITLE_IDS_MAX} ids, {@link TITLE_READ_CHUNK}
-   * per observation and the request's wall-clock budget (issues #8 / #21).
+   * Kept as the direct bounded reader (tests and callers that explicitly want
+   * an awaited observation); request paths use {@link lookupLiveTitles} so a
+   * slow log read never holds an HTTP response (issue #36). It obeys the same
+   * caps — at most {@link TITLE_IDS_MAX} ids, {@link TITLE_READ_CHUNK} per
+   * observation and the request's wall-clock budget (issues #8 / #21).
    * @param {string[]} sessionIds - ids whose Host list row carried no title.
    * @returns {Promise<Map<string, string>>} id → title for those that answered.
    */
@@ -319,13 +352,220 @@ export class ExecutorService {
   }
 
   /**
+   * How long one cached live title stays fresh.
+   * @param {{title?: string}} entry - cached live title entry.
+   * @returns {number} freshness window in milliseconds.
+   */
+  liveTitleTtl(entry) {
+    return entry?.title
+      ? this.liveTitleCacheTtlMs
+      : Math.min(this.liveTitleCacheTtlMs, TITLE_EMPTY_TTL_MS);
+  }
+
+  /**
+   * Keep one title cache bounded: refresh insertion order on write, drop
+   * expired entries when over the cap, then evict oldest entries until it fits.
+   * @param {Map<string, {title: string, at: number}>} cache - cache to trim.
+   * @param {number} at - current clock.
+   * @param {(entry: {title: string, at: number}) => number} ttlOf - freshness window per entry.
+   * @returns {void}
+   */
+  trimTitleCache(cache, at, ttlOf) {
+    if (cache.size <= this.titleCacheMaxEntries) return;
+    for (const [key, entry] of cache) {
+      if (cache.size <= this.titleCacheMaxEntries) break;
+      if (at - entry.at >= ttlOf(entry)) cache.delete(key);
+    }
+    while (cache.size > this.titleCacheMaxEntries) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+    }
+  }
+
+  /**
+   * Write one live title cache entry, keeping the cache bounded.
+   * @param {string} sessionId - session id.
+   * @param {string} title - folded title, or '' when none/unknown.
+   * @param {number} [at] - observation time.
+   * @returns {void}
+   */
+  setLiveTitleCache(sessionId, title, at = this.now()) {
+    // Re-insert so the entry is the newest in insertion order.
+    this.liveTitleCache.delete(sessionId);
+    this.liveTitleCache.set(sessionId, { title, at });
+    this.trimTitleCache(this.liveTitleCache, at, (entry) => this.liveTitleTtl(entry));
+  }
+
+  /**
+   * Record ids whose title observation failed or ran out of budget. A known
+   * title is kept (a stale display beats snapping back), and the attempt time
+   * is refreshed so the next 3 s poll backs off until the TTL instead of
+   * starting another slow read immediately.
+   * @param {string[]} sessionIds - ids that could not be read.
+   * @param {number} [at] - attempt time.
+   * @returns {void}
+   */
+  recordLiveTitleMiss(sessionIds, at = this.now()) {
+    for (const sessionId of sessionIds) {
+      const cached = this.liveTitleCache.get(sessionId);
+      this.setLiveTitleCache(sessionId, cached?.title ?? '', at);
+    }
+  }
+
+  /**
+   * Cached live display titles for a set of sessions, without waiting.
+   *
+   * Returns fresh and stale cached values (a stale one is still better than
+   * the add-time label while the refresh is in flight) and schedules a single
+   * bounded background refresh for ids that are missing or expired. A
+   * concurrent read of the same id shares that in-flight observation instead
+   * of starting another (issue #36).
+   * @param {string[]} sessionIds - ids whose Host list row carried no title.
+   * @returns {Map<string, string>} sessionId → cached title (non-empty only).
+   */
+  lookupLiveTitles(sessionIds) {
+    const now = this.now();
+    const titles = new Map();
+    const refresh = [];
+    for (const sessionId of new Set(sessionIds ?? [])) {
+      if (typeof sessionId !== 'string' || sessionId === '') continue;
+      const cached = this.liveTitleCache.get(sessionId);
+      if (cached) {
+        if (cached.title) titles.set(sessionId, cached.title);
+        if (now - cached.at < this.liveTitleTtl(cached)) continue;
+      }
+      if (!this.liveTitleInFlight.has(sessionId)) refresh.push(sessionId);
+    }
+    if (refresh.length > 0) this.scheduleLiveTitleRefresh(refresh.slice(0, TITLE_IDS_MAX));
+    return titles;
+  }
+
+  /**
+   * Queue ids for the one background refresh loop. Ids already queued or being
+   * refreshed are skipped: every id is single-flight, and batches share the
+   * same draining loop (one bounded observation at a time).
+   * @param {string[]} sessionIds - ids to refresh.
+   * @returns {void}
+   */
+  scheduleLiveTitleRefresh(sessionIds) {
+    for (const sessionId of sessionIds) {
+      if (typeof sessionId !== 'string' || sessionId === '') continue;
+      if (this.liveTitleInFlight.has(sessionId) || this.liveTitleQueued.has(sessionId)) continue;
+      this.liveTitleQueued.add(sessionId);
+      this.liveTitleQueue.push(sessionId);
+    }
+    this.ensureLiveTitleDrain();
+  }
+
+  /**
+   * Start the background drain loop when work is queued and none is running.
+   * The loop itself is never awaited by a request: failures are swallowed and
+   * the next poll retries after the cache TTL.
+   * @returns {void}
+   */
+  ensureLiveTitleDrain() {
+    if (this.liveTitleRefreshPromise || this.liveTitleQueue.length === 0) return;
+    this.liveTitleRefreshPromise = (async () => {
+      try {
+        await this.drainLiveTitleQueue();
+      } catch {
+        /* a background refresh never fails a request */
+      } finally {
+        this.liveTitleRefreshPromise = null;
+        // Ids queued as the loop ended must not sit unread.
+        if (this.liveTitleQueue.length > 0) this.ensureLiveTitleDrain();
+      }
+    })();
+  }
+
+  /**
+   * Drain queued ids in batches of at most {@link TITLE_IDS_MAX}, one batch at
+   * a time. Each batch goes through {@link refreshLiveTitles}; ids added while
+   * a batch runs wait for the next batch (still one read at a time).
+   * @returns {Promise<void>} resolves when the current queue is empty.
+   */
+  async drainLiveTitleQueue() {
+    while (this.liveTitleQueue.length > 0) {
+      const batch = [];
+      while (batch.length < TITLE_IDS_MAX && this.liveTitleQueue.length > 0) {
+        const sessionId = this.liveTitleQueue.shift();
+        this.liveTitleQueued.delete(sessionId);
+        if (this.liveTitleInFlight.has(sessionId)) continue;
+        batch.push(sessionId);
+        this.liveTitleInFlight.add(sessionId);
+      }
+      if (batch.length === 0) break;
+      try {
+        await this.refreshLiveTitles(batch);
+      } finally {
+        for (const sessionId of batch) this.liveTitleInFlight.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * One bounded background title observation that fills the live cache.
+   *
+   * Obeys the same caps as every other title read: at most
+   * {@link TITLE_IDS_MAX} ids per call, {@link TITLE_READ_CHUNK} sessions per
+   * observation, the wall-clock budget, and an AbortSignal per chunk. A
+   * successful observation records every requested id (an absent title is
+   * cached as empty so it is not re-read on every poll); a failed or overdue
+   * chunk records a backoff miss instead of clobbering a known title.
+   * @param {string[]} sessionIds - ids to observe.
+   * @returns {Promise<void>} resolves when the observation finished or stopped.
+   */
+  async refreshLiveTitles(sessionIds) {
+    const wanted = [...new Set(sessionIds ?? [])]
+      .filter((id) => typeof id === 'string' && id !== '')
+      .slice(0, TITLE_IDS_MAX);
+    if (wanted.length === 0) return;
+    const deadline = Date.now() + this.titleBudgetMs;
+    for (let index = 0; index < wanted.length; index += this.titleReadChunk) {
+      const remaining = deadline - Date.now();
+      const chunk = wanted.slice(index, index + this.titleReadChunk);
+      if (remaining <= 0) {
+        this.recordLiveTitleMiss(wanted.slice(index));
+        return;
+      }
+      let read;
+      try {
+        read = await this.readTitlesWithin(chunk, remaining);
+      } catch {
+        read = null;
+      }
+      if (!read) {
+        this.recordLiveTitleMiss(wanted.slice(index));
+        return;
+      }
+      const at = this.now();
+      for (const sessionId of chunk) {
+        const title = read.get(sessionId);
+        this.setLiveTitleCache(sessionId, typeof title === 'string' && title.trim() !== '' ? title : '', at);
+      }
+    }
+  }
+
+  /**
+   * Wait for every queued/running background live-title refresh to settle.
+   * Used by tests and shutdown paths; request handlers never call it.
+   * @returns {Promise<void>} resolves once no refresh is in flight.
+   */
+  async waitForLiveTitleRefresh() {
+    while (this.liveTitleRefreshPromise) await this.liveTitleRefreshPromise;
+  }
+
+  /**
    * Display names for a set of executor rows, derived at read time.
    *
    * An auto-labelled session executor follows the current Host session title
-   * (`title`, else `displayTitle`, else the bounded title read above). A manual
-   * label is never changed. When the live list is unreadable, the session is
-   * gone from it, or no usable title arrives, the stored label is kept: a row
-   * never becomes empty or 「未命名」. Nothing is written to storage.
+   * (`title`, else `displayTitle`, else the cached live title that a bounded
+   * background refresh keeps up to date). A slow title read is never awaited
+   * on this path: the stored or cached name is used now, and a later poll picks
+   * up the new title (issue #36). A manual label is never changed. When the
+   * live list is unreadable, the session is gone from it, or no usable title
+   * arrives, the stored label is kept: a row never becomes empty or 「未命名」.
+   * Nothing is written to storage.
    * @param {object[]} rows - executor (or bar) rows.
    * @param {Map<string, any>|null} live - sessionId → Host list row; null when unreadable.
    * @returns {Promise<Map<string, string>>} executor id → display label.
@@ -352,8 +592,8 @@ export class ExecutorService {
       else if (!missing.includes(row.sessionId)) missing.push(row.sessionId);
     }
     if (missing.length) {
-      const read = await this.readLiveTitles(missing);
-      for (const [sessionId, title] of read) if (!titles.has(sessionId)) titles.set(sessionId, title);
+      const cached = this.lookupLiveTitles(missing);
+      for (const [sessionId, title] of cached) if (!titles.has(sessionId)) titles.set(sessionId, title);
     }
     for (const row of list) {
       if (!row || typeof row.id !== 'string') continue;
@@ -448,7 +688,7 @@ export class ExecutorService {
     }
     const titles = {};
     const pending = [];
-    const now = Date.now();
+    const now = this.now();
     const unread = [];
     for (const sessionId of wanted) {
       const cached = this.titleCache.get(sessionId);
@@ -479,12 +719,16 @@ export class ExecutorService {
         pending.push(...unread.slice(index));
         break;
       }
-      const at = Date.now();
+      const at = this.now();
       for (const sessionId of chunk) {
         const title = read.get(sessionId) ?? '';
+        this.titleCache.delete(sessionId);
         this.titleCache.set(sessionId, { title, at });
         if (title) titles[sessionId] = title;
       }
+      this.trimTitleCache(this.titleCache, at, (entry) => (
+        entry.title ? this.titleCacheTtlMs : Math.min(this.titleCacheTtlMs, TITLE_EMPTY_TTL_MS)
+      ));
     }
     return { titles, pending };
   }
