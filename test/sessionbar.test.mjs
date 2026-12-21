@@ -29,7 +29,7 @@ const sessionRow = (sessionId, running, updatedAt = 1) => ({
  * @param {{sessions?: object[], fail?: boolean}} [options] - initial live list / read failure.
  * @returns {object} service, mounts, receipts, bar, live list box, domains.
  */
-function make({ sessions = [], fail = false, titlesFor } = {}) {
+function make({ sessions = [], fail = false, titlesFor, liveTitleCacheTtlMs, now, titleBudgetMs } = {}) {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now: () => T0 });
   const live = { rows: sessions, fail };
@@ -47,6 +47,9 @@ function make({ sessions = [], fail = false, titlesFor } = {}) {
       calls.titles += 1;
       return titlesFor ? titlesFor(ids, signal) : new Map();
     },
+    liveTitleCacheTtlMs,
+    titleBudgetMs,
+    now,
   });
   const receipts = new ReceiptService(service);
   const bar = new SessionBar(service, executors, receipts);
@@ -272,19 +275,37 @@ test('bar rows show the current session title for auto labels without rewriting 
   assert.equal(executors.ofTask(a.id)[0], stored, 'polling never writes the executor row');
 });
 
-test('the bar follows a rename supplied only by the bounded title reader', async () => {
+test('the bar follows a rename supplied only by the bounded title reader after the cache TTL', async () => {
+  let clock = 1000;
   let title = '旧名';
-  const { service, executors, bar } = make({
+  const { service, executors, bar, calls } = make({
     sessions: [{ sessionId: 's1', running: false, updatedAt: 1 }],
     titlesFor: async (ids) => new Map(ids.map((id) => [id, title])),
+    now: () => clock,
+    liveTitleCacheTtlMs: 10_000,
   });
   const { graph, a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1' });
+  // The first bar read returns the stored label and fills the live cache in
+  // the background; the next poll sees the cached title.
   assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '旧名');
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '旧名');
+  const readsBefore = calls.titles;
 
+  // A rename inside the TTL keeps the cached title and starts no read.
   title = '新名';
-  const listed = await bar.list({ graphId: graph.id });
-  assert.equal(rowIn(listed, 'idle', a.id).label, '新名');
+  clock += 4_000;
+  assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '旧名');
+  assert.equal(calls.titles, readsBefore, 'polling within the TTL does not reread titles');
+
+  // Past the TTL the stale title answers while one refresh runs; the next
+  // poll after it settled shows the rename.
+  clock += 8_000;
+  assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '旧名');
+  assert.equal(calls.titles, readsBefore + 1, 'expiry starts exactly one background read');
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(rowIn(await bar.list({ graphId: graph.id }), 'idle', a.id).label, '新名');
 });
 
 test('a manual label stays on the bar through a rename', async () => {
