@@ -31,6 +31,9 @@ function make(overrides = {}) {
     titleBudgetMs: overrides.titleBudgetMs,
     titleReadChunk: overrides.titleReadChunk,
     titleCacheTtlMs: overrides.titleCacheTtlMs,
+    liveTitleCacheTtlMs: overrides.liveTitleCacheTtlMs,
+    titleCacheMaxEntries: overrides.titleCacheMaxEntries,
+    now: overrides.now,
   });
   return { service, executors, domains };
 }
@@ -315,7 +318,7 @@ test('an auto label follows a rename on later reads without rewriting the stored
   assert.equal(stored.label, '头脑风暴', 'the stored label stays the add-time label');
 });
 
-test('when the Host row has no title, the bounded title read supplies a fresh rename', async () => {
+test('when the Host row has no title, the bounded title read supplies a fresh rename in the background', async () => {
   const { service, executors, state } = liveHarness('旧名');
   state.sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
   const graph = await service.createGraph({ name: 'G' });
@@ -325,6 +328,12 @@ test('when the Host row has no title, the bounded title read supplies a fresh re
   assert.equal(mount.labelSource, 'title');
 
   state.titles = new Map([['s1', '新名']]);
+  // The request path never waits for the log-backed read: it returns the
+  // stored label and refreshes the cache in the background (issue #36).
+  const [before] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(before.label, '旧名');
+  assert.equal(before.displayLabel, '旧名');
+  await executors.waitForLiveTitleRefresh();
   const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
   assert.equal(decorated.label, '新名');
   assert.equal(decorated.displayLabel, '新名');
@@ -462,4 +471,235 @@ test('attach records title vs manual source and timeline display follows the lat
   const [displayed] = executors.decorateEvents([stored], labels);
   assert.equal(displayed.text, '添加「旧名」', 'decoration copies, never rewrites text');
   assert.equal(displayed.displayText, '添加「新名」');
+});
+
+/** A manually resolved promise for holding a slow title read open in a test. */
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('display labels never wait on a slow title read and share one background refresh', async () => {
+  let slow = false;
+  let calls = 0;
+  let gate = null;
+  const sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  const { service, executors } = make({
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    titlesFor: async (ids) => {
+      calls += 1;
+      if (slow) await gate.promise;
+      return new Map(ids.map((id) => [id, slow ? '慢标题' : '旧标题']));
+    },
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+  assert.equal(calls, 1, 'attach reads the initial title once');
+  // A Host list row without a title forces the log-backed reader.
+  slow = true;
+  gate = deferred();
+  const started = Date.now();
+  const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.ok(Date.now() - started < 200, 'the request does not wait for the slow title read');
+  assert.equal(decorated.label, '旧标题', 'the stored label answers immediately');
+  // Concurrent reads for the same id share the in-flight refresh.
+  const concurrent = await Promise.all(Array.from({ length: 5 }, () => executors.decorateExecutors(executors.ofTask(task.id))));
+  assert.ok(concurrent.every(([row]) => row.label === '旧标题'));
+  assert.equal(calls, 2, 'one background observation for all concurrent reads');
+  gate.resolve();
+  await executors.waitForLiveTitleRefresh();
+  const [fresh] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(fresh.label, '慢标题');
+  assert.equal(calls, 2, 'the refreshed title is served from cache');
+});
+
+test('the live title cache keeps its old value until TTL expires, then refreshes once in the background', async () => {
+  let clock = 10_000;
+  let title = '旧标题';
+  let calls = 0;
+  let gate = null;
+  const sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  const { service, executors } = make({
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    titlesFor: async (ids) => {
+      calls += 1;
+      if (gate) await gate.promise;
+      return new Map(ids.map((id) => [id, title]));
+    },
+    now: () => clock,
+    liveTitleCacheTtlMs: 15_000,
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+  const labelOf = async () => (await executors.decorateExecutors(executors.ofTask(task.id)))[0].label;
+  assert.equal(await labelOf(), '旧标题');
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(calls, 2);
+  // Rename inside the TTL: the cached title stays, no new read starts.
+  title = '新标题';
+  clock += 10_000;
+  assert.equal(await labelOf(), '旧标题');
+  assert.equal(calls, 2);
+  // Past the TTL: the old value answers immediately while one refresh runs.
+  clock += 6_000;
+  gate = deferred();
+  const started = Date.now();
+  assert.equal(await labelOf(), '旧标题');
+  assert.ok(Date.now() - started < 200, 'an expired entry still answers without waiting');
+  // Repeated polls during the slow refresh never start a second read.
+  for (let index = 0; index < 5; index += 1) {
+    clock += 3_000;
+    assert.equal(await labelOf(), '旧标题');
+  }
+  assert.equal(calls, 3, 'an expired id is single-flight while the refresh runs');
+  gate.resolve();
+  gate = null;
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(await labelOf(), '新标题');
+  assert.equal(calls, 3);
+});
+
+test('a failed background title read keeps the stored label and backs off for the TTL', async () => {
+  let clock = 5_000;
+  let calls = 0;
+  let fail = false;
+  const sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  const { service, executors } = make({
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    titlesFor: async (ids) => {
+      calls += 1;
+      if (fail) throw new Error('title corpus unavailable');
+      return new Map(ids.map((id) => [id, '旧标题']));
+    },
+    now: () => clock,
+    liveTitleCacheTtlMs: 15_000,
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  await executors.attach(task.id, { sessionId: 's1' });
+  fail = true;
+  const labelOf = async () => (await executors.decorateExecutors(executors.ofTask(task.id)))[0].label;
+  assert.equal(await labelOf(), '旧标题');
+  await executors.waitForLiveTitleRefresh();
+  const readsAfterFailure = calls;
+  for (let index = 0; index < 3; index += 1) {
+    clock += 3_000;
+    assert.equal(await labelOf(), '旧标题');
+  }
+  assert.equal(calls, readsAfterFailure, 'failed reads back off for the TTL instead of every 3 s poll');
+  // After the TTL the next read recovers the title.
+  fail = false;
+  clock += 15_000;
+  const entries = await Promise.all([
+    executors.decorateExecutors(executors.ofTask(task.id)),
+    executors.decorateExecutors(executors.ofTask(task.id)),
+  ]);
+  assert.ok(entries.every(([row]) => row.label === '旧标题'));
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(await labelOf(), '旧标题');
+  assert.equal(calls, readsAfterFailure + 1);
+});
+
+test('a manual label is never touched by background live-title refreshes', async () => {
+  let calls = 0;
+  const sessions = [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }];
+  const { service, executors } = make({
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    titlesFor: async (ids) => {
+      calls += 1;
+      return new Map(ids.map((id) => [id, '改名了']));
+    },
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1', label: '我来联调' });
+  assert.equal(mount.labelSource, 'manual');
+  const before = calls;
+  const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(decorated.label, '我来联调');
+  await executors.waitForLiveTitleRefresh();
+  const [after] = await executors.decorateExecutors(executors.ofTask(task.id));
+  assert.equal(after.label, '我来联调');
+  assert.equal(after.displayLabel, '我来联调');
+  assert.equal(calls, before, 'a manual label never triggers a title read');
+});
+
+test('a background live refresh stays chunked and capped at the request size', async () => {
+  const seen = [];
+  const { executors } = make({
+    titlesFor: async (ids, signal) => {
+      seen.push([ids.slice(), signal?.aborted === false]);
+      return new Map(ids.map((id) => [id, `T ${id}`]));
+    },
+    titleReadChunk: 3,
+  });
+  const ids = Array.from({ length: 8 }, (_, index) => `s${index}`);
+  executors.lookupLiveTitles(ids);
+  await executors.waitForLiveTitleRefresh();
+  assert.deepEqual(seen.map(([chunk]) => chunk.length), [3, 3, 2]);
+  assert.ok(seen.every(([, live]) => live), 'every chunk carries a live AbortSignal');
+  assert.equal(executors.liveTitleCache.size, 8);
+
+  const many = Array.from({ length: TITLE_IDS_MAX + 10 }, (_, index) => `m${index}`);
+  seen.length = 0;
+  executors.liveTitleCache.clear();
+  executors.lookupLiveTitles(many);
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(seen.flatMap(([chunk]) => chunk).length, TITLE_IDS_MAX, 'one background observation caps at 40 ids');
+  assert.equal(executors.liveTitleCache.size, TITLE_IDS_MAX, 'the next 10 wait for a later poll');
+  executors.lookupLiveTitles(many);
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(executors.liveTitleCache.size, TITLE_IDS_MAX + 10, 'a later lookup reads the remaining ids');
+});
+
+test('a background live refresh aborts at its budget and backs off', async () => {
+  const signals = [];
+  const { executors } = make({
+    titlesFor: (ids, signal) => {
+      signals.push(signal);
+      return new Promise(() => {});
+    },
+    titleBudgetMs: 25,
+    titleReadChunk: 2,
+  });
+  executors.lookupLiveTitles(['a', 'b', 'c', 'd']);
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(signals.length, 1, 'a timed-out chunk stops the rest of the observation');
+  assert.equal(signals[0].aborted, true, 'the timeout aborts the Host read');
+  // Backoff: another request right after does not start a new slow read.
+  executors.lookupLiveTitles(['a', 'b', 'c', 'd']);
+  await executors.waitForLiveTitleRefresh();
+  assert.equal(signals.length, 1);
+});
+
+test('the live title cache is bounded and evicts the oldest entries', async () => {
+  const { executors } = make({
+    titlesFor: async (ids) => new Map(ids.map((id) => [id, `T ${id}`])),
+    titleCacheMaxEntries: 3,
+    now: () => 1_000,
+  });
+  for (const id of ['a', 'b', 'c', 'd', 'e']) {
+    executors.lookupLiveTitles([id]);
+    await executors.waitForLiveTitleRefresh();
+  }
+  assert.equal(executors.liveTitleCache.size, 3);
+  assert.deepEqual([...executors.liveTitleCache.keys()], ['c', 'd', 'e']);
+});
+
+test('the picker title cache is bounded too', async () => {
+  const { executors } = make({
+    titlesFor: async (ids) => new Map(ids.map((id) => [id, `T ${id}`])),
+    titleCacheMaxEntries: 2,
+    now: () => 1_000,
+  });
+  await executors.titles(['a', 'b', 'c']);
+  assert.equal(executors.titleCache.size, 2);
+  assert.deepEqual([...executors.titleCache.keys()], ['b', 'c']);
 });
