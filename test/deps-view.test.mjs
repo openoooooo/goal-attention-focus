@@ -194,6 +194,20 @@ const respond = (data, extra = {}) => ({
   json: async () => ({ ok: true, data, ...extra }),
 });
 
+const respondError = (message, error = 'duplicate') => ({
+  ok: false,
+  status: 409,
+  json: async () => ({ ok: false, error, message }),
+});
+
+/** A `YYYY-MM-DD` day `offset` days from today (the same convention as client.js). */
+function dayFromToday(offset) {
+  const d = new Date();
+  d.setDate(d.getDate() + offset);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 function makeWorld() {
   const now = Date.now();
   const task = (id, title, status, parentId, extra = {}) => ({
@@ -232,6 +246,8 @@ function makeWorld() {
     links,
     executors: [],
     todayRows: [row('l6', 0), row('c1', 1), row('l4', 2)],
+    /** Future-day rows by `YYYY-MM-DD` (what GET /today?date= returns). */
+    dayRows: {},
     calls: [],
   };
 }
@@ -248,10 +264,27 @@ function fakeFetch(world) {
       return respond({ graph: world.graphs[0], tasks: world.tasks, links: world.links, executors: world.executors, events: {} });
     }
     if (method === 'GET' && path === '/today') {
-      if (parsed.searchParams.has('date')) return respond([]);
+      if (parsed.searchParams.has('date')) return respond(world.dayRows?.[parsed.searchParams.get('date')] ?? []);
       return respond(world.todayRows, { next: [], blocked: [] });
     }
-    if (method === 'POST' && path === '/today') return respond(null);
+    if (method === 'POST' && path === '/today') {
+      if (world.rejectToday?.(body)) return respondError('这件事已经排在那一天了');
+      if (body?.date) {
+        world.dayRows ??= {};
+        const rows = (world.dayRows[body.date] ??= []);
+        let row = rows.find((item) => item.taskId === body.taskId);
+        if (!row) {
+          row = {
+            id: `${body.date}:${body.taskId}`, taskId: body.taskId, day: body.date,
+            task: world.tasks.find((item) => item.id === body.taskId),
+            order: 1, pushed: false, intent: '', source: 'plan',
+          };
+          rows.push(row);
+        }
+        return respond(row);
+      }
+      return respond(null);
+    }
     if (method === 'GET' && path === '/inbox') return respond([]);
     if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
     if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
@@ -564,4 +597,137 @@ test('drawer executor rows rename inline with Enter/Esc, reject empty names, and
   assert.match(page.text(rowOfTask('今日必做')), /李四/, 'human chip follows the rename');
   const other = world.calls.filter((call) => call.method === 'PATCH' && call.path === '/executors/e-human');
   assert.equal(other.length, 1, 'human saved once');
+});
+
+test('drawer schedules a task for 明天/后天/大后天 via POST /today and reads planned state from the host', async () => {
+  const world = makeWorld();
+  const tomorrow = dayFromToday(1);
+  const afterTomorrow = dayFromToday(2);
+  const bigAfter = dayFromToday(3);
+  const byId = new Map(world.tasks.map((task) => [task.id, task]));
+  const planRow = (id, day) => ({
+    id: `${day}:${id}`, taskId: id, day, task: byId.get(id), order: 1, pushed: false, intent: '', source: 'plan',
+  });
+  // 竞品分析 is already planned for 后天 on the host: a page refresh must keep
+  // its 后天 button marked without any in-memory plan record.
+  world.dayRows[afterTomorrow] = [planRow('l2', afterTomorrow)];
+  const page = await mount(world);
+  const settle = async (turns = 24) => {
+    for (let turn = 0; turn < turns; turn += 1) { await tick(); page.render(); }
+  };
+  const openTreeTask = async (title) => {
+    const treeTab = page.clickable(/^结构树$/);
+    assert.ok(treeTab, '结构树 tab is rendered');
+    treeTab.props.onClick();
+    page.render();
+    const row = page.nodes().find((node) => String(node.props?.className ?? '').split(/\s+/).includes('gg-row')
+      && page.text(node).includes(title));
+    assert.ok(row, `tree row for ${title} is rendered`);
+    row.props.onClick();
+    await settle();
+    const drawer = page.byTestId('gg-drawer')[0];
+    assert.ok(drawer, `drawer opens for ${title}`);
+    return drawer;
+  };
+  const dayButtons = () => page.nodes().filter((node) => node.props?.['data-act'] === 'drawer-schedule-day');
+  const dayButton = (offset) => dayButtons().find((node) => node.props?.['data-offset'] === String(offset));
+
+  // A task not in today: 加入今天 sits next to 明天 / 后天 / 大后天.
+  const drawer = await openTreeTask('上线公告');
+  assert.match(page.text(drawer), /上线公告/);
+  assert.equal(page.text(page.nodes().find((node) => node.props?.['data-act'] === 'drawer-add-today')), '加入今天');
+  assert.ok(page.byTestId('gg-drawer-schedule')[0], 'drawer renders the day-button group');
+  let buttons = dayButtons();
+  assert.deepEqual(buttons.map((node) => page.text(node)), ['明天', '后天', '大后天']);
+  assert.deepEqual(buttons.map((node) => node.props['data-day']), [tomorrow, afterTomorrow, bigAfter]);
+  for (const node of buttons) {
+    assert.equal(node.props.disabled, false);
+    assert.equal(node.props['aria-pressed'], 'false');
+  }
+
+  // A failed write keeps the state as it was (and surfaces the host's reason).
+  world.rejectToday = (body) => body?.taskId === 'l5' && body?.date === tomorrow;
+  dayButton(1).props.onClick({ stopPropagation() {} });
+  await settle();
+  assert.equal(world.calls.filter((call) => call.method === 'POST' && call.path === '/today').length, 1);
+  assert.match(page.text(page.nodes().find((node) => node.props?.role === 'alert')), /已经排在那一天/);
+  assert.equal(dayButton(1).props.disabled, false, 'a failed write does not mark the day');
+  assert.equal(dayButton(1).props['aria-pressed'], 'false');
+  world.rejectToday = null;
+
+  // Clicking 明天 posts { taskId, date } through POST /today and marks it planned.
+  dayButton(1).props.onClick({ stopPropagation() {} });
+  await settle();
+  const posts = world.calls.filter((call) => call.method === 'POST' && call.path === '/today');
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1].body, { taskId: 'l5', date: tomorrow });
+  buttons = dayButtons();
+  const tomorrowBtn = buttons.find((node) => node.props['data-offset'] === '1');
+  assert.equal(page.text(tomorrowBtn), '明天');
+  assert.equal(tomorrowBtn.props.disabled, true, 'the planned day is disabled');
+  assert.equal(tomorrowBtn.props['aria-pressed'], 'true');
+  assert.equal(page.text(page.nodes().find((node) => node.props?.role === 'status')), '已排到明天');
+  // Calling the click handler again sends no duplicate POST.
+  tomorrowBtn.props.onClick({ stopPropagation() {} });
+  await settle(4);
+  assert.equal(world.calls.filter((call) => call.method === 'POST' && call.path === '/today').length, 2);
+
+  // The host's pre-existing plan for 竞品分析 marks 后天 (server state, no click).
+  await openTreeTask('竞品分析');
+  assert.match(page.text(dayButton(1)), /明天/);
+  assert.equal(dayButton(1).props.disabled, false);
+  assert.equal(dayButton(2).props.disabled, true, '后天 is already planned on the host');
+  assert.equal(dayButton(2).props['aria-pressed'], 'true');
+  assert.equal(dayButton(3).props.disabled, false);
+  assert.equal(dayButton(3).props['aria-pressed'], 'false');
+
+  // Containers keep the day buttons (allowed, like 加入今天).
+  await openTreeTask('产品上线');
+  assert.ok(page.byTestId('gg-drawer-schedule')[0], 'a container task also offers the day buttons');
+  assert.equal(dayButtons().length, 3);
+
+  // Closed / done tasks show neither 加入今天 nor the day-button group.
+  await openTreeTask('用户调研');
+  assert.equal(page.byTestId('gg-drawer-schedule').length, 0, 'a done task gets no day buttons');
+  assert.equal(page.nodes().some((node) => node.props?.['data-act'] === 'drawer-add-today'), false);
+});
+
+test('今日 day switch shows the chosen day\'s planned rows read from GET /today?date=', async () => {
+  const world = makeWorld();
+  const tomorrow = dayFromToday(1);
+  const byId = new Map(world.tasks.map((task) => [task.id, task]));
+  world.dayRows[tomorrow] = [{
+    id: `${tomorrow}:l5`, taskId: 'l5', day: tomorrow, task: byId.get('l5'),
+    order: 1, pushed: false, intent: '写公告', source: 'plan',
+  }];
+  const page = await mount(world);
+  const settle = async (turns = 12) => {
+    for (let turn = 0; turn < turns; turn += 1) { await tick(); page.render(); }
+  };
+
+  // The page read 明天's rows directly from the host.
+  assert.ok(world.calls.some((call) => call.method === 'GET' && call.path === '/today' && call.query === `?date=${tomorrow}`));
+  // Today's 安排日期 segment still has its four buttons.
+  const schedule = page.byTestId('gg-day-schedule')[0];
+  assert.ok(schedule, 'today rows keep the 安排日期 segment');
+  const scheduleButtons = schedule.props.children.flat().filter((node) => node?.type === 'button');
+  assert.deepEqual(scheduleButtons.map((node) => page.text(node)), ['今天', '明天', '后天', '大后天']);
+
+  // Switch to 明天: it shows 明天's own rows, not today's.
+  const switchDay = page.nodes().find((node) => node.props?.['data-act'] === 'switch-day' && node.props?.['data-offset'] === '1');
+  assert.ok(switchDay, 'day switch has a 明天 button');
+  switchDay.props.onClick();
+  page.render();
+  const rows = page.byTestId('gg-day-row');
+  assert.equal(rows.length, 1, '明天 lists only its own planned rows');
+  assert.match(page.text(rows[0]), /上线公告/);
+  assert.equal(page.text(rows[0]).includes('今日必做'), false, 'today rows do not leak into another day');
+  assert.match(page.text(page.byTestId('gg-today-date')[0]), /已排 1 件/);
+
+  // A row action on that day carries the day with the write.
+  const push = page.nodes().find((node) => node.props?.['data-act'] === 'day-push');
+  push.props.onClick({ stopPropagation() {} });
+  await settle();
+  const pushed = world.calls.find((call) => call.method === 'POST' && call.path === '/today/l5/pushed');
+  assert.deepEqual(pushed?.body, { pushed: true, date: tomorrow });
 });
