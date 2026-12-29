@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     React = require('react');
     h = React.createElement;
     /** Live client services captured by `apply`. */
-    const services = { uiWorkspace: null, layout: null, sessions: null };
+    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null };
 
     const PAGE_KEY = 'goal-graph';
     const API = 'goal-graph/api';
@@ -84,31 +84,130 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------------
 
     const STATUS_LABEL = { todo: '未开始', doing: '进行中', done: '已完成', dropped: '已关闭' };
-    const GROUP_LABEL = { waiting: '等你', running: '在跑', idle: '空闲' };
+    const GROUP_LABEL = { waiting: '等你', running: '在跑', unread: '待读', idle: '空闲' };
+    /** The Host bar's own groups; 待读 is derived on the client from DSH's
+     * session-status table so host/sessionbar.mjs keeps its contract. */
+    const BAR_HOST_GROUPS = ['waiting', 'running', 'idle'];
+    /** How one session executor is shown everywhere: 等你 → 在跑 → 待读 → 空闲. */
+    const DISPLAY_GROUPS = ['waiting', 'running', 'unread', 'idle'];
+
+    /** A stable empty snapshot while the optional DSH status table is absent. */
+    const EMPTY_SESSION_STATUS = new Map();
+    const sessionStatusListeners = new Set();
+    let subscribedSessionStatus = null;
+    let unsubscribeSessionStatus = null;
 
     /**
-     * One executor's display group, by the Host's `groupOf()` rule: receipt or a
-     * declared waiting/failed → 等你, then live running → 在跑, else 空闲. The bar
-     * row is the source; without one, the persisted state is the fallback.
+     * Follow the optional `uiSession.sessionStatus` service's own subscription.
+     * The service may be absent (a profile without that package), appear later,
+     * or be replaced on plugin reload; listeners always mirror the live one.
      */
-    function execGroupOf(executor, groupsById) {
-      const group = groupsById?.get(executor.id);
-      if (group) return group;
-      if (executor.state === 'waiting' || executor.state === 'failed') return 'waiting';
-      return executor.state === 'running' ? 'running' : 'idle';
+    function syncSessionStatusSubscription() {
+      const service = services.sessionStatus ?? null;
+      if (service === subscribedSessionStatus) return;
+      const previous = unsubscribeSessionStatus;
+      unsubscribeSessionStatus = null;
+      subscribedSessionStatus = service;
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* the old service is gone */ }
+      }
+      if (service && typeof service.subscribe === 'function') {
+        try {
+          unsubscribeSessionStatus = service.subscribe(() => {
+            for (const listener of [...sessionStatusListeners]) {
+              try { listener(); } catch { /* one listener must not stop the rest */ }
+            }
+          });
+        } catch {
+          unsubscribeSessionStatus = null;
+        }
+      }
     }
 
-    /** The bar's groups as one executor-id → group map (receipt-only rows skipped). */
+    /** `useSyncExternalStore` subscribe over the optional DSH session status table. */
+    function subscribeSessionStatus(listener) {
+      sessionStatusListeners.add(listener);
+      syncSessionStatusSubscription();
+      return () => {
+        sessionStatusListeners.delete(listener);
+        if (sessionStatusListeners.size === 0) {
+          const off = unsubscribeSessionStatus;
+          unsubscribeSessionStatus = null;
+          subscribedSessionStatus = null;
+          if (typeof off === 'function') {
+            try { off(); } catch { /* already disposed */ }
+          }
+        }
+      };
+    }
+
+    /** `useSyncExternalStore` snapshot: DSH's own table, or a stable empty one. */
+    function getSessionStatusSnapshot() {
+      const service = services.sessionStatus;
+      if (!service || typeof service.getSnapshot !== 'function') return EMPTY_SESSION_STATUS;
+      try {
+        return service.getSnapshot() ?? EMPTY_SESSION_STATUS;
+      } catch {
+        return EMPTY_SESSION_STATUS;
+      }
+    }
+
+    /** Notify mounted views that the optional status service appeared/changed. */
+    function sessionStatusServiceChanged() {
+      syncSessionStatusSubscription();
+      for (const listener of [...sessionStatusListeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /** One session's DSH status row, if the optional service knows it. */
+    function sessionStatusOf(sessionId, statusBySession) {
+      if (!sessionId || !statusBySession || typeof statusBySession.get !== 'function') return null;
+      try {
+        return statusBySession.get(sessionId) ?? null;
+      } catch {
+        return null;
+      }
+    }
+
+    /**
+     * Add 待读 to one Host bar group: only an idle session executor whose DSH
+     * completion is unread becomes 待读. waiting/running keep priority, and
+     * humans or session-less rows never become unread.
+     */
+    function groupWithUnread(baseGroup, executor, statusBySession) {
+      if (baseGroup !== 'idle') return baseGroup;
+      if (!executor || executor.kind === 'human' || !executor.sessionId) return baseGroup;
+      return sessionStatusOf(executor.sessionId, statusBySession)?.completionUnread === true ? 'unread' : 'idle';
+    }
+
+    /**
+     * One executor's display group: the Host's `groupOf()` rule (receipt or a
+     * declared waiting/failed → 等你, then live running → 在跑, else 空闲) plus
+     * DSH's unread completion while idle → 待读. The bar row is the source;
+     * without one, the persisted state is the fallback.
+     */
+    function execGroupOf(executor, groupsById, statusBySession) {
+      const base = groupsById?.get(executor.id)
+        ?? (executor.state === 'waiting' || executor.state === 'failed'
+          ? 'waiting'
+          : executor.state === 'running' ? 'running' : 'idle');
+      return groupWithUnread(base, executor, statusBySession);
+    }
+
+    /** The bar's host groups as one executor-id → host group map (receipt-only rows skipped). */
     function execGroupsOf(bar) {
       const map = new Map();
-      for (const group of ['waiting', 'running', 'idle']) {
+      for (const group of BAR_HOST_GROUPS) {
         for (const row of bar?.groups?.[group] ?? []) if (row.sessionId) map.set(row.id, group);
       }
       return map;
     }
 
-    /** The dot class for one group (the bar's own colours). */
-    const groupDot = (group) => (group === 'running' ? 'doing' : group === 'waiting' ? 'todo' : 'done');
+    /** The dot class for one display group (the bar's own colours). */
+    const groupDot = (group) => (group === 'running' ? 'doing'
+      : group === 'waiting' ? 'todo'
+        : group === 'unread' ? 'unread' : 'done');
     /** Why a row is offered in the candidate block (HANDOFF §5.1: every candidate says why). */
     const CAND_WHY = { carry: '昨天没做完', unlocked: '刚解锁', stale: '3 天没推' };
     const EVENT_LABEL = {
@@ -423,10 +522,12 @@ window.__ModuleLoader__.load({
     .gg-dot.todo{border:1.5px solid var(--dsw-alias-label-tertiary);background:transparent}
     .gg-dot.doing{background:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 3px var(--dsw-alias-state-business-tertiary)}
     .gg-dot.done{background:var(--dsw-alias-state-success-primary)}
+    .gg-dot.unread{background:var(--dsw-alias-state-warn-primary);box-shadow:0 0 0 3px var(--dsw-alias-state-warn-tertiary)}
     .gg-dot.dropped{background:var(--dsw-alias-border-l4)}
     .gg-tag{display:inline-flex;align-items:center;gap:4px;font-size:11px;padding:0 7px;height:20px;line-height:18px;border-radius:20px;border:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);white-space:nowrap;background:var(--dsw-alias-bg-base)}
     .gg-tag.rank{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:var(--dsw-alias-state-business-tertiary);font-weight:500}
     .gg-tag.warn{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
+    .gg-tag.unread{color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-state-warn-primary);border-style:dashed;background:var(--dsw-alias-state-warn-tertiary);font-weight:500}
     .gg-tag.lock{color:var(--dsw-alias-label-tertiary);border-style:dashed}
     .gg-tag.combo{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
     .gg-tag.unlocked{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-secondary);background:var(--dsw-alias-state-success-secondary)}
@@ -489,6 +590,10 @@ window.__ModuleLoader__.load({
     .gg-chip{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:20px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;cursor:pointer;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;corner-shape:round}
     .gg-chip:hover{border-color:var(--dsw-alias-border-l4);color:var(--dsw-alias-label-primary);background:var(--dsw-alias-interactive-bg-hover)}
     .gg-chip .gg-dot{width:6px;height:6px}
+    .gg-chip.unread{border-color:var(--dsw-alias-state-warn-primary);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary)}
+    .gg-chip.unread:hover{border-color:var(--dsw-alias-state-warn-label);background:var(--dsw-alias-state-warn-tertiary);color:var(--dsw-alias-label-primary)}
+    .gg-chip .gg-dot.unread{box-shadow:0 0 0 2px var(--dsw-alias-state-warn-tertiary)}
+    .gg-exec-sub[data-group="unread"]{color:var(--dsw-alias-state-warn-label);font-weight:500}
     .gg-day-side{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none;min-width:84px;margin-left:auto}
     .gg-days{font-size:11px;color:var(--dsw-alias-label-tertiary);font-variant-numeric:tabular-nums}
     .gg-week{display:flex;gap:2px}
@@ -1046,7 +1151,7 @@ window.__ModuleLoader__.load({
      * one of them; `intent` belongs to this day, `✓` is `slot.pushed`.
      */
     function TodayView({
-      rows, tasks, links, executors, execGroups, candidates, selected,
+      rows, tasks, links, executors, execGroups, sessionStatus, candidates, selected,
       onOpen, onMove, onRemove, onIntent, onIntentCommit, onPushed, onSchedule, dayPlans,
       onOpenSession, onDelegate, onLog, onPick, logFor, onCancelLog, onSavedLog,
       onCreateTask, onGoInbox, movedId, planDay, setPlanDay,
@@ -1060,14 +1165,17 @@ window.__ModuleLoader__.load({
         const task = row.task ?? tasks.find((candidate) => candidate.id === row.taskId);
         if (!task) return null;
         const mine = executors.filter((executor) => executor.taskId === task.id)
-          .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
+          .map((executor) => ({ executor, group: execGroupOf(executor, execGroups, sessionStatus) }));
         const counts = childCounts(tasks, task.id);
         const blocked = row.blocked ?? isBlocked(links, tasks, task.id);
         const logging = logFor === task.id;
-        // A human never contributes to 在跑 / 等你: those describe a session.
+        // A human never contributes to 在跑 / 等你 / 待读: those describe a session.
         const sessionsHere = mine.filter(({ executor }) => executor.kind !== 'human');
         const running = sessionsHere.some(({ group }) => group === 'running');
         const waiting = sessionsHere.some(({ group }) => group === 'waiting');
+        const unread = sessionsHere.some(({ group }) => group === 'unread');
+        const unreadFailed = sessionsHere.some(({ executor, group }) => group === 'unread'
+          && sessionStatusOf(executor.sessionId, sessionStatus)?.completionFailed === true);
         const className = `gg-day-row ${index === 0 ? 'first' : ''} ${row.pushed ? 'pushed' : ''}`
           + ` ${blocked ? 'locked' : ''} ${task.id === selected ? 'sel' : ''}`
           + ` ${task.id === movedId ? 'moved' : ''}`;
@@ -1088,7 +1196,11 @@ window.__ModuleLoader__.load({
               : null,
             blocked ? h('span', { className: 'gg-tag lock', 'data-testid': 'gg-day-blocked' }, h(Icon, { name: 'lock', small: true }), '等上游') : null,
             running ? h('span', { className: 'gg-tag' }, h(Icon, { name: 'play', small: true }), '在跑') : null,
-            waiting ? h('span', { className: 'gg-tag warn' }, '等你') : null),
+            waiting ? h('span', { className: 'gg-tag warn' }, '等你') : null,
+            unread ? h('span', {
+              className: 'gg-tag unread', 'data-testid': 'gg-day-unread',
+              title: unreadFailed ? '跑完还没看，最近一次执行失败' : '跑完还没看',
+            }, '待读') : null),
           h('div', { className: 'gg-day-path' }, pathText(null, tasks, task)),
           h('div', { className: 'gg-intent' }, h(Icon, { name: 'route', small: true }),
             h('input', {
@@ -1108,7 +1220,7 @@ window.__ModuleLoader__.load({
                 onClick: (event) => { event.stopPropagation(); onOpen(task.id); },
               }, h('span', { 'aria-hidden': 'true' }, '👤'), executor.label || '人')
               : h('button', {
-                key: executor.id, type: 'button', className: 'gg-chip',
+                key: executor.id, type: 'button', className: `gg-chip${group === 'unread' ? ' unread' : ''}`,
                 title: `${executor.label} · ${GROUP_LABEL[group]}`,
                 onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
               },
@@ -1372,7 +1484,7 @@ window.__ModuleLoader__.load({
      * useful before anything is in today — the old version only listed today's
      * rows and said "今天还没有任务" on day one.
      */
-    function DepsView({ rows, tasks, links, executors, execGroups, pick, setPick, onOpen, onAddWave, onAddLink, onCreateTask }) {
+    function DepsView({ rows, tasks, links, executors, execGroups, sessionStatus, pick, setPick, onOpen, onAddWave, onAddLink, onCreateTask }) {
       const open = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       const todayIds = rows.map((row) => row.taskId);
       const usable = open.filter((task) => !parkedAncestor(tasks, task.id));
@@ -1522,7 +1634,7 @@ window.__ModuleLoader__.load({
             (() => {
               const chain = new Set([task.id, ...upstream.map((item) => item.id), ...downstream.map((item) => item.id)]);
               const mine = executors.filter((executor) => chain.has(executor.taskId))
-                .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
+                .map((executor) => ({ executor, group: execGroupOf(executor, execGroups, sessionStatus) }));
               return mine.length ? mine.map(({ executor, group }) => h('div', { key: executor.id, className: 'gg-kv' },
                 executor.kind === 'human'
                   ? h(React.Fragment, null,
@@ -1530,7 +1642,7 @@ window.__ModuleLoader__.load({
                     h('b', { className: 'gg-exec-label' }, executor.label),
                     h('span', { className: 'gg-dim' }, '人'))
                   : h(React.Fragment, null,
-                    h('span', { className: 'gg-dot', style: { background: group === 'running' ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
+                    h('span', { className: 'gg-dot', style: { background: group === 'running' ? 'var(--dsw-alias-state-business-primary)' : group === 'unread' ? 'var(--dsw-alias-state-warn-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
                     h('b', { className: 'gg-exec-label' }, executor.label),
                     h('span', { className: 'gg-dim', 'data-testid': 'gg-exec-status', 'data-group': group }, GROUP_LABEL[group]))))
                 : h('span', { className: 'gg-dim' }, '这条链上还没有执行者');
@@ -1773,7 +1885,7 @@ window.__ModuleLoader__.load({
      * receipt can be judged without leaving the day's order (HANDOFF §3.6).
      */
     function TaskDrawer({
-      graph, tasks, task, links, executors, execGroups, events, receiptEvents, onClose, onLog, onAddExecutor,
+      graph, tasks, task, links, executors, execGroups, sessionStatus, events, receiptEvents, onClose, onLog, onAddExecutor,
       onRenameExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
@@ -1791,7 +1903,7 @@ window.__ModuleLoader__.load({
         .map((link) => ({ link, task: tasks.find((candidate) => candidate.id === (link.fromTaskId === task.id ? link.toTaskId : link.fromTaskId)) }))
         .filter((row) => row.task);
       const mine = executors.filter((executor) => executor.taskId === task.id)
-        .map((executor) => ({ executor, group: execGroupOf(executor, execGroups) }));
+        .map((executor) => ({ executor, group: execGroupOf(executor, execGroups, sessionStatus) }));
       const receipt = pendingReceipt(task, receiptEvents);
       const park = parkedAncestor(tasks, task.id);
       const open = task.status !== 'done' && task.status !== 'dropped';
@@ -1964,7 +2076,7 @@ window.__ModuleLoader__.load({
      * Rows are real buttons; the action button sits on the right and stops the
      * row's own handler, so the two paths never disagree.
      */
-    function SessionBarPanel({ bar, focusTask, scope, onScope, onOpen, onOpenTask, onPeek, onWatching }) {
+    function SessionBarPanel({ bar, sessionStatus, focusTask, scope, onScope, onOpen, onOpenTask, onPeek, onWatching }) {
       // Phone-only: the bar starts as one strip at the bottom and expands into a
       // sheet. Desktop ignores both (the toggle is display:none there).
       const [open, setOpen] = React.useState(false);
@@ -1973,15 +2085,24 @@ window.__ModuleLoader__.load({
       // and the bar's own auto-refresh keeps feeding both views.
       const taskScope = Boolean(focusId) && scope === 'task';
       if (!bar) return h('aside', { className: 'gg-bar-sessions', 'aria-label': '会话' }, h('div', { className: 'gg-dim' }, '读取会话…'));
-      const groups = ['waiting', 'running', 'idle'];
+      // The Host still answers with waiting/running/idle; 待读 is derived here
+      // from DSH's session-status table so receipt-only rows and host grouping
+      // keep their meaning.
+      const groups = DISPLAY_GROUPS;
+      const rows = BAR_HOST_GROUPS.flatMap((hostGroup) =>
+        (bar.groups?.[hostGroup] ?? []).map((row) => ({
+          row,
+          group: groupWithUnread(hostGroup, row, sessionStatus),
+        })));
       const shown = Object.fromEntries(groups.map((group) => [group,
-        (bar.groups[group] ?? []).filter((row) => !taskScope || row.taskId === focusId)]));
+        rows.filter((entry) => entry.group === group && (!taskScope || entry.row.taskId === focusId))
+          .map((entry) => entry.row)]));
       const counts = Object.fromEntries(groups.map((group) => [group, shown[group].length]));
       const total = groups.reduce((sum, group) => sum + counts[group], 0);
       const summary = total === 0
         ? '暂无执行者'
-        : (counts.running || counts.waiting
-          ? [counts.running ? `${counts.running} 在跑` : '', counts.waiting ? `${counts.waiting} 等你` : '', counts.idle ? `${counts.idle} 空闲` : ''].filter(Boolean).join(' · ')
+        : (counts.running || counts.waiting || counts.unread
+          ? groups.map((group) => (counts[group] ? `${counts[group]} ${GROUP_LABEL[group]}` : '')).filter(Boolean).join(' · ')
           : '全部空闲');
       return h('aside', { className: `gg-bar-sessions${open ? ' open' : ''}`, 'aria-label': '会话', 'data-open': open ? 'true' : 'false' },
         h('button', {
@@ -2015,11 +2136,11 @@ window.__ModuleLoader__.load({
               taskScope
                 ? h(React.Fragment, null,
                   h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, `「${focusTask.title}」还没有执行者`),
-                  h('div', null, '把这个任务交给一个会话，或加一个人；它们会出现在「在跑」「等你」或「空闲」里。'),
+                  h('div', null, '把这个任务交给一个会话，或加一个人；它们会出现在「等你」「在跑」「待读」或「空闲」里。'),
                   h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-session-empty-add', onClick: onWatching }, '＋ 添加执行者'))
                 : h(React.Fragment, null,
                   h('div', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, '这里会显示任务上的会话执行者'),
-                  h('div', null, '会话在「等你」「在跑」「空闲」三栏里各占一行；等你回答的那条最上面。'),
+                  h('div', null, '会话在「等你」「在跑」「待读」「空闲」四栏里各占一行；等你回答的那条最上面，跑完还没看的在「待读」。'),
                   h('div', { className: 'gg-dim' }, '在任务上点「交给 Agent」，或从侧栏的会话菜单「加入任务…」添加一个执行者。')))
             : null,
           groups.map((group) => (counts[group] ? h('section', { key: group, className: 'gg-group' },
@@ -2033,7 +2154,7 @@ window.__ModuleLoader__.load({
               };
               return h('div', {
                 key: row.id, className: 'gg-srow',
-                'data-testid': 'gg-srow',
+                'data-testid': 'gg-srow', 'data-group': group,
                 onClick: run,
               },
               h('span', { className: `gg-dot ${groupDot(group)}` }),
@@ -2633,6 +2754,14 @@ window.__ModuleLoader__.load({
      * rows, the session bar, the opened task with its timeline, and the open view.
      */
     function Page() {
+      // DSH's own read/unread completion table drives 待读: subscribe to the
+      // optional client service so acknowledged or manually marked sessions
+      // repaint without polling or a plugin-owned read table.
+      const sessionStatus = React.useSyncExternalStore(
+        subscribeSessionStatus,
+        getSessionStatusSnapshot,
+        getSessionStatusSnapshot,
+      );
       const [graphs, setGraphs] = React.useState([]);
       const [graphId, setGraphId] = React.useState(null);
       const [tasks, setTasks] = React.useState([]);
@@ -4092,7 +4221,7 @@ return h('div', { className: 'gg-page' },
                 h(Btn, { icon: 'refresh', variant: 'ghost', onClick: () => void refresh() }, '刷新')),
               view === 'today' ? h(TodayView, {
                 rows: planDay ? (aheadRows[planDay] ?? []) : todayRows,
-                tasks: inventory, links, executors: displayExecutors, execGroups, candidates, selected,
+                tasks: inventory, links, executors: displayExecutors, execGroups, sessionStatus, candidates, selected,
                 onCreateTask: () => openCreate(null),
                 onGoInbox: () => setView('inbox'),
                 onOpen: openTask,
@@ -4156,7 +4285,7 @@ return h('div', { className: 'gg-page' },
                     onAddRoot: () => openCreate(null),
                   })) : null,
               view === 'deps' ? h(DepsView, {
-                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups,
+                rows: todayRows, tasks: inventory, links, executors: displayExecutors, execGroups, sessionStatus,
                 pick: depPick, setPick: setDepPick, onOpen: openTask,
                 onAddLink: (task, kind) => setModal({ kind: 'dep', task, linkKind: kind }),
                 onCreateTask: () => openCreate(null),
@@ -4188,7 +4317,7 @@ return h('div', { className: 'gg-page' },
             // 会话栏 stays on 今日 whether or not the drawer is open: that is the
             // page where order and sessions are read together (HANDOFF §3.2).
             view === 'today' ? h(SessionBarPanel, {
-              bar,
+              bar, sessionStatus,
               focusTask: selectedTask,
               scope: sessionScope,
               onScope: (next) => setScopePick({ taskId: selected, scope: next }),
@@ -4198,7 +4327,7 @@ return h('div', { className: 'gg-page' },
               onWatching: openSessionBarAdd,
             }) : null,
             selectedTask ? h(TaskDrawer, {
-              graph, tasks: inventory, task: selectedTask, links, executors: displayExecutors, execGroups,
+              graph, tasks: inventory, task: selectedTask, links, executors: displayExecutors, execGroups, sessionStatus,
               events: detail.events ?? (events[selectedTask.id] ?? []),
               receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
               onClose: () => setSelected(null),
@@ -4404,6 +4533,22 @@ return h('div', { className: 'gg-page' },
         ctx.inject(['sessions'], (sessionCtx) => {
           services.sessions = sessionCtx.sessions;
           return () => { services.sessions = null; };
+        });
+        // DSH's own completion read/unread table: optional, so a profile without
+        // the status package (or an older Web bundle) keeps the old three states.
+        ctx.inject(['uiSession', 'uiSession.sessionStatus'], (statusCtx) => {
+          let status = null;
+          try {
+            status = statusCtx.uiSession?.sessionStatus ?? null;
+          } catch {
+            status = null;
+          }
+          services.sessionStatus = status;
+          sessionStatusServiceChanged();
+          return () => {
+            if (services.sessionStatus === status) services.sessionStatus = null;
+            sessionStatusServiceChanged();
+          };
         });
         ctx.slots.inject('sidebar', () =>
           ctx.slots.register(
