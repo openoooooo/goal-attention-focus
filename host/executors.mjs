@@ -62,18 +62,56 @@ function labelFromTitle(title) {
  * The current title carried by one Host session-list row, if any.
  *
  * Newer Hosts put the durable title (or their human display label) on the list
- * row; older ones carry neither. A bare session id is not a title. When this is
- * empty the caller falls back to the bounded log-backed title read.
+ * row; DSH 0.4 moved the durable title to `projections.values.title` (string
+ * or null). A bare session id is not a title. When this is empty the caller
+ * falls back to the bounded log-backed title read.
  * @param {any} row - one Host session-list row.
  * @returns {string} the title, or '' when the row carries none.
  */
-function titleFromSessionRow(row) {
+export function titleFromSessionRow(row) {
   if (!row || typeof row !== 'object') return '';
   const title = typeof row.title === 'string' ? row.title.trim() : '';
   if (title) return title;
   const displayTitle = typeof row.displayTitle === 'string' ? row.displayTitle.trim() : '';
   if (displayTitle && displayTitle !== row.sessionId) return displayTitle;
+  const projected = row.projections?.values?.title;
+  const projectionTitle = typeof projected === 'string' ? projected.trim() : '';
+  if (projectionTitle && projectionTitle !== row.sessionId) return projectionTitle;
   return '';
+}
+
+/**
+ * Normalize Host workspace registry rows to the plugin's `{ id, title, path }`
+ * shape.
+ *
+ * DSH 0.4 removed `Workspace.path`: the directory is the main directory of the
+ * workspace's default environment. Older Hosts carry `path` on the row itself,
+ * so it remains the fallback when environments cannot be read.
+ * @param {any[]} workspaces - `workspaceRegistry.list()` rows.
+ * @param {{mainDirectory?: (id: string) => string}} [environments] - `workspaceRegistry.environments`.
+ * @returns {Array<{id: string, title: string, path: string}>} normalized rows.
+ */
+export function normalizeWorkspaces(workspaces, environments) {
+  const rows = Array.isArray(workspaces) ? workspaces : [];
+  return rows.map((workspace) => {
+    let path = '';
+    const environmentId = workspace?.defaultEnvironmentId;
+    if (typeof environmentId === 'string' && environmentId !== ''
+      && typeof environments?.mainDirectory === 'function') {
+      try {
+        const directory = environments.mainDirectory(environmentId);
+        if (typeof directory === 'string' && directory !== '') path = directory;
+      } catch {
+        /* environment gone or registry without environments: try the old field */
+      }
+    }
+    if (!path && typeof workspace?.path === 'string') path = workspace.path;
+    return {
+      id: workspace?.id,
+      title: typeof workspace?.title === 'string' ? workspace.title : '',
+      path,
+    };
+  });
 }
 
 /**
@@ -864,9 +902,10 @@ export class ExecutorService {
       .filter((session) => !session.parentId && session.origin !== 'subagent')
       .map((session) => {
         // The list may already carry a durable title or DSH's display label
-        // (newer Hosts do); otherwise the page fills it from its session
-        // catalog and from `/sessions/titles`. Never fold it here.
-        const title = session.title ?? session.displayTitle ?? '';
+        // (newer Hosts do, DSH 0.4 in `projections.values.title`); otherwise
+        // the page fills it from its session catalog and from `/sessions/titles`.
+        // Never fold it here.
+        const title = titleFromSessionRow(session);
         const cwd = session.cwd ?? '';
         const workspace = workspaceOf(cwd);
         return {

@@ -1,4 +1,4 @@
-// 会话执行者「待读」状态（issue #38）：用 DSH 自带的 uiSession.sessionStatus
+// 会话执行者「待读」状态（issue #38）：用 DSH 自带的 uiSession:sessionStatus
 // 的 completionUnread 派生待读，不另存已读状态。
 //
 // 这里用一个很小的 React 替身展开 client.js 的页面组件，并让
@@ -314,7 +314,7 @@ function fakeFetch(world) {
   };
 }
 
-/** A fake `uiSession.sessionStatus` service with the real snapshot shape. */
+/** A fake `uiSession:sessionStatus` service with the real snapshot shape. */
 function makeSessionStatus(initial) {
   const normalize = (value) => ({
     running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false, ...value,
@@ -373,7 +373,7 @@ async function loadPage(world, { status = null } = {}) {
     effect: (fn) => { fn(); return () => {}; },
     inject: (deps, fn) => {
       const scope = { uiWorkspace: null, sessions: undefined };
-      if (Array.isArray(deps) && deps.includes('uiSession.sessionStatus')) {
+      if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) {
         if (!status) return () => {};
         scope.uiSession = { sessionStatus: status };
       }
@@ -547,7 +547,7 @@ test('completionUnread changing to false through DSH subscribe returns the UI to
   assert.deepEqual(headings, ['等你 · 1', '在跑 · 2', '空闲 · 3']);
 });
 
-test('without uiSession.sessionStatus the old three states remain and nothing throws', async () => {
+test('without uiSession:sessionStatus the old three states remain and nothing throws', async () => {
   const world = makeWorld();
   const page = await mount(world, { status: null });
   const unread = statusNodeFor(page, '跑完未读');

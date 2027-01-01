@@ -80,10 +80,10 @@ python3 -m http.server 8899
 
 ### 2.3 环境
 
-- DSH 版本：**0.2.3-alpha.4**
+- DSH 版本：**0.4.0-rc.2**
 - 包位置：`/home/zzz/.nvm/versions/node/v24.22.3/lib/node_modules/@deepseek-ai/dsh/`
 - 本机 DSH 的 Cordis 教程：`<dsh>/docs/cordis-tutorial/01-first-plugin.zh.md`、`07-into-the-harness.zh.md`
-- 开工前建议先加载 `dsh-doc` skill，核对当前版本的插件 API（本文的 API 事实是本机 0.2.3 读 `.d.ts` 得到的）
+- 开工前建议先加载 `dsh-doc` skill，核对当前版本的插件 API（本文的 API 事实按本机 0.4.0-rc.2 读 `.d.ts` 核对；DSH 0.4 的变更见 `docs/upgrade-guide/`）
 
 ---
 
@@ -376,7 +376,7 @@ delegate / attach / log / answer / accept / reject / receipt / focus_add
 
 ---
 
-## 5. 与 DSH 的集成（已核对 0.2.3-alpha.4）
+## 5. 与 DSH 的集成（已核对 0.4.0-rc.2）
 
 > 以下来自本机安装包的 `.d.ts`，不是猜的。新版本请重新核对。
 
@@ -406,7 +406,9 @@ ctx.sessionController.events() / page()
 ctx.sessionController.rename()
 ```
 
-`SessionSummary` 没有 title 字段；所以**展示名必须存在我们自己的 `executor.label`**。
+`SessionSummary` 没有 `title`/`displayTitle` 字段，标题在 `row.projections?.values?.title`（`string | null`）；**展示名必须存在我们自己的 `executor.label`**，自动标签从该投影标题派生（手动 label 不被覆盖）。
+
+DSH 0.4 移除了 `Workspace.path`：工作区目录从 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 读取；旧 Host 的 `workspace.path` 只作兜底。Cordis 关联服务键用 `:`（如 `uiSession:sessionStatus`），属性访问仍是 `ctx.uiSession.sessionStatus`。
 
 ### 5.2 存储
 
@@ -597,7 +599,7 @@ ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.registe
 - 不要实现态势灯/漂移/判断数/主线锚/沙盘（已被否决）
 - 会话不是节点；执行者只是挂载记录，不改会话标题
 - 不做多主父；终态不可回退
-- 先核对 DSH 0.2.3-alpha.4 的插件 API（<dsh>/docs/cordis-tutorial + dsh-doc skill）
+- 先核对当前 DSH 版本的插件 API（<dsh>/docs/cordis-tutorial、docs/upgrade-guide + dsh-doc skill）
 
 工作方式：每完成一个可验证的小步，就在本机 DSH 里加载一次；先跑通再加功能。
 ```

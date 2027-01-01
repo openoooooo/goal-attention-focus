@@ -12,7 +12,7 @@ import { DOMAINS } from './host/domains.mjs';
 import { daysDomain } from './host/domains-days.mjs';
 import { guardGoalGraphStorage } from './host/storage-guard.mjs';
 import { GoalGraphService } from './host/service.mjs';
-import { ExecutorService } from './host/executors.mjs';
+import { ExecutorService, normalizeWorkspaces } from './host/executors.mjs';
 import { FocusService } from './host/focus.mjs';
 import { ReceiptService } from './host/receipts.mjs';
 import { SessionBar } from './host/sessionbar.mjs';
@@ -96,7 +96,10 @@ export function apply(ctx, config) {
 
     listWorkspaces = () => {
       try {
-        return registry.list();
+        // DSH 0.4 removed Workspace.path: normalize to `{ id, title, path }`
+        // using the default environment's main directory, with `path` as the
+        // older-Host fallback (see normalizeWorkspaces).
+        return normalizeWorkspaces(registry.list(), registry.environments);
       } catch {
         return [];
       }
