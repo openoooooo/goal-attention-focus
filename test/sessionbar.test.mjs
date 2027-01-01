@@ -1,10 +1,12 @@
-// Session-bar plugin data (issues #10 / #43).
+// Session-bar plugin data (issues #10 / #43 / #48).
 //
-// The host /sessionbar endpoint now carries plugin-owned facts only: mounts,
-// task titles, pending receipts and the stored fallback state. Live running,
-// unread/failed and current session titles are derived in the browser from the
-// subscribed DSH client session catalog + `uiSession:sessionStatus` table, so a
-// bar read must never touch the Host session list or title reader.
+// The host /sessionbar endpoint carries plugin-owned facts only: mount rows,
+// task titles, stored executor state and pending receipts. Live four-state
+// (待确认 / 进行中 / 未读 / 空闲, with failed as a red variant of 未读) is derived
+// in the browser from the subscribed DSH client session catalog +
+// `uiSession:sessionStatus` table. The host never groups by receipt or
+// declared waiting/failed and never touches the Host session list, title
+// reader or status.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -62,8 +64,8 @@ async function twoTasks(service, name = 'G') {
   return { graph, a, b };
 }
 
-/** The bar row of one task in one group. */
-const rowIn = (listed, group, taskId) => listed.groups[group].find((row) => row.taskId === taskId);
+/** One mounted row of the bar. */
+const rowOf = (listed, taskId) => listed.rows.find((row) => row.taskId === taskId);
 
 test('a bar read is plugin data only and never reads the Host session list or titles', async () => {
   const { service, executors, bar, calls } = make({ sessions: [sessionRow('s1', true, 5, { title: '会话一' })] });
@@ -74,7 +76,7 @@ test('a bar read is plugin data only and never reads the Host session list or ti
   calls.titles = 0;
   const listed = await bar.list({ graphId: graph.id });
   assert.deepEqual(calls, { sessions: 0, live: 0, titles: 0 }, 'a poll never pays for a session-list or title read');
-  const row = rowIn(listed, 'idle', a.id);
+  const row = rowOf(listed, a.id);
   assert.ok(row);
   assert.equal(row.liveRunning, null, 'live running is unknown on the host and derived by the browser');
   assert.equal(row.liveExists, null);
@@ -82,44 +84,53 @@ test('a bar read is plugin data only and never reads the Host session list or ti
   assert.equal(row.displayLabel, '会话一');
   assert.equal(row.labelSource, 'title');
   assert.equal(row.state, 'idle');
+  assert.equal(listed.rows.length, 1);
+  assert.deepEqual(listed.receipts, []);
+  assert.equal('groups' in listed, false, 'the host no longer answers with session groups');
+  assert.equal('counts' in listed, false, 'the host no longer counts primary states');
 });
 
-test('stored running is the fallback running group when no live state is known', async () => {
+test('stored running stays plugin data and the host never assigns a session group', async () => {
   const { service, executors, bar } = make({ sessions: [] });
   const { graph, a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1', state: 'running' });
   const listed = await bar.list({ graphId: graph.id });
-  const row = rowIn(listed, 'running', a.id);
+  const row = rowOf(listed, a.id);
   assert.ok(row);
+  assert.equal(row.state, 'running', 'the stored declaration survives as plugin data');
   assert.equal(row.liveRunning, null);
-  assert.equal(listed.counts.running, 1);
-  assert.equal(listed.counts.idle, 0);
+  assert.equal(listed.groups, undefined);
+  assert.equal(listed.counts, undefined);
 });
 
-test('a declared waiting/failed state stays 等你 and outranks stored running', async () => {
+test('a declared waiting/failed state never creates a waiting group on the host', async () => {
   for (const state of ['waiting', 'failed']) {
     const { service, executors, bar } = make({ sessions: [] });
     const { graph, a } = await twoTasks(service);
     await executors.attach(a.id, { sessionId: 's1', state: 'running' });
     await executors.update(executors.ofTask(a.id)[0].id, { state });
     const listed = await bar.list({ graphId: graph.id });
-    assert.ok(rowIn(listed, 'waiting', a.id), `${state} is in 等你`);
-    assert.equal(listed.counts.running, 0);
+    const row = rowOf(listed, a.id);
+    assert.ok(row);
+    assert.equal(row.state, state, `${state} stays a stored declaration`);
+    assert.equal(listed.groups, undefined, 'the host assigns no primary group');
+    assert.deepEqual(listed.receipts, []);
   }
 });
 
-test('an unjudged receipt wins over the stored state and is never also 在跑', async () => {
+test('an unjudged receipt stays on its mounted row and never changes host grouping', async () => {
   const { service, executors, receipts, bar } = make({ sessions: [] });
   const { graph, a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1', state: 'running' });
   await receipts.record(a.id, { text: '结论：等我判断' });
   const listed = await bar.list({ graphId: graph.id });
-  const row = rowIn(listed, 'waiting', a.id);
+  const row = rowOf(listed, a.id);
   assert.ok(row);
   assert.equal(row.receipt.text, '结论：等我判断');
-  assert.equal(listed.counts.waiting, 1);
-  assert.equal(listed.counts.running, 0);
-  assert.equal(listed.groups.running.some((item) => item.taskId === a.id), false);
+  assert.equal(row.state, 'running');
+  assert.equal(listed.rows.length, 1, 'the receipt does not duplicate the mounted row');
+  assert.deepEqual(listed.receipts, [], 'a mounted task has no receipt-only row');
+  assert.equal(listed.groups, undefined);
 });
 
 test('one session on several tasks is listed per mount, not per session', async () => {
@@ -128,22 +139,20 @@ test('one session on several tasks is listed per mount, not per session', async 
   await executors.attach(a.id, { sessionId: 's1', state: 'waiting' });
   await executors.attach(b.id, { sessionId: 's1' });
   const listed = await bar.list({ graphId: graph.id });
-  assert.equal(rowIn(listed, 'waiting', a.id).taskId, a.id);
-  assert.equal(rowIn(listed, 'idle', b.id).taskId, b.id);
-  assert.equal(listed.counts.waiting, 1);
-  assert.equal(listed.counts.idle, 1);
+  assert.equal(listed.rows.length, 2);
+  assert.equal(rowOf(listed, a.id).state, 'waiting');
+  assert.equal(rowOf(listed, b.id).state, 'idle');
 });
 
-test('several sessions in one graph are listed with their own stored fallback state', async () => {
+test('several sessions in one graph are listed with their own stored declarations', async () => {
   const { service, executors, bar } = make({ sessions: [] });
   const { graph, a, b } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's-run', state: 'running' });
   await executors.attach(b.id, { sessionId: 's-idle' });
   const listed = await bar.list({ graphId: graph.id });
-  assert.equal(rowIn(listed, 'running', a.id).taskId, a.id);
-  assert.equal(rowIn(listed, 'idle', b.id).taskId, b.id);
-  assert.equal(listed.counts.running, 1);
-  assert.equal(listed.counts.idle, 1);
+  assert.equal(rowOf(listed, a.id).state, 'running');
+  assert.equal(rowOf(listed, b.id).state, 'idle');
+  assert.equal(listed.rows.length, 2);
 });
 
 test('graphId filtering still limits the bar to one graph', async () => {
@@ -154,9 +163,9 @@ test('graphId filtering still limits the bar to one graph', async () => {
   await executors.attach(a.id, { sessionId: 's1' });
   await executors.attach(c.id, { sessionId: 's2' });
   const only = await bar.list({ graphId: graph.id });
-  assert.deepEqual(only.groups.idle.map((row) => row.taskId), [a.id]);
+  assert.deepEqual(only.rows.map((row) => row.taskId), [a.id]);
   const all = await bar.list();
-  assert.equal(all.counts.idle + all.counts.running, 2);
+  assert.equal(all.rows.length, 2);
 });
 
 test('an auto label keeps the stored title on the plugin bar; the browser follows renames', async () => {
@@ -169,7 +178,7 @@ test('an auto label keeps the stored title on the plugin bar; the browser follow
   assert.equal(mount.label, '旧标题');
   const stored = executors.ofTask(a.id)[0];
   const listed = await bar.list({ graphId: graph.id });
-  const row = rowIn(listed, 'idle', a.id);
+  const row = rowOf(listed, a.id);
   assert.equal(row.label, '旧标题');
   assert.equal(row.displayLabel, '旧标题');
   assert.equal(executors.ofTask(a.id)[0], stored, 'a bar read never writes the executor row');
@@ -182,7 +191,7 @@ test('a manual label stays pinned on the bar', async () => {
   const { graph, a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1', label: '我来写文档' });
   const listed = await bar.list({ graphId: graph.id });
-  const row = rowIn(listed, 'idle', a.id);
+  const row = rowOf(listed, a.id);
   assert.equal(row.label, '我来写文档');
   assert.equal(row.displayLabel, '我来写文档');
   assert.equal(row.labelSource, 'manual');
@@ -193,7 +202,8 @@ test('a synthetic receipt row is reachable with no mount and has no executor dis
   const { graph, a } = await twoTasks(service);
   await receipts.record(a.id, { text: '结论：完成' });
   const listed = await bar.list({ graphId: graph.id });
-  const row = rowIn(listed, 'waiting', a.id);
+  assert.deepEqual(listed.rows, [], 'a receipt-only task is not a mounted session row');
+  const row = listed.receipts.find((item) => item.taskId === a.id);
   assert.equal(row.id, `receipt:${a.id}`);
   assert.equal(row.label, '回执 · A');
   assert.equal(row.displayLabel, undefined);
@@ -201,20 +211,21 @@ test('a synthetic receipt row is reachable with no mount and has no executor dis
   assert.equal(row.liveRunning, null);
 });
 
-test('a human mount is not a bar row; a receipt on that task still shows', async () => {
+test('a human mount is not a bar row; a receipt on that task still shows in 回执', async () => {
   const { service, executors, receipts, bar } = make({ sessions: [] });
   const { graph, a } = await twoTasks(service);
   const human = await executors.attach(a.id, { kind: 'human', label: '我', state: 'running' });
   let listed = await bar.list({ graphId: graph.id });
-  assert.deepEqual(listed.counts, { waiting: 0, running: 0, idle: 0 });
-  assert.deepEqual(Object.values(listed.groups).flat(), []);
+  assert.deepEqual(listed.rows, []);
+  assert.deepEqual(listed.receipts, []);
   await receipts.record(a.id, { text: '结论：完成' });
   listed = await bar.list({ graphId: graph.id });
-  assert.equal(rowIn(listed, 'waiting', a.id).id, `receipt:${a.id}`);
-  assert.equal([...Object.values(listed.groups).flat()].some((row) => row.id === human.id), false);
+  assert.equal(listed.rows.length, 0);
+  assert.equal(listed.receipts[0].id, `receipt:${a.id}`);
+  assert.equal([...listed.rows, ...listed.receipts].some((row) => row.id === human.id), false);
 });
 
-test('each group is sorted by latest activity first', async () => {
+test('rows are sorted by latest activity first', async () => {
   const { service, executors, bar } = make({
     sessions: [
       sessionRow('s-old', false, 10),
@@ -225,7 +236,7 @@ test('each group is sorted by latest activity first', async () => {
   await executors.attach(a.id, { sessionId: 's-old' });
   await executors.attach(b.id, { sessionId: 's-new' });
   const listed = await bar.list({ graphId: graph.id });
-  assert.deepEqual(listed.groups.idle.map((row) => row.taskId), [b.id, a.id]);
+  assert.deepEqual(listed.rows.map((row) => row.taskId), [b.id, a.id]);
 });
 
 test('a delegated session mounts idle with no stored running claim and no host live read', async () => {
@@ -242,9 +253,9 @@ test('a delegated session mounts idle with no stored running claim and no host l
   calls.live = 0;
   calls.titles = 0;
   const listed = await bar.list({ graphId: graph.id });
-  assert.equal(listed.counts.idle, 1);
-  assert.equal(listed.counts.running, 0);
-  assert.equal(rowIn(listed, 'idle', a.id).liveRunning, null);
+  assert.equal(listed.rows.length, 1);
+  assert.equal(listed.rows[0].state, 'idle');
+  assert.equal(listed.rows[0].liveRunning, null);
   assert.deepEqual(calls, { sessions: 0, live: 0, titles: 0 });
 });
 
@@ -255,8 +266,9 @@ test('a failing Host session list does not affect the plugin bar answer', async 
   await executors.attach(b.id, { sessionId: 's1', state: 'running' });
   live.fail = true;
   const listed = await bar.list({ graphId: graph.id });
-  assert.equal(listed.counts.waiting, 1);
-  assert.equal(listed.counts.running, 1, 'the stored fallback answers');
-  assert.equal(rowIn(listed, 'waiting', a.id).liveRunning, null);
-  assert.equal(rowIn(listed, 'running', b.id).liveRunning, null);
+  assert.equal(listed.rows.length, 2);
+  assert.equal(rowOf(listed, a.id).state, 'waiting');
+  assert.equal(rowOf(listed, b.id).state, 'running');
+  assert.equal(rowOf(listed, a.id).liveRunning, null);
+  assert.equal(rowOf(listed, b.id).liveRunning, null);
 });

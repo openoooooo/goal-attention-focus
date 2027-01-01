@@ -288,7 +288,7 @@ function fakeFetch(world) {
     if (method === 'GET' && path === '/inbox') return respond([]);
     if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
     if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
-    if (method === 'GET' && path === '/sessionbar') return respond({ groups: { waiting: [], running: [], idle: [] } });
+    if (method === 'GET' && path === '/sessionbar') return respond({ rows: [], receipts: [] });
     if (method === 'GET' && /^\/tasks\/[^/]+$/.test(path)) return respond({ events: [], ancestors: [], blocked: false });
     if (method === 'PATCH' && /^\/executors\/[^/]+$/.test(path)) {
       const id = path.split('/').pop();

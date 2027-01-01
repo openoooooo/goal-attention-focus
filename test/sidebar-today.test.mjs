@@ -1091,3 +1091,176 @@ test('collapsed rail renders a compact chip without the card/popover and expands
   assert.equal(layout.toggled, 1, 'clicking the rail chip expands the sidebar');
   assert.equal(cardCalls(world), 1);
 });
+
+test('main bar and sidebar card share the single four-state judgment and labels', () => {
+  const statusBySession = new Map([
+    ['p', { pendingInteraction: { kind: 'question' }, running: true }],
+    ['r', { running: true }],
+    ['u', { completionUnread: true }],
+    ['f', { completionUnread: true, completionFailed: true }],
+    ['i', {}],
+  ]);
+  const catalog = {
+    phase: 'ready',
+    ids: ['p', 'r', 'u', 'f', 'i'],
+    byId: {
+      p: { id: 'p', running: true },
+      r: { id: 'r', running: true },
+      u: { id: 'u', running: false },
+      f: { id: 'f', running: false },
+      i: { id: 'i', running: false },
+    },
+  };
+  const executors = [
+    { id: 'e-p', kind: 'session', sessionId: 'p', label: 'P' },
+    { id: 'e-r', kind: 'session', sessionId: 'r', label: 'R' },
+    { id: 'e-u', kind: 'session', sessionId: 'u', label: 'U' },
+    { id: 'e-f', kind: 'session', sessionId: 'f', label: 'F' },
+    { id: 'e-i', kind: 'session', sessionId: 'i', label: 'I' },
+    { id: 'e-w', kind: 'session', sessionId: 'w', label: 'W', state: 'waiting' },
+    { id: 'e-f2', kind: 'session', sessionId: 'f', label: '声明失败', state: 'failed' },
+  ];
+  const expected = ['pending', 'running', 'unread', 'failed', 'idle', 'idle', 'failed'];
+  assert.deepEqual(
+    executors.map((executor) => model.sessionStateOfExecutor(executor, statusBySession, catalog)),
+    expected,
+  );
+  const built = model.buildTodayCardModel({
+    data: { tasks: [{ taskId: 't', title: 'T', executors }] },
+    catalog,
+    statusBySession,
+  });
+  assert.deepEqual(built.tasks[0].sessions.map((row) => row.status), expected, 'the card uses the same rule');
+  assert.deepEqual(
+    executors.map((executor) => model.sessionStateLabel(model.sessionStateOfExecutor(executor, statusBySession, catalog))),
+    ['待确认', '进行中', '未读', '失败', '空闲', '空闲', '失败'],
+  );
+  // Declared waiting/failed + receipt never decide a session's state.
+  assert.equal(model.sessionStateOfExecutor({ id: 'x', kind: 'session', sessionId: 'w', state: 'waiting', receipt: { id: 'r1' } }, statusBySession, catalog), 'idle');
+  assert.equal(model.sessionStateOfExecutor({ id: 'y', kind: 'session', sessionId: 'i', state: 'failed' }, statusBySession, catalog), 'idle');
+  // Without the status table the catalog running bit still feeds 进行中 on both.
+  assert.equal(model.sessionStateOfExecutor(executors[1], null, catalog), 'running');
+  const builtFromCatalog = model.buildTodayCardModel({
+    data: { tasks: [{ taskId: 't', title: 'T', executors: [executors[1]] }] },
+    catalog,
+    statusBySession: null,
+  });
+  assert.equal(builtFromCatalog.tasks[0].sessions[0].status, 'running');
+  assert.equal(model.sidebarPrimaryState, model.sessionPrimaryState);
+});
+
+test('popover session title falls back to catalog / manual / stored label without a titleCache', () => {
+  const auto = { id: 'e', kind: 'session', sessionId: 's1', label: '存储名', labelSource: 'title' };
+  assert.equal(model.todaySessionTitle(auto, { id: 's1', title: '目录标题' }, 's1'), '目录标题');
+  assert.equal(model.todaySessionTitle({ ...auto, labelSource: 'manual' }, { id: 's1', title: '目录标题' }, 's1'), '存储名');
+  assert.equal(model.todaySessionTitle(auto, null, 's1'), '存储名');
+  assert.equal(model.todaySessionTitle({ ...auto, label: '' }, null, 's1'), 's1');
+  assert.equal(model.todaySessionTitle({ ...auto, label: '' }, null, ''), '会话');
+  // buildTodayCardModel has no titleCache parameter: a stray map is ignored.
+  const built = model.buildTodayCardModel({
+    data: { tasks: [{ taskId: 't', title: 'T', executors: [auto] }] },
+    catalog: null,
+    statusBySession: new Map(),
+    titleCache: new Map([['s1', { title: '缓存标题' }]]),
+  });
+  assert.equal(built.tasks[0].sessions[0].title, '存储名');
+});
+
+test('optional DSH service subscriptions handle absent, late, replaced and unsubscribed services', async () => {
+  const world = fixture();
+  const win = makeWindow();
+  const doc = makeDocument();
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  globalThis.fetch = fakeFetch(world);
+  new Function('window', 'document', 'globalThis', clientSource)(globalThis.window, globalThis.document, globalThis);
+  const entry = win.__ModuleLoader__.entry;
+  const module = entry.factory((name) => {
+    assert.equal(name, 'react');
+    return React;
+  });
+  const registered = [];
+  const slots = {
+    register(meta, value) {
+      registered.push({ meta, value });
+      return () => {};
+    },
+    inject(name, fn) {
+      const returned = fn();
+      if (name === 'main' && returned?.next) returned.next();
+    },
+  };
+  const handlers = {};
+  module.apply({
+    slots,
+    get: (name) => (name === 'uiWorkspace' ? { openSession() {} } : name === 'layout' ? { toggleSidebar() {} } : null),
+    effect: (fn) => { const out = fn(); return typeof out === 'function' ? out : () => {}; },
+    inject: (deps, fn) => {
+      if (Array.isArray(deps) && deps.includes('sessions')) handlers.sessions = fn;
+      if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) handlers.status = fn;
+    },
+  });
+  const footer = registered.find((entry) => entry.meta?.name === 'sidebar.footer.action');
+  assert.ok(footer);
+  assert.equal(typeof handlers.sessions, 'function');
+  assert.equal(typeof handlers.status, 'function');
+
+  const card = new Rendered(footer.value, { wide: true });
+  await settle(card, 8);
+  card.click(card.byTestId('gg-ft-head')[0]);
+  card.click(taskRows(card)[0]);
+  let sessionRows = card.byTestId('gg-ft-session');
+  assert.deepEqual(sessionRows.map((row) => row.props['data-status']), ['idle', 'idle'],
+    'without the optional services every session is 空闲');
+
+  // Late arrival: the services activate after mount; listeners attach and repaint.
+  const catalog1 = makeCatalog({ s1: { title: '晚到的标题', running: true }, s2: { title: '问题提交' } });
+  const status1 = makeSessionStatus({ s1: { running: true }, s2: { pendingInteraction: { kind: 'approval' }, running: true } });
+  const current1 = makeCurrentSession('s1');
+  let currentListeners = 0;
+  const originalSubscribe = current1.current.subscribe;
+  current1.current.subscribe = (fn) => {
+    currentListeners += 1;
+    const off = originalSubscribe(fn);
+    return () => { currentListeners -= 1; off(); };
+  };
+  const sessionsCleanup1 = handlers.sessions({ sessions: catalog1 });
+  const statusCleanup1 = handlers.status({ uiSession: { sessionStatus: status1, adapter: current1.adapter } });
+  assert.equal(catalog1.list.listenerCount(), 1, 'catalog listener attached on late arrival');
+  assert.equal(status1.listenerCount(), 1, 'status listener attached on late arrival');
+  assert.equal(currentListeners, 1, 'current-session listener attached on late arrival');
+  card.render();
+  sessionRows = card.byTestId('gg-ft-session');
+  assert.equal(sessionRows[0].props['data-status'], 'running');
+  assert.equal(card.text(sessionRows[0]).includes('晚到的标题'), true);
+  assert.equal(sessionRows[1].props['data-status'], 'pending');
+  assert.equal(card.text(sessionRows[1]).includes('手写名'), true);
+  assert.equal(card.byTestId('gg-ft-current').length, 1, '当前 marker follows the late current adapter');
+
+  // Replacement: the old services are unsubscribed and the new ones subscribed.
+  const catalog2 = makeCatalog({ s1: { title: '替换后的标题' }, s2: { title: '问题提交' } });
+  const status2 = makeSessionStatus({ s1: {}, s2: { completionUnread: true } });
+  handlers.sessions({ sessions: catalog2 });
+  assert.equal(catalog1.list.listenerCount(), 0, 'old catalog service unsubscribed on replacement');
+  assert.equal(catalog2.list.listenerCount(), 1, 'new catalog service subscribed on replacement');
+  statusCleanup1();
+  const statusCleanup2 = handlers.status({ uiSession: { sessionStatus: status2 } });
+  assert.equal(status1.listenerCount(), 0, 'old status service unsubscribed on disposal');
+  assert.equal(status2.listenerCount(), 1, 'new status service subscribed on replacement');
+  assert.equal(currentListeners, 0, 'old current adapter unsubscribed on disposal');
+  card.render();
+  sessionRows = card.byTestId('gg-ft-session');
+  assert.equal(sessionRows[0].props['data-status'], 'idle');
+  assert.equal(card.text(sessionRows[0]).includes('替换后的标题'), true);
+  assert.equal(sessionRows[1].props['data-status'], 'unread');
+
+  // Disposal: every optional service is unsubscribed and the card keeps rendering.
+  sessionsCleanup1();
+  statusCleanup2();
+  assert.equal(catalog2.list.listenerCount(), 0);
+  assert.equal(status2.listenerCount(), 0);
+  card.render();
+  sessionRows = card.byTestId('gg-ft-session');
+  assert.deepEqual(sessionRows.map((row) => row.props['data-status']), ['idle', 'idle']);
+});

@@ -91,9 +91,9 @@ export function buildAgentTools({ graph, focus, executors, receipts }) {
     },
     {
       name: 'task_state_set',
-      description: '改自己这条挂载的状态：running（在跑）/ waiting（等上游或等人）/ failed。',
+      description: '记录自己这条挂载的声明状态：running（进行中）/ waiting（等上游或等人）/ failed（失败）。这只是执行者的声明，不决定会话主状态（会话主状态由 DSH 的待确认 / 进行中 / 未读 / 空闲状态驱动）。',
       parameters: {
-        state: { type: 'string', required: true, description: 'running / waiting / failed' },
+        state: { type: 'string', required: true, description: 'running / waiting / failed（仅声明，不决定会话主状态）' },
         note: { type: 'string', description: '为什么（可空）' },
       },
       output: { schema: { type: 'object' }, render: (_args, value) => text(value) },

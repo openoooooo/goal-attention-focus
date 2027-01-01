@@ -317,10 +317,11 @@ function makeWorld() {
     parkedAt: null, collapsed: false, updatedAt: 1, createdAt: 1,
   });
   const tasks = [
-    task('t-run', '在跑任务'),
-    task('t-wait', '等你任务'),
-    task('t-unread', '待读任务'),
+    task('t-run', '进行中任务'),
+    task('t-wait', '回执和声明等待任务'),
+    task('t-unread', '未读任务'),
     task('t-fail', '失败任务'),
+    task('t-pending', '待确认任务'),
     task('t-idle', '空闲任务'),
     task('t-manual', '手动名任务'),
     task('t-auto', '自动标题任务'),
@@ -331,10 +332,11 @@ function makeWorld() {
     intent: '', state, note: '', orphaned: false, lastActiveAt: now, createdAt: now, updatedAt: now,
   });
   const executors = [
-    executor('e-run', 't-run', 's2', '旧在跑标签', 'idle', 'title'),
-    executor('e-wait', 't-wait', 's3', '等你会话', 'waiting'),
+    executor('e-run', 't-run', 's2', '旧自动标签', 'idle', 'title'),
+    executor('e-wait', 't-wait', 's3', '回执等待会话', 'waiting'),
     executor('e-unread', 't-unread', 's1', '跑完未读', 'idle'),
     executor('e-fail', 't-fail', 's4', '失败会话', 'idle'),
+    executor('e-pending', 't-pending', 's10', '待确认会话', 'idle'),
     executor('e-idle', 't-idle', 's5', '空闲会话', 'idle'),
     executor('e-manual', 't-manual', 's7', '人工写好的名字', 'idle'),
     executor('e-auto', 't-auto', 's8', '旧标签', 'idle', 'title'),
@@ -370,14 +372,20 @@ function makeWorld() {
         refId: 'e-auto', text: '添加「旧标签」',
       }],
     },
-    // Plugin-only /sessionbar shape: stored fallback groups, no live reads.
+    // Plugin-only /sessionbar shape: mount rows + receipt-only rows; no live reads.
     bar: {
-      groups: {
-        waiting: [barRow('e-wait', { receipt: { id: 'r1', at: now, text: '看一下' } })],
-        running: [],
-        idle: [barRow('e-run'), barRow('e-unread'), barRow('e-fail'), barRow('e-idle'), barRow('e-manual'), barRow('e-auto'), barRow('e-orphan')],
-      },
-      counts: { waiting: 1, running: 0, idle: 7 },
+      rows: [
+        barRow('e-wait', { receipt: { id: 'r1', at: now, text: '看一下' } }),
+        barRow('e-run'),
+        barRow('e-unread'),
+        barRow('e-fail'),
+        barRow('e-pending'),
+        barRow('e-idle'),
+        barRow('e-manual'),
+        barRow('e-auto'),
+        barRow('e-orphan'),
+      ],
+      receipts: [],
     },
     titles: {},
     pendingTitles: [],
@@ -510,23 +518,25 @@ const statusSnapshot = () => makeSessionStatus({
   s5: { running: false },
   s7: { running: false },
   s8: { running: false },
+  s10: { pendingInteraction: { kind: 'approval' }, running: true },
 });
 
 const catalogSnapshot = () => makeCatalog({
   s1: { title: '跑完未读' },
-  s2: { title: '在跑任务会话', running: true },
-  s3: { title: '等你会话', running: true },
+  s2: { title: '进行中会话', running: true },
+  s3: { title: '回执等待会话', running: true },
   s4: { title: '失败会话' },
   s5: { title: '空闲会话' },
   s7: { title: '改名后的标题' },
   s8: { title: '新标题。第二句' },
+  s10: { title: '待确认会话', running: true },
 });
 
 const sessionbarCalls = (world) => world.calls.filter((call) => call.path === '/sessionbar').length;
 const barNode = (page) => page.nodes().find((node) => String(node.props?.className ?? '').includes('gg-bar-sessions'));
 const barRow = (page, name) => page.byTestId('gg-srow').find((node) => {
   const label = within(node, (child) => String(child.props?.className ?? '').split(/\s+/).includes('gg-l'));
-  return Boolean(label) && page.text(label) === name;
+  return Boolean(label) && page.text(label).startsWith(name);
 });
 const headingsOf = (page) => {
   const headings = [];
@@ -545,7 +555,7 @@ const todayRowOf = (page, taskId) => page.byTestId('gg-day-row').find((node) => 
 // Tests
 // ---------------------------------------------------------------------------
 
-test('initial bar derives live running, unread/failed and labels from the client catalog + status table', async () => {
+test('initial bar derives live four states and labels from the client catalog + status table', async () => {
   recordedIntervals.length = 0;
   const world = makeWorld();
   const catalog = catalogSnapshot();
@@ -555,22 +565,33 @@ test('initial bar derives live running, unread/failed and labels from the client
   assert.equal(sessionbarCalls(world), 1, 'one plugin-data read on mount, no polling burst');
   assert.equal(catalog.listenerCount(), 1, 'Page subscribed to the DSH client session catalog');
   assert.equal(status.listenerCount(), 1, 'Page subscribed to the DSH session status table');
-  assert.deepEqual(headingsOf(page), ['等你 · 1', '在跑 · 1', '待读 · 2', '空闲 · 4']);
-  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 等你 · 1 在跑 · 2 待读 · 4 空闲');
+  assert.deepEqual(headingsOf(page), ['待确认 · 1', '进行中 · 2', '未读 · 2', '空闲 · 4']);
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 待确认 · 2 进行中 · 2 未读 · 4 空闲');
 
-  // 在跑 comes from the client catalog even though the host fallback put it in idle.
-  const runningRow = barRow(page, '在跑任务会话');
+  // 待确认 comes from DSH pendingInteraction and outranks running.
+  const pendingRow = barRow(page, '待确认会话');
+  assert.ok(pendingRow, 'pending row is in the bar');
+  assert.equal(pendingRow.props['data-group'], 'pending');
+  assert.equal(pendingRow.props['data-state'], 'pending');
+  assert.match(page.text(pendingRow), /回答/);
+  // 进行中 comes from the client catalog/status table.
+  const runningRow = barRow(page, '进行中会话');
   assert.ok(runningRow, 'auto label follows the catalog title');
   assert.equal(runningRow.props['data-group'], 'running');
-  // Receipt/waiting keeps priority over live running.
-  const waitingRow = barRow(page, '等你会话');
-  assert.equal(waitingRow.props['data-group'], 'waiting');
+  // Receipt + declared waiting never beat the true DSH state (running here).
+  const waitingRow = barRow(page, '回执等待会话');
+  assert.equal(waitingRow.props['data-group'], 'running');
+  assert.equal(waitingRow.props['data-state'], 'running');
   assert.match(page.text(waitingRow), /有回执/);
-  // Idle + unread/failed is 待读; manual label stays pinned.
+  assert.match(page.text(waitingRow), /看结果/);
+  // Unread/failed is 未读 (failed is the red variant of the same group); manual label stays pinned.
   const unreadRow = barRow(page, '跑完未读');
   assert.equal(unreadRow.props['data-group'], 'unread');
   const failedRow = barRow(page, '失败会话');
   assert.equal(failedRow.props['data-group'], 'unread');
+  assert.equal(failedRow.props['data-state'], 'failed');
+  assert.match(failedRow.props.className, /(^|\s)failed(\s|$)/);
+  assert.match(page.text(failedRow), /失败/);
   const manualRow = barRow(page, '人工写好的名字');
   assert.equal(manualRow.props['data-group'], 'idle');
   assert.equal(page.text(manualRow).includes('改名后的标题'), false, 'manual label is never overwritten');
@@ -581,10 +602,16 @@ test('initial bar derives live running, unread/failed and labels from the client
   assert.ok(orphanRow, 'an orphaned session keeps its stored label');
   assert.equal(orphanRow.props['data-group'], 'idle');
 
-  // Today chips/tags use the same derived groups and labels.
-  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-unread'))), '跑完未读 · 待读');
+  // Today chips/tags use the same derived states and labels.
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-unread'))), '跑完未读 · 未读');
   assert.equal(statusOf(page, todayRowOf(page, 't-run')).props['data-group'], 'running');
-  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-wait'))), '等你会话 · 等你');
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-wait'))), '回执等待会话 · 进行中');
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-pending'))), '待确认会话 · 待确认');
+  assert.equal(statusOf(page, todayRowOf(page, 't-pending')).props['data-group'], 'pending');
+  assert.equal(within(todayRowOf(page, 't-pending'), (node) => node.props?.['data-testid'] === 'gg-day-pending') !== null, true);
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-fail'))), '失败会话 · 失败');
+  assert.equal(statusOf(page, todayRowOf(page, 't-fail')).props['data-group'], 'unread');
+  assert.equal(statusOf(page, todayRowOf(page, 't-fail')).props['data-state'], 'failed');
   assert.equal(page.text(within(todayRowOf(page, 't-auto'), (node) => node.props?.['data-testid'] === 'gg-exec-status')), '新标题 · 空闲');
   const failedTag = within(todayRowOf(page, 't-fail'), (node) => node.props?.['data-testid'] === 'gg-day-unread');
   assert.ok(failedTag);
@@ -600,7 +627,7 @@ function statusOf(page, rowNode) {
   return within(rowNode, (node) => node.props?.['data-testid'] === 'gg-exec-status');
 }
 
-test('catalog and status subscriptions repaint running/unread/failed immediately without another /sessionbar read', async () => {
+test('catalog and status subscriptions repaint running/unread/failed/pending immediately without another /sessionbar read', async () => {
   const world = makeWorld();
   const catalog = catalogSnapshot();
   const status = statusSnapshot();
@@ -612,41 +639,55 @@ test('catalog and status subscriptions repaint running/unread/failed immediately
   status.set('s2', { running: false });
   assert.equal(page.dirty, true);
   page.render();
-  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'idle');
-  assert.equal(headingsOf(page).some((heading) => heading.startsWith('在跑')), false);
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'idle');
+  assert.equal(headingsOf(page).some((heading) => heading === '进行中 · 1'), true, 's3 is still running');
   assert.equal(sessionbarCalls(world), initialCalls, 'live running never asks the host');
 
   // Status table running bit is preferred over the catalog summary (as in dsh-better-workspace).
   status.set('s5', { running: true });
   assert.equal(page.dirty, true);
   page.render();
-  assert.equal(headingsOf(page).some((heading) => heading === '在跑 · 1'), true);
+  assert.equal(headingsOf(page).some((heading) => heading === '进行中 · 2'), true);
   assert.equal(barRow(page, '空闲会话').props['data-group'], 'running');
   status.set('s5', { running: false });
   page.render();
   assert.equal(barRow(page, '空闲会话').props['data-group'], 'idle');
 
-  // Unread completion acknowledged -> 待读 disappears without a host read.
+  // Pending interaction appears -> 待确认 leads the bar; disappearing returns to running.
+  status.set('s2', { running: true, pendingInteraction: { kind: 'question' } });
+  page.render();
+  assert.equal(headingsOf(page)[0], '待确认 · 2');
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'pending');
+  assert.equal(barRow(page, '进行中会话').props['data-state'], 'pending');
+  status.set('s2', { running: true, pendingInteraction: undefined });
+  page.render();
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'running');
+  assert.equal(headingsOf(page)[0], '待确认 · 1');
+
+  // Unread completion acknowledged -> 未读 disappears without a host read.
   status.set('s1', { completionUnread: false });
   page.render();
   assert.equal(page.text(statusOf(page, todayRowOf(page, 't-unread'))), '跑完未读 · 空闲');
   assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
   assert.equal(barRow(page, '跑完未读').props['data-group'], 'idle');
 
-  // Failure flag updates the 待读 tooltip; removing unread clears it.
+  // Failure flag updates the 未读 tooltip and red variant; removing unread clears it.
   status.set('s1', { completionUnread: true, completionFailed: true });
   page.render();
   assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread').props.title,
     '跑完还没看，最近一次执行失败');
+  assert.equal(barRow(page, '跑完未读').props['data-state'], 'failed');
+  assert.equal(barRow(page, '跑完未读').props['data-group'], 'unread');
   status.set('s1', { completionUnread: false, completionFailed: false });
   page.render();
   assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
 
-  // Session removed from the catalog: orphaned, idle, stored label kept.
+  // Session removed from the catalog and status table: orphaned, idle, stored label kept.
   catalog.remove('s2');
+  status.remove('s2');
   page.render();
-  assert.equal(barRow(page, '旧在跑标签').props['data-group'], 'idle');
-  assert.equal(barRow(page, '旧在跑标签') !== undefined, true);
+  assert.equal(barRow(page, '旧自动标签').props['data-group'], 'idle');
+  assert.equal(barRow(page, '旧自动标签') !== undefined, true);
   assert.equal(sessionbarCalls(world), initialCalls, 'zero host reads for any live state change');
 });
 
@@ -688,15 +729,11 @@ test('a mounted session without a catalog title uses the bounded /sessions/title
   world.tasks = world.tasks.filter((task) => task.id === 't-auto' || task.id === 't-manual');
   world.todayRows = world.todayRows.filter((row) => row.taskId === 't-auto' || row.taskId === 't-manual');
   world.bar = {
-    groups: {
-      waiting: [],
-      running: [],
-      idle: [
-        { ...world.executors[0], displayLabel: '旧标签', taskTitle: '自动标题任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
-        { ...world.executors[1], displayLabel: '人工写好的名字', taskTitle: '手动名任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
-      ],
-    },
-    counts: { waiting: 0, running: 0, idle: 2 },
+    rows: [
+      { ...world.executors[0], displayLabel: '旧标签', taskTitle: '自动标题任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
+      { ...world.executors[1], displayLabel: '人工写好的名字', taskTitle: '手动名任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
+    ],
+    receipts: [],
   };
   world.titles = { s8: '日志标题。后一句' };
   const catalog = makeCatalog({
@@ -727,27 +764,49 @@ test('the minimized plugin-data fallback refreshes receipt/mount data and pauses
   const status = statusSnapshot();
   const page = await mount(world, { catalog, status });
   const initialCalls = sessionbarCalls(world);
+  const initialHeadings = headingsOf(page);
   const interval = recordedIntervals.find((entry) => entry.ms === 30_000);
   assert.ok(interval, 'plugin-data fallback interval exists');
 
-  // New receipt written by a tool/another tab: the slow fallback picks it up.
-  const row = { ...world.bar.groups.idle[0], taskId: 't-idle', receipt: { id: 'r2', at: 1, text: '新回执' } };
+  // New receipt on a mounted row + a receipt-only row: the slow fallback picks
+  // both up; the mounted row keeps its true state and the receipt-only row sits
+  // in the separate 回执 area, outside the four groups and counts.
   world.bar = {
-    groups: {
-      waiting: [...world.bar.groups.waiting, row],
-      running: [],
-      idle: world.bar.groups.idle.filter((item) => item.taskId !== 't-idle'),
-    },
-    counts: { waiting: 2, running: 0, idle: 6 },
+    rows: world.bar.rows.map((row) => (row.taskId === 't-run'
+      ? { ...row, receipt: { id: 'r2', at: 1, text: '新回执' } }
+      : row)),
+    receipts: [{
+      id: 'receipt:t-receipt', taskId: 't-receipt', kind: 'session', sessionId: null, personId: null,
+      label: '回执 · 只有回执的任务', intent: '', state: 'idle', note: '', orphaned: false,
+      liveRunning: null, liveExists: null, lastActiveAt: 1, createdAt: 1, updatedAt: 1,
+      taskTitle: '只有回执的任务', taskStatus: 'todo', graphId: 'g1',
+      receipt: { id: 'r3', at: 1, text: '独立回执' },
+    }],
   };
   const todayCallsBefore = world.calls.filter((call) => call.path === '/today').length;
   interval.fn();
   await settle(page, 8);
   assert.equal(sessionbarCalls(world), initialCalls + 1, 'the fallback refreshes only the plugin bar');
   assert.equal(world.calls.filter((call) => call.path === '/today').length, todayCallsBefore, 'no full page refresh');
-  assert.equal(headingsOf(page)[0], '等你 · 2');
-  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'waiting');
-  assert.match(page.text(barRow(page, '在跑任务会话')), /有回执/);
+  assert.deepEqual(headingsOf(page), [...initialHeadings, '回执 · 1']);
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'running',
+    'a receipt never moves a mounted row out of its true state');
+  assert.match(page.text(barRow(page, '进行中会话')), /有回执/);
+  assert.match(page.text(barRow(page, '进行中会话')), /看结果/);
+  const receiptRow = page.byTestId('gg-srow-receipt')[0];
+  assert.ok(receiptRow, 'receipt-only row renders in its own area');
+  assert.equal(receiptRow.props['data-group'], undefined, 'a receipt-only row is never a primary state');
+  assert.match(page.text(receiptRow), /回执 · 只有回执的任务/);
+  assert.match(page.text(receiptRow), /待判断回执/);
+  assert.match(page.text(receiptRow), /看结果/);
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 待确认 · 2 进行中 · 2 未读 · 4 空闲',
+    'the receipt-only row is not counted in the four states');
+  const barCount = page.nodes().find((node) => String(node.props?.className ?? '').split(/\s+/).includes('gg-sc'));
+  assert.equal(page.text(barCount), '9', 'the bar total stays the four-state session count');
+  // The receipt-only row is reachable: clicking it opens its task.
+  receiptRow.props.onClick();
+  await settle(page);
+  assert.ok(world.calls.some((call) => call.path === '/tasks/t-receipt'), '看结果 / row click opens the task');
 
   // Hidden page does not poll; becoming visible catches up immediately.
   document.hidden = true;
@@ -764,10 +823,12 @@ test('without the status table the client catalog still drives live running', as
   const world = makeWorld();
   const catalog = catalogSnapshot();
   const page = await mount(world, { catalog, status: null });
-  assert.equal(headingsOf(page)[1], '在跑 · 1');
-  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'running');
+  assert.deepEqual(headingsOf(page), ['进行中 · 3', '空闲 · 6']);
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'running');
+  assert.equal(barRow(page, '待确认会话').props['data-group'], 'running', 'no status table -> no pending, running from the catalog');
   catalog.set('s2', { running: false });
   page.render();
-  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'idle');
+  assert.equal(barRow(page, '进行中会话').props['data-group'], 'idle');
+  assert.equal(headingsOf(page)[0], '进行中 · 2');
   assert.equal(sessionbarCalls(world), 1);
 });

@@ -1,5 +1,5 @@
-// 会话执行者「待读」状态（issue #38）：用 DSH 自带的 uiSession:sessionStatus
-// 的 completionUnread 派生待读，不另存已读状态。
+// 会话执行者「未读」状态（issue #38 / #48）：用 DSH 自带的 uiSession:sessionStatus
+// 的 completionUnread 派生未读（failed 是未读的红色变体），不另存已读状态。
 //
 // 这里用一个很小的 React 替身展开 client.js 的页面组件，并让
 // useSyncExternalStore 真正订阅假的状态表：验证今日行 chip / 标题标签 / 抽屉 /
@@ -234,8 +234,8 @@ function makeWorld() {
   });
   const tasks = [
     task('t1', '混合任务'),
-    task('t2', '在跑任务'),
-    task('t3', '等你任务'),
+    task('t2', '失败任务'),
+    task('t3', '未读任务'),
     task('t4', '空闲任务'),
   ];
   const executor = (id, taskId, kind, sessionId, label, state) => ({
@@ -245,9 +245,9 @@ function makeWorld() {
   const executors = [
     executor('e-human', 't1', 'human', null, '张三', 'idle'),
     executor('e-unread', 't1', 'session', 's1', '跑完未读', 'idle'),
-    executor('e-run2', 't1', 'session', 's6', '并行在跑', 'running'),
-    executor('e-run', 't2', 'session', 's2', '在跑会话', 'idle'),
-    executor('e-wait', 't3', 'session', 's3', '等你会话', 'waiting'),
+    executor('e-run2', 't1', 'session', 's6', '并行进行中', 'running'),
+    executor('e-fail', 't2', 'session', 's2', '失败会话', 'idle'),
+    executor('e-wait', 't3', 'session', 's3', '未读会话', 'waiting'),
     executor('e-idle', 't4', 'session', 's5', '空闲会话', 'idle'),
     executor('e-unknown', 't4', 'session', 's9', '未知会话', 'idle'),
   ];
@@ -261,14 +261,14 @@ function makeWorld() {
       taskStatus: 'todo',
       graphId: 'g1',
       receipt: null,
-      liveRunning: false,
-      liveExists: true,
+      liveRunning: null,
+      liveExists: null,
       ...extra,
     };
   };
   return {
     graphId: 'g1',
-    graphs: [{ id: 'g1', name: '待读测试图', kind: 'goal', createdAt: 1, updatedAt: 1, archivedAt: null }],
+    graphs: [{ id: 'g1', name: '未读测试图', kind: 'goal', createdAt: 1, updatedAt: 1, archivedAt: null }],
     tasks,
     links: [],
     executors,
@@ -276,13 +276,18 @@ function makeWorld() {
       id: `row-${index}`, taskId: item.id, task: item, order: 4 - index, pushed: false, intent: '', source: 'manual',
     })),
     dayRows: {},
+    // Plugin-only /sessionbar shape: mount rows + receipt-only rows; the
+    // client derives the four primary states from DSH's status table.
     bar: {
-      groups: {
-        waiting: [barRow('e-wait', { receipt: { id: 'r1', at: now, text: '看一下' } })],
-        running: [barRow('e-run', { liveRunning: true }), barRow('e-run2', { liveRunning: true })],
-        idle: [barRow('e-unread'), barRow('e-idle'), barRow('e-unknown')],
-      },
-      counts: { waiting: 1, running: 2, idle: 3 },
+      rows: [
+        barRow('e-unread'),
+        barRow('e-run2'),
+        barRow('e-fail'),
+        barRow('e-wait', { receipt: { id: 'r1', at: now, text: '看一下' } }),
+        barRow('e-idle'),
+        barRow('e-unknown'),
+      ],
+      receipts: [],
     },
     calls: [],
   };
@@ -414,52 +419,75 @@ const makeStatus = () => makeSessionStatus({
 
 // ---------------------------------------------------------------------------
 
-test('idle+unread shows 待读, running/waiting keep priority, humans and unknown sessions stay unchanged', async () => {
+test('unread shows 未读, running keeps priority, failed is the red variant, receipts/declarations never decide state', async () => {
   const world = makeWorld();
   const status = makeStatus();
   const page = await mount(world, { status });
 
-  // Today chips: idle+unread → 待读 with data-group=unread and a distinct chip visual;
-  // running+unread → 在跑; waiting+unread → 等你; idle read / unknown session → 空闲.
+  // Today chips: unread → 未读 (data-group=unread, distinct chip visual);
+  // running+unread → 进行中; declared waiting + receipt + unread stays 未读;
+  // failed unread is the red 失败 variant inside the unread group; idle/unknown → 空闲.
   const unread = statusNodeFor(page, '跑完未读');
-  assert.equal(page.text(unread), '跑完未读 · 待读');
+  assert.equal(page.text(unread), '跑完未读 · 未读');
   assert.equal(unread.props['data-group'], 'unread');
+  assert.equal(unread.props['data-state'], 'unread');
   const unreadChip = page.nodes().find((node) => node.type === 'button'
     && String(node.props?.className ?? '').split(/\s+/).includes('gg-chip')
     && page.text(node).includes('跑完未读'));
   assert.ok(unreadChip, '今日行 unread chip is a button');
   assert.match(unreadChip.props.className, /(^|\s)unread(\s|$)/, 'chip carries its own unread visual class');
-  assert.match(unreadChip.props.title, /跑完未读 · 待读/);
+  assert.match(unreadChip.props.title, /跑完未读 · 未读/);
   assert.ok(within(unreadChip, (node) => String(node.props?.className ?? '').split(/\s+/).includes('unread')
     && String(node.props?.className ?? '').includes('gg-dot')), 'unread chip dot uses the unread class');
 
-  assert.equal(statusNodeFor(page, '并行在跑').props['data-group'], 'running');
-  assert.equal(page.text(statusNodeFor(page, '在跑会话')), '在跑会话 · 在跑');
-  assert.equal(statusNodeFor(page, '在跑会话').props['data-group'], 'running', 'running wins over unread');
-  assert.equal(statusNodeFor(page, '等你会话').props['data-group'], 'waiting', 'waiting wins over unread');
+  assert.equal(statusNodeFor(page, '并行进行中').props['data-group'], 'running');
+  assert.equal(page.text(statusNodeFor(page, '并行进行中')), '并行进行中 · 进行中');
+  assert.equal(statusNodeFor(page, '并行进行中').props['data-group'], 'running', 'running wins over unread');
+
+  // Failed unread is not a fifth primary state: group unread, red 失败 variant.
+  const failed = statusNodeFor(page, '失败会话');
+  assert.equal(page.text(failed), '失败会话 · 失败');
+  assert.equal(failed.props['data-group'], 'unread');
+  assert.equal(failed.props['data-state'], 'failed');
+  const failedChip = page.nodes().find((node) => node.type === 'button'
+    && String(node.props?.className ?? '').split(/\s+/).includes('gg-chip')
+    && page.text(node).includes('失败会话'));
+  assert.ok(failedChip);
+  assert.match(failedChip.props.className, /(^|\s)failed(\s|$)/, 'failed chip carries the red variant class');
+  assert.ok(within(failedChip, (node) => String(node.props?.className ?? '').split(/\s+/).includes('failed')
+    && String(node.props?.className ?? '').includes('gg-dot')), 'failed chip dot uses the failed class');
+
+  // Declared waiting + receipt + unread: the DSH unread still decides 未读.
+  const declared = statusNodeFor(page, '未读会话');
+  assert.equal(page.text(declared), '未读会话 · 未读');
+  assert.equal(declared.props['data-group'], 'unread');
+
   assert.equal(page.text(statusNodeFor(page, '空闲会话')), '空闲会话 · 空闲');
   assert.equal(statusNodeFor(page, '未知会话').props['data-group'], 'idle', 'a session missing from the snapshot stays idle');
   assert.equal(page.nodes().some((node) => node.props?.['data-testid'] === 'gg-day-human'
-    && page.text(node).includes('待读')), false, 'a human chip never shows 待读');
+    && page.text(node).includes('未读')), false, 'a human chip never shows 未读');
 
-  // Today title tags: the mixed row has both 在跑 and 待读, not mutually exclusive.
+  // Today title tags: the mixed row has both 进行中 and 未读, not mutually exclusive.
   const rowOf = (taskId) => page.byTestId('gg-day-row').find((node) => node.props['data-task-id'] === taskId);
   const mixedRow = rowOf('t1');
-  assert.match(page.text(mixedRow), /在跑/);
-  assert.match(page.text(mixedRow), /待读/);
+  assert.match(page.text(mixedRow), /进行中/);
+  assert.match(page.text(mixedRow), /未读/);
   const unreadTag = within(mixedRow, (node) => node.props?.['data-testid'] === 'gg-day-unread');
-  assert.ok(unreadTag, 'today title shows the 待读 tag');
-  assert.equal(page.text(unreadTag), '待读');
+  assert.ok(unreadTag, 'today title shows the 未读 tag');
+  assert.equal(page.text(unreadTag), '未读');
   assert.match(unreadTag.props.title, /跑完还没看/);
-  assert.equal(within(rowOf('t2'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
-  assert.equal(within(rowOf('t3'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null,
-    'waiting+unread is not shown as 待读');
+  const failedTag = within(rowOf('t2'), (node) => node.props?.['data-testid'] === 'gg-day-unread');
+  assert.ok(failedTag, 'failed unread still carries the unread tag as the red variant');
+  assert.equal(page.text(failedTag), '未读');
+  assert.equal(failedTag.props.title, '跑完还没看，最近一次执行失败');
+  assert.match(failedTag.props.className, /(^|\s)failed(\s|$)/);
+  assert.equal(within(rowOf('t3'), (node) => node.props?.['data-testid'] === 'gg-day-unread') !== null, true,
+    'declared waiting + receipt + unread still shows 未读');
   assert.equal(within(rowOf('t4'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
 
-  // Session bar: 等你 → 在跑 → 待读 → 空闲, with counts and summary including 待读.
+  // Session bar: 进行中 → 未读 → 空闲, failed inside 未读; receipt never forces a state.
   const bar = page.nodes().find((node) => String(node.props?.className ?? '').includes('gg-bar-sessions'));
   assert.ok(bar, 'session bar is rendered');
-  const barText = page.text(bar);
   const headings = [];
   const collectHeadings = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -468,19 +496,28 @@ test('idle+unread shows 待读, running/waiting keep priority, humans and unknow
     collectHeadings(node.props?.children);
   };
   collectHeadings(bar);
-  assert.deepEqual(headings, ['等你 · 1', '在跑 · 2', '待读 · 1', '空闲 · 2']);
-  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 等你 · 2 在跑 · 1 待读 · 2 空闲');
+  assert.deepEqual(headings, ['进行中 · 1', '未读 · 3', '空闲 · 2']);
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 进行中 · 3 未读 · 2 空闲');
   const barRow = (name) => page.byTestId('gg-srow').find((node) => page.text(node).includes(name));
   const unreadRow = barRow('跑完未读');
   assert.ok(unreadRow, 'unread row is in the bar');
   assert.equal(unreadRow.props['data-group'], 'unread');
+  assert.equal(unreadRow.props['data-state'], 'unread');
   assert.match(page.text(unreadRow), /打开/);
-  assert.equal(barRow('等你会话').props['data-group'], 'waiting',
-    'a receipt/waiting row stays 等你 even when completionUnread is true');
+  const failedRow = barRow('失败会话');
+  assert.equal(failedRow.props['data-group'], 'unread', 'failed is grouped into 未读');
+  assert.equal(failedRow.props['data-state'], 'failed');
+  assert.match(failedRow.props.className, /(^|\s)failed(\s|$)/);
+  assert.match(page.text(failedRow), /失败/);
+  const receiptRow = barRow('未读会话');
+  assert.equal(receiptRow.props['data-group'], 'unread',
+    'a receipt + declared waiting row stays in its true DSH group 未读');
+  assert.match(page.text(receiptRow), /有回执/);
+  assert.match(page.text(receiptRow), /看结果/);
   assert.equal(barRow('空闲会话').props['data-group'], 'idle');
   assert.equal(barRow('未知会话').props['data-group'], 'idle');
 
-  // Drawer executor row: 待读 text with data-group=unread; human remains 人.
+  // Drawer executor row: 未读 text with data-group=unread; human remains 人.
   const main = within(rowOf('t1'), (node) => node.props?.className === 'gg-day-main');
   main.props.onClick();
   await settle(page);
@@ -490,13 +527,17 @@ test('idle+unread shows 待读, running/waiting keep priority, humans and unknow
     && String(node.props?.className ?? '').split(/\s+/).includes('gg-exec-row'));
   const drawerStatus = within(drawerRow('e-unread'), (node) => node.props?.['data-testid'] === 'gg-exec-status');
   assert.ok(drawerStatus, 'drawer renders the unread executor status');
-  assert.equal(page.text(drawerStatus), '待读');
+  assert.equal(page.text(drawerStatus), '未读');
   assert.equal(drawerStatus.props['data-group'], 'unread');
+  assert.equal(drawerStatus.props['data-state'], 'unread');
+  const drawerRun = within(drawerRow('e-run2'), (node) => node.props?.['data-testid'] === 'gg-exec-status');
+  assert.equal(page.text(drawerRun), '进行中');
+  assert.equal(drawerRun.props['data-group'], 'running');
   const humanRow = drawerRow('e-human');
   assert.ok(humanRow, 'human executor row is rendered');
-  assert.equal(page.text(humanRow).includes('待读'), false);
+  assert.equal(page.text(humanRow).includes('未读'), false);
 
-  // Dependency chain for the current leaf t1: 待读 / 在跑 / 人 all render correctly.
+  // Dependency chain for the current leaf t1: 未读 / 进行中 / 人 all render correctly.
   page.nodes().find((node) => node.type === 'button' && node.props?.['aria-label'] === '关闭')?.props.onClick();
   page.render();
   const depsTab = page.clickable(/^依赖$/);
@@ -511,10 +552,10 @@ test('idle+unread shows 待读, running/waiting keep priority, humans and unknow
     assert.ok(kv, `deps chain row for ${name} is rendered`);
     return within(kv, (node) => node.props?.['data-testid'] === 'gg-exec-status');
   };
-  assert.equal(page.text(depsStatusFor('跑完未读')), '待读');
+  assert.equal(page.text(depsStatusFor('跑完未读')), '未读');
   assert.equal(depsStatusFor('跑完未读').props['data-group'], 'unread');
-  assert.equal(page.text(depsStatusFor('并行在跑')), '在跑');
-  assert.equal(depsStatusFor('并行在跑').props['data-group'], 'running');
+  assert.equal(page.text(depsStatusFor('并行进行中')), '进行中');
+  assert.equal(depsStatusFor('并行进行中').props['data-group'], 'running');
 });
 
 test('completionUnread changing to false through DSH subscribe returns the UI to 空闲', async () => {
@@ -532,10 +573,12 @@ test('completionUnread changing to false through DSH subscribe returns the UI to
 
   assert.equal(page.text(statusNodeFor(page, '跑完未读')), '跑完未读 · 空闲');
   assert.equal(statusNodeFor(page, '跑完未读').props['data-group'], 'idle');
-  assert.equal(page.byTestId('gg-day-unread').length, 0, 'the 待读 title tag disappears');
+  const t1Row = page.byTestId('gg-day-row').find((node) => node.props['data-task-id'] === 't1');
+  assert.equal(within(t1Row, (node) => node.props?.['data-testid'] === 'gg-day-unread'), null, 'the 未读 title tag disappears from t1');
+  assert.equal(page.byTestId('gg-day-unread').length, 2, 't2 (failed) and t3 (unread) keep their 未读 tags');
   const unreadRow = page.byTestId('gg-srow').find((node) => page.text(node).includes('跑完未读'));
   assert.equal(unreadRow.props['data-group'], 'idle');
-  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 等你 · 2 在跑 · 3 空闲');
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 进行中 · 2 未读 · 3 空闲');
   const headings = [];
   const collect = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -544,17 +587,17 @@ test('completionUnread changing to false through DSH subscribe returns the UI to
     collect(node.props?.children);
   };
   collect(page.nodes().find((node) => String(node.props?.className ?? '').includes('gg-bar-sessions')));
-  assert.deepEqual(headings, ['等你 · 1', '在跑 · 2', '空闲 · 3']);
+  assert.deepEqual(headings, ['进行中 · 1', '未读 · 2', '空闲 · 3']);
 });
 
-test('without uiSession:sessionStatus the old three states remain and nothing throws', async () => {
+test('without uiSession:sessionStatus everything falls back to 空闲 and nothing throws', async () => {
   const world = makeWorld();
   const page = await mount(world, { status: null });
   const unread = statusNodeFor(page, '跑完未读');
   assert.equal(page.text(unread), '跑完未读 · 空闲');
   assert.equal(unread.props['data-group'], 'idle');
   assert.equal(page.byTestId('gg-day-unread').length, 0);
-  assert.equal(page.text(statusNodeFor(page, '等你会话')), '等你会话 · 等你');
+  assert.equal(page.text(statusNodeFor(page, '未读会话')), '未读会话 · 空闲');
   assert.equal(page.text(statusNodeFor(page, '空闲会话')), '空闲会话 · 空闲');
   const headings = [];
   const collect = (node) => {
@@ -564,16 +607,17 @@ test('without uiSession:sessionStatus the old three states remain and nothing th
     collect(node.props?.children);
   };
   collect(page.nodes().find((node) => String(node.props?.className ?? '').includes('gg-bar-sessions')));
-  assert.deepEqual(headings, ['等你 · 1', '在跑 · 2', '空闲 · 3']);
-  assert.equal(page.text(page.byTestId('gg-session-summary')[0]).includes('待读'), false);
+  assert.deepEqual(headings, ['空闲 · 6']);
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '全部空闲');
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]).includes('未读'), false);
 });
 
-test('empty session bar names all four states', async () => {
+test('empty session bar names all four primary states', async () => {
   const world = makeWorld();
   world.executors = [];
-  world.bar = { groups: { waiting: [], running: [], idle: [] }, counts: { waiting: 0, running: 0, idle: 0 } };
+  world.bar = { rows: [], receipts: [] };
   const page = await mount(world, { status: makeStatus() });
   const empty = page.byTestId('gg-session-empty')[0];
   assert.ok(empty, 'empty session bar is rendered');
-  assert.match(page.text(empty), /「等你」「在跑」「待读」「空闲」四栏/);
+  assert.match(page.text(empty), /「待确认」「进行中」「未读」「空闲」四栏/);
 });
