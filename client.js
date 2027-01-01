@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     React = require('react');
     h = React.createElement;
     /** Live client services captured by `apply`. */
-    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null };
+    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null, uiSession: null };
 
     const PAGE_KEY = 'goal-graph';
     const API = 'goal-graph/api';
@@ -261,6 +261,81 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * The current main-view session id, read from DSH's `uiSession.adapter.current`
+     * binding source (the same "当前会话" the shell renders). Optional: a profile
+     * without that adapter simply has no 当前 marker.
+     */
+    const currentSessionListeners = new Set();
+    let subscribedCurrentSession = null;
+    let unsubscribeCurrentSession = null;
+
+    function currentSessionSource() {
+      const source = services.uiSession?.adapter?.current ?? null;
+      return source && typeof source.subscribe === 'function' && typeof source.getSnapshot === 'function'
+        ? source : null;
+    }
+
+    function syncCurrentSessionSubscription() {
+      const source = currentSessionSource();
+      if (source === subscribedCurrentSession) return;
+      const previous = unsubscribeCurrentSession;
+      unsubscribeCurrentSession = null;
+      subscribedCurrentSession = source;
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* the old binding source is gone */ }
+      }
+      if (source) {
+        try {
+          unsubscribeCurrentSession = source.subscribe(() => {
+            for (const listener of [...currentSessionListeners]) {
+              try { listener(); } catch { /* one listener must not stop the rest */ }
+            }
+          });
+        } catch {
+          unsubscribeCurrentSession = null;
+        }
+      }
+    }
+
+    /** `useSyncExternalStore` subscribe over the current main-view session id. */
+    function subscribeCurrentSession(listener) {
+      currentSessionListeners.add(listener);
+      syncCurrentSessionSubscription();
+      return () => {
+        currentSessionListeners.delete(listener);
+        if (currentSessionListeners.size === 0) {
+          const off = unsubscribeCurrentSession;
+          unsubscribeCurrentSession = null;
+          subscribedCurrentSession = null;
+          if (typeof off === 'function') {
+            try { off(); } catch { /* already disposed */ }
+          }
+        }
+      };
+    }
+
+    /** `useSyncExternalStore` snapshot: the current session id, or null. */
+    function getCurrentSessionIdSnapshot() {
+      const source = currentSessionSource();
+      if (!source) return null;
+      try {
+        const value = source.getSnapshot();
+        const id = value?.props?.sessionId ?? value?.key ?? null;
+        return typeof id === 'string' && id !== '' ? id : null;
+      } catch {
+        return null;
+      }
+    }
+
+    /** Notify mounted views that the optional uiSession service appeared/changed. */
+    function uiSessionServiceChanged() {
+      syncCurrentSessionSubscription();
+      for (const listener of [...currentSessionListeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /**
      * A mount label derived from a session title: first sentence, clipped.
      * Mirrors the host's fold so client-derived labels match stored ones (#27/#36).
      * @param {string} title - the session's own title.
@@ -478,6 +553,215 @@ window.__ModuleLoader__.load({
         for (const row of bar?.groups?.[group] ?? []) if (row.sessionId) map.set(row.id, group);
       }
       return map;
+    }
+
+    // ---------------------------------------------------------------------------
+    // 侧栏底部「今日任务」card model (issue #46)
+    // ---------------------------------------------------------------------------
+
+    /** Only these pending interaction kinds light 待确认 (same as DSH / dsh-better-workspace). */
+    const TODAY_PENDING_KINDS = new Set(['approval', 'plan-review', 'question']);
+    /** One session executor's primary state label (used in the popover rows). */
+    const TODAY_SESSION_STATUS_LABEL = {
+      pending: '待确认', running: '进行中', failed: '失败', unread: '未读', idle: '空闲',
+    };
+    /** The task-row aggregate badge labels. */
+    const TODAY_AGG_LABEL = { pending: '待确认', unread: '未读', running: '进行中', advance: '待推进' };
+    /** Tooltip composition order: the same priority the session rows use. */
+    const TODAY_SESSION_STATUS_ORDER = ['pending', 'running', 'failed', 'unread', 'idle'];
+
+    /**
+     * One DSH session's primary status, by the native priority:
+     * 待确认 (only approval / plan-review / question) → 进行中 (running) →
+     * 失败 (unread failure) → 未读 → 空闲. Receipts and declared waiting/failed
+     * never enter this state.
+     * @param {any} status - `uiSession:sessionStatus` row or absent.
+     * @returns {'pending'|'running'|'failed'|'unread'|'idle'} primary status.
+     */
+    function sidebarPrimaryState(status) {
+      if (!status || typeof status !== 'object') return 'idle';
+      const pending = status.pendingInteraction;
+      const kind = typeof pending === 'string' ? pending : (pending && typeof pending === 'object' ? pending.kind : undefined);
+      if (TODAY_PENDING_KINDS.has(kind)) return 'pending';
+      if (status.running === true) return 'running';
+      if (status.completionUnread === true && status.completionFailed === true) return 'failed';
+      if (status.completionUnread === true) return 'unread';
+      return 'idle';
+    }
+
+    /**
+     * The outer aggregate state of one task from its session primary states.
+     * 待确认 (count) → 未读 (unread+failed count, failed flag for the red tint) →
+     * 进行中 (all sessions running, at least one, no count) → 待推进 (otherwise).
+     * @param {Array<{status?: string}|string>} sessions - task session rows.
+     * @returns {{status: string, count: number|null, failed: boolean, counts: object, total: number, tooltip: string}} aggregate.
+     */
+    function taskAggregateState(sessions) {
+      const counts = { pending: 0, running: 0, failed: 0, unread: 0, idle: 0 };
+      const list = Array.isArray(sessions) ? sessions : [];
+      for (const row of list) {
+        const status = typeof row === 'string' ? row : row?.status;
+        if (status && Object.prototype.hasOwnProperty.call(counts, status)) counts[status] += 1;
+        else counts.idle += 1;
+      }
+      const total = list.length;
+      const parts = [];
+      for (const key of TODAY_SESSION_STATUS_ORDER) {
+        if (counts[key] > 0) parts.push(`${TODAY_SESSION_STATUS_LABEL[key]} ${counts[key]}`);
+      }
+      const tooltip = total === 0 ? '暂无会话' : parts.join(' · ');
+      if (counts.pending > 0) {
+        return { status: 'pending', count: counts.pending, failed: false, counts, total, tooltip };
+      }
+      const results = counts.unread + counts.failed;
+      if (results > 0) {
+        return { status: 'unread', count: results, failed: counts.failed > 0, counts, total, tooltip };
+      }
+      if (total > 0 && counts.running === total) {
+        return { status: 'running', count: null, failed: false, counts, total, tooltip };
+      }
+      return { status: 'advance', count: null, failed: false, counts, total, tooltip };
+    }
+
+    /**
+     * The title shown for one associated session in the popover: the DSH catalog
+     * title when the executor's label follows the session title (#27/#43), the
+     * manual label pinned as-is, else the stored label / id.
+     * @param {any} executor - snapshot executor row.
+     * @param {any} summary - DSH catalog summary for that session, if any.
+     * @param {string} sessionId - DSH session id.
+     * @param {Map<string, any>|null} [titleCache] - optional fallback title cache.
+     * @returns {string} session title.
+     */
+    function todaySessionTitle(executor, summary, sessionId, titleCache) {
+      const catalogTitle = titleFromCatalogSummary(summary);
+      const cached = cachedTitleOf(titleCache, sessionId);
+      const current = catalogTitle || cached;
+      if (current && followsTitle(executor, current)) return current;
+      const label = typeof executor?.displayLabel === 'string' && executor.displayLabel.trim()
+        ? executor.displayLabel.trim()
+        : (typeof executor?.label === 'string' ? executor.label.trim() : '');
+      if (label) return label;
+      if (current) return current;
+      return sessionId || '会话';
+    }
+
+    /**
+     * Build the sidebar card model from the plugin snapshot + the subscribed DSH
+     * session catalog / status table. Today's order is kept; only `kind:'session'`
+     * executors with a session id are associated sessions (humans are excluded).
+     * @param {{data?: any, catalog?: any, statusBySession?: any, titleCache?: Map<string, any>}} input - raw inputs.
+     * @returns {{tasks: object[], count: number, counts: Record<string, number>}} model.
+     */
+    function buildTodayCardModel({ data, catalog, statusBySession, titleCache } = {}) {
+      const rawTasks = Array.isArray(data?.tasks) ? data.tasks : [];
+      const catalogObj = catalog && catalog !== EMPTY_SESSION_CATALOG ? catalog : null;
+      const ready = Boolean(catalogObj && sessionCatalogReady(catalogObj));
+      const byId = ready && catalogObj.byId && typeof catalogObj.byId === 'object' ? catalogObj.byId : {};
+      const tasks = [];
+      for (const raw of rawTasks) {
+        if (!raw || typeof raw.taskId !== 'string' || raw.taskId === '') continue;
+        const sessions = [];
+        for (const executor of Array.isArray(raw.executors) ? raw.executors : []) {
+          if (!executor || executor.kind !== 'session') continue;
+          const sessionId = typeof executor.sessionId === 'string' ? executor.sessionId : '';
+          if (!sessionId) continue;
+          const summary = byId[sessionId];
+          sessions.push({
+            key: `${raw.taskId}:${executor.id ?? sessionId}:${sessions.length}`,
+            executorId: executor.id ?? null,
+            sessionId,
+            status: sidebarPrimaryState(sessionStatusOf(sessionId, statusBySession)),
+            title: todaySessionTitle(executor, summary, sessionId, titleCache),
+          });
+        }
+        tasks.push({
+          taskId: raw.taskId,
+          title: typeof raw.title === 'string' ? raw.title : '',
+          sessions,
+          aggregate: taskAggregateState(sessions),
+        });
+      }
+      const counts = { pending: 0, unread: 0, running: 0, advance: 0 };
+      for (const task of tasks) counts[task.aggregate.status] += 1;
+      return { tasks, count: tasks.length, counts };
+    }
+
+    /**
+     * Host snapshot store for the card: today's tasks + session mounts, refreshed
+     * on mount, on main-line refresh (`invalidateTodayCard`), and on window
+     * focus/visibility — never on a timer (issue #46: no new host polling).
+     */
+    const todayCardStore = {
+      snapshot: { status: 'idle', data: null, error: null },
+      listeners: new Set(),
+      seq: 0,
+      busy: false,
+      queued: false,
+    };
+
+    function subscribeTodayCard(listener) {
+      todayCardStore.listeners.add(listener);
+      return () => { todayCardStore.listeners.delete(listener); };
+    }
+
+    function getTodayCardSnapshot() {
+      return todayCardStore.snapshot;
+    }
+
+    function setTodayCardSnapshot(next) {
+      todayCardStore.snapshot = next;
+      for (const listener of [...todayCardStore.listeners]) {
+        try { listener(); } catch { /* one listener must not stop the rest */ }
+      }
+    }
+
+    /** Read `/sidebar-today` once; concurrent requests coalesce into one retry. */
+    function refreshTodayCardSnapshot() {
+      const store = todayCardStore;
+      if (store.busy) { store.queued = true; return; }
+      store.busy = true;
+      const seq = ++store.seq;
+      const current = store.snapshot;
+      if (current.status === 'idle') setTodayCardSnapshot({ ...current, status: 'loading' });
+      getWithin('/sidebar-today', 5000).then((data) => {
+        if (seq !== store.seq) return;
+        setTodayCardSnapshot({ status: 'ready', data, error: null });
+      }).catch((cause) => {
+        if (seq !== store.seq) return;
+        const previous = store.snapshot;
+        setTodayCardSnapshot({
+          status: previous.data ? 'ready' : 'error',
+          data: previous.data ?? null,
+          error: previous.data ? null : String(cause?.message ?? cause),
+        });
+      }).finally(() => {
+        store.busy = false;
+        if (store.queued) {
+          store.queued = false;
+          if (store.listeners.size > 0) refreshTodayCardSnapshot();
+        }
+      });
+    }
+
+    /** Called after a main-line write/refresh: the card re-reads the snapshot. */
+    function invalidateTodayCard() {
+      if (todayCardStore.listeners.size === 0) return;
+      refreshTodayCardSnapshot();
+    }
+
+    /** Open one DSH session through the shell's own navigation path. */
+    function openSessionById(sessionId) {
+      if (!sessionId) return false;
+      try {
+        if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
+          services.uiWorkspace.openSession(sessionId);
+          return true;
+        }
+      } catch {
+        /* service unavailable */
+      }
+      return false;
     }
 
     /** The dot class for one display group (the bar's own colours). */
@@ -1172,6 +1456,63 @@ window.__ModuleLoader__.load({
       .gg-more,.gg-acts{opacity:1}
       .gg-day-row:hover .gg-more,.gg-row:hover .gg-acts{opacity:1}
     }
+    /* ---- 侧栏底部「今日任务」卡片 (sidebar.footer.action, issue #46) -------- */
+    .gg-ft-root{position:relative;flex:0 0 auto;width:100%;min-width:0;margin:6px 0;box-sizing:border-box;font:var(--dsw-font-xs-13);color:var(--dsw-alias-label-primary)}
+    .gg-ft-root *{box-sizing:border-box}
+    .gg-ft-card{width:100%;min-width:0;border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--dsw-alias-bg-layer-1);box-shadow:var(--dsw-shadow-lv1)}
+    .gg-ft-head{display:flex;align-items:center;gap:8px;width:100%;min-width:0;height:38px;padding:0 10px 0 12px;border:0;border-radius:12px;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left}
+    .gg-ft-head:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-ft-head:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+    .gg-ft-title{font-size:13px;font-weight:600;line-height:20px;white-space:nowrap}
+    .gg-ft-count{margin-left:auto;font-size:12px;line-height:18px;color:var(--dsw-alias-label-secondary);white-space:nowrap;font-variant-numeric:tabular-nums}
+    .gg-ft-chev{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-list{display:flex;flex-direction:column;gap:2px;max-height:min(42vh,320px);overflow-y:auto;overscroll-behavior:contain;padding:4px;border-top:1px solid var(--dsw-alias-border-l1);scrollbar-width:thin}
+    .gg-ft-task{display:flex;align-items:center;gap:8px;width:100%;min-width:0;padding:6px 8px;border:1px solid transparent;border-radius:8px;background:transparent;color:inherit;font:inherit;cursor:pointer;text-align:left}
+    .gg-ft-task:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-ft-task[aria-expanded="true"]{border-color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-state-business-tertiary)}
+    .gg-ft-task:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
+    .gg-ft-task-title{flex:1;min-width:0;font-size:13px;line-height:1.35;color:var(--dsw-alias-label-primary);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-clamp:2;overflow:hidden;overflow-wrap:anywhere}
+    .gg-ft-badge{flex:none;display:inline-flex;align-items:center;gap:4px;height:20px;padding:0 7px;border:1px solid transparent;border-radius:999px;font-size:11px;line-height:1;white-space:nowrap;font-variant-numeric:tabular-nums}
+    .gg-ft-dot{display:inline-block;width:6px;height:6px;border-radius:50%;flex:none;background:currentColor}
+    .gg-ft-badge[data-status="pending"]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary));background:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 14%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-warn-primary) 34%,transparent)}
+    .gg-ft-badge[data-status="unread"]{color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,transparent)}
+    .gg-ft-badge[data-status="unread"].failed{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 13%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 34%,transparent)}
+    .gg-ft-badge[data-status="running"]{color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-state-business-tertiary);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 28%,transparent)}
+    .gg-ft-badge[data-status="advance"]{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l1)}
+    .gg-ft-open{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-empty{padding:8px 10px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-pop{--gg-ft-pop-bg:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1));position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:40;display:flex;flex-direction:column;min-width:0;max-height:min(62vh,430px);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--gg-ft-pop-bg);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-elevation-prominent,0 8px 24px rgb(0 0 0 / 18%))}
+    .gg-ft-pop::after{content:"";position:absolute;left:50%;bottom:-6px;width:11px;height:11px;transform:translateX(-50%) rotate(45deg);background:var(--gg-ft-pop-bg);border-right:1px solid var(--dsw-alias-border-l1);border-bottom:1px solid var(--dsw-alias-border-l1)}
+    .gg-ft-pop-head{display:flex;align-items:flex-start;gap:8px;min-width:0;padding:10px 10px 8px 12px;border-bottom:1px solid var(--dsw-alias-border-l1)}
+    .gg-ft-pop-titles{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .gg-ft-pop-kicker{font-size:11px;line-height:16px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .gg-ft-pop-title{font-size:13px;font-weight:600;line-height:20px;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .gg-ft-pop-close{flex:none;display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}
+    .gg-ft-pop-close:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-ft-pop-close:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
+    .gg-ft-pop-body{display:flex;flex-direction:column;gap:2px;min-width:0;padding:4px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+    .gg-ft-pop-empty{padding:10px 8px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-sess{display:flex;align-items:center;gap:8px;width:100%;min-width:0;padding:6px 8px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+    .gg-ft-sess:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-ft-sess:focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-1px}
+    .gg-ft-sess-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+    .gg-ft-sess-top{display:flex;align-items:center;gap:6px;min-width:0}
+    .gg-ft-sess-status{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:16px;white-space:nowrap;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-sess-status[data-status="pending"]{color:var(--dsw-alias-state-warn-label,var(--dsw-alias-state-warn-primary))}
+    .gg-ft-sess-status[data-status="running"]{color:var(--dsw-alias-state-business-primary)}
+    .gg-ft-sess-status[data-status="unread"]{color:var(--dsw-alias-state-success-primary)}
+    .gg-ft-sess-status[data-status="failed"]{color:var(--dsw-alias-state-error-primary)}
+    .gg-ft-sess-title{font-size:13px;line-height:1.35;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .gg-ft-current{margin-left:auto;flex:none;display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--dsw-alias-state-business-tertiary);color:var(--dsw-alias-state-business-primary);font-size:10px;line-height:1}
+    .gg-ft-sess-arrow{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
+    .gg-ft-rail-wrap{flex:0 0 36px;align-self:center;display:grid;place-items:center;width:36px;height:36px;margin:4px 2px;position:relative}
+    .gg-ft-rail{display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:var(--dsw-radius-md,12px);background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer}
+    .gg-ft-rail:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-ft-rail:focus-visible{outline:2px solid var(--dsw-focus-ring-color,var(--dsw-alias-state-business-primary));outline-offset:-2px}
+    .gg-ft-rail-dot{position:absolute;top:5px;right:5px;width:8px;height:8px;border-radius:50%;box-shadow:0 0 0 2px var(--dsw-specific-sidebar-fill,var(--dsw-alias-bg-base))}
+    .gg-ft-rail-dot[data-status="pending"]{background:var(--dsw-alias-state-warn-primary)}
+    .gg-ft-rail-dot[data-status="unread"]{background:var(--dsw-alias-state-success-primary)}
+    .gg-ft-rail-dot[data-status="running"]{background:var(--dsw-alias-state-business-primary)}
     `;
     /**
      * Inject the page stylesheet once per module materialization.
@@ -1294,6 +1635,7 @@ window.__ModuleLoader__.load({
       down: 'M12 5v14M6 13l6 6 6-6',
       close: 'M6 6l12 12M18 6L6 18',
       chevronDown: 'M6 9l6 6 6-6',
+      chevronUp: 'M6 15l6-6 6 6',
       chevronRight: 'M9 6l6 6-6 6',
       check: 'M5 12.5l4.5 4.5L19 7',
       play: 'M7 5.5v13l11-6.5z',
@@ -3020,6 +3362,261 @@ window.__ModuleLoader__.load({
     }
 
     // ---------------------------------------------------------------------------
+    // 侧栏底部「今日任务」card (sidebar.footer.action, issue #46)
+    // ---------------------------------------------------------------------------
+
+    const TODAY_LIST_ID = 'gg-ft-list';
+    const TODAY_POP_ID = 'gg-ft-popover';
+
+    /**
+     * The collapsible 「今日任务」 footer card: one aggregate-status row per
+     * today task, with a single-level popover above it listing the task's
+     * associated sessions. Subscribes to DSH's client session catalog and
+     * `uiSession:sessionStatus` for live state, and to the current main-view
+     * session for the 当前 marker; no host polling of its own.
+     * @param {{wide?: boolean}} props - owner props from `sidebar.footer.action`.
+     * @returns {any} the card (wide) or a rail chip (collapsed sidebar).
+     */
+    function TodayFooterCard({ wide }) {
+      const isWide = wide !== false;
+      const snapshot = React.useSyncExternalStore(subscribeTodayCard, getTodayCardSnapshot, getTodayCardSnapshot);
+      const sessionStatus = React.useSyncExternalStore(subscribeSessionStatus, getSessionStatusSnapshot, getSessionStatusSnapshot);
+      const sessionCatalog = React.useSyncExternalStore(subscribeSessionCatalog, getSessionCatalogSnapshot, getSessionCatalogSnapshot);
+      const currentSessionId = React.useSyncExternalStore(subscribeCurrentSession, getCurrentSessionIdSnapshot, getCurrentSessionIdSnapshot);
+      const [expanded, setExpanded] = React.useState(false);
+      const [openTaskId, setOpenTaskId] = React.useState(null);
+      const rootRef = React.useRef(null);
+      const model = React.useMemo(() => buildTodayCardModel({
+        data: snapshot.data,
+        catalog: sessionCatalog,
+        statusBySession: sessionStatus,
+      }), [snapshot.data, sessionCatalog, sessionStatus]);
+
+      // Load the plugin snapshot on mount and catch up when the window regains
+      // focus / becomes visible. Main-line writes also invalidate it; no timer.
+      React.useEffect(() => {
+        refreshTodayCardSnapshot();
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.hidden === true) return;
+          refreshTodayCardSnapshot();
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('focus', onVisible);
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisible);
+        }
+        return () => {
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('focus', onVisible);
+          }
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisible);
+          }
+        };
+      }, []);
+
+      // A task removed from today closes the popover that was showing it.
+      React.useEffect(() => {
+        if (openTaskId && !model.tasks.some((task) => task.taskId === openTaskId)) {
+          setOpenTaskId(null);
+        }
+      }, [model, openTaskId]);
+
+      // The collapsed rail has no card or popover: drop the open state so
+      // expanding the sidebar again starts from the default collapsed card.
+      React.useEffect(() => {
+        if (isWide) return;
+        if (expanded) setExpanded(false);
+        if (openTaskId) setOpenTaskId(null);
+      }, [isWide, expanded, openTaskId]);
+
+      // Escape: close the popover first; with no popover open, collapse the card.
+      React.useEffect(() => {
+        if (!expanded && !openTaskId) return undefined;
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+        const onKey = (event) => {
+          if (!event || event.key !== 'Escape') return;
+          const target = event.target;
+          const tag = target?.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return;
+          if (openTaskId) {
+            if (typeof event.stopPropagation === 'function') event.stopPropagation();
+            if (typeof event.preventDefault === 'function') event.preventDefault();
+            setOpenTaskId(null);
+          } else if (expanded) {
+            setExpanded(false);
+          }
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+      }, [expanded, openTaskId]);
+
+      // Pointer outside the popover: another task row handles its own switch;
+      // anything else inside the card or anywhere on the page closes it.
+      React.useEffect(() => {
+        if (!openTaskId) return undefined;
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+        const onDown = (event) => {
+          const root = rootRef.current;
+          const target = event?.target;
+          if (root && target && typeof root.contains === 'function' && root.contains(target)) {
+            if (typeof target.closest === 'function'
+              && (target.closest('.gg-ft-pop') || target.closest('[data-gg-ft-task]'))) return;
+            setOpenTaskId(null);
+            return;
+          }
+          setOpenTaskId(null);
+        };
+        document.addEventListener('pointerdown', onDown, true);
+        return () => document.removeEventListener('pointerdown', onDown, true);
+      }, [openTaskId]);
+
+      const alert = model.counts.pending > 0 ? 'pending'
+        : model.counts.unread > 0 ? 'unread'
+          : model.counts.running > 0 ? 'running' : null;
+
+      if (!isWide) {
+        return h('div', { className: 'gg-ft-rail-wrap', 'data-testid': 'gg-ft-rail' },
+          h('button', {
+            type: 'button',
+            className: 'gg-ft-rail',
+            title: `今日任务 · ${model.count} 个任务`,
+            'aria-label': `今日任务 · ${model.count} 个任务`,
+            onClick: () => {
+              try { services.layout?.toggleSidebar?.(); } catch { /* layout unavailable */ }
+            },
+          },
+          h(Icon, { name: 'today' }),
+          alert
+            ? h('span', { className: 'gg-ft-rail-dot', 'data-status': alert, 'aria-hidden': 'true' })
+            : null));
+      }
+
+      const openTask = openTaskId ? model.tasks.find((task) => task.taskId === openTaskId) : null;
+
+      const toggle = () => {
+        if (expanded) {
+          setExpanded(false);
+          setOpenTaskId(null);
+        } else {
+          setExpanded(true);
+        }
+      };
+
+      const taskRows = model.tasks.map((task) => {
+        const agg = task.aggregate;
+        const active = openTaskId === task.taskId;
+        const countText = agg.count === null ? '' : ` ${agg.count}`;
+        return h('button', {
+          key: task.taskId,
+          type: 'button',
+          className: 'gg-ft-task',
+          'data-testid': 'gg-ft-task',
+          'data-task-id': task.taskId,
+          'data-status': agg.status,
+          'data-gg-ft-task': 'true',
+          'aria-expanded': active ? 'true' : 'false',
+          'aria-haspopup': 'dialog',
+          'aria-controls': active ? TODAY_POP_ID : undefined,
+          title: task.title,
+          onClick: () => setOpenTaskId((current) => (current === task.taskId ? null : task.taskId)),
+        },
+        h('span', { className: 'gg-ft-task-title', title: task.title }, task.title),
+        h('span', {
+          className: `gg-ft-badge${agg.failed ? ' failed' : ''}`,
+          'data-testid': 'gg-ft-badge',
+          'data-status': agg.status,
+          'data-count': agg.count === null ? undefined : String(agg.count),
+          title: agg.tooltip,
+        },
+        h('span', { className: 'gg-ft-dot', 'aria-hidden': 'true' }),
+        h('span', null, `${TODAY_AGG_LABEL[agg.status]}${countText}`)),
+        h('span', { className: 'gg-ft-open', 'aria-hidden': 'true' }, h(Icon, { name: 'chevronUp', small: true })));
+      });
+
+      const list = expanded
+        ? h('div', { id: TODAY_LIST_ID, className: 'gg-ft-list', 'data-testid': 'gg-ft-list' },
+          taskRows.length > 0 ? taskRows : h('div', { className: 'gg-ft-empty' }, '今日还没有任务'))
+        : null;
+
+      let popover = null;
+      if (openTask) {
+        const sessionRows = openTask.sessions.map((row) => {
+          const statusLabel = TODAY_SESSION_STATUS_LABEL[row.status] ?? row.status;
+          const isCurrent = typeof currentSessionId === 'string'
+            && currentSessionId !== ''
+            && currentSessionId === row.sessionId;
+          return h('button', {
+            key: row.key,
+            type: 'button',
+            className: 'gg-ft-sess',
+            'data-testid': 'gg-ft-session',
+            'data-session-id': row.sessionId,
+            'data-status': row.status,
+            title: `${row.title} · ${statusLabel}`,
+            'aria-label': `${row.title} · ${statusLabel}`,
+            onClick: () => {
+              setOpenTaskId(null);
+              openSessionById(row.sessionId);
+            },
+          },
+          h('span', { className: 'gg-ft-sess-body' },
+            h('span', { className: 'gg-ft-sess-top' },
+              h('span', { className: `gg-ft-sess-status ${row.status}`, 'data-status': row.status },
+                h('span', { className: 'gg-ft-dot', 'aria-hidden': 'true' }),
+                h('span', null, statusLabel)),
+              isCurrent
+                ? h('span', { className: 'gg-ft-current', 'data-testid': 'gg-ft-current' }, '当前')
+                : null),
+            h('span', { className: 'gg-ft-sess-title' }, row.title)),
+          h('span', { className: 'gg-ft-sess-arrow', 'aria-hidden': 'true' }, h(Icon, { name: 'chevronRight', small: true })));
+        });
+        popover = h('div', {
+          id: TODAY_POP_ID,
+          className: 'gg-ft-pop',
+          role: 'dialog',
+          'aria-label': `任务会话 · ${openTask.title}`,
+          'data-testid': 'gg-ft-pop',
+          'data-task-id': openTask.taskId,
+        },
+        h('div', { className: 'gg-ft-pop-head' },
+          h('div', { className: 'gg-ft-pop-titles' },
+            h('span', { className: 'gg-ft-pop-kicker' }, `任务会话 · ${openTask.sessions.length} 个会话`),
+            h('strong', { className: 'gg-ft-pop-title', title: openTask.title }, openTask.title)),
+          h('button', {
+            type: 'button',
+            className: 'gg-ft-pop-close',
+            'data-testid': 'gg-ft-pop-close',
+            'aria-label': '关闭',
+            title: '关闭',
+            onClick: () => setOpenTaskId(null),
+          }, h(Icon, { name: 'close', small: true }))),
+        h('div', { className: 'gg-ft-pop-body' },
+          sessionRows.length > 0
+            ? sessionRows
+            : h('div', { className: 'gg-ft-pop-empty', 'data-testid': 'gg-ft-pop-empty' }, '这个任务暂时没有关联会话')));
+      }
+
+      return h('div', { className: 'gg-ft-root', ref: rootRef, 'data-testid': 'gg-ft-card' },
+        h('div', { className: 'gg-ft-card' },
+          h('button', {
+            type: 'button',
+            className: 'gg-ft-head',
+            'data-testid': 'gg-ft-head',
+            'aria-expanded': expanded ? 'true' : 'false',
+            'aria-controls': expanded ? TODAY_LIST_ID : undefined,
+            onClick: toggle,
+          },
+          h('span', { className: 'gg-ft-title' }, '今日'),
+          h('span', { className: 'gg-ft-count' }, `${model.count} 个任务`),
+          h('span', { className: 'gg-ft-chev', 'aria-hidden': 'true' },
+            h(Icon, { name: expanded ? 'chevronUp' : 'chevronDown', small: true }))),
+          list),
+        popover);
+    }
+
+    // ---------------------------------------------------------------------------
     // Page
     // ---------------------------------------------------------------------------
 
@@ -3759,6 +4356,9 @@ window.__ModuleLoader__.load({
           await loadDetail();
           if (!isCurrent()) return;
           setError(null);
+          // Main-line tasks / mounts / today changed: let the sidebar card
+          // re-read its plugin snapshot (issue #46; no host polling).
+          invalidateTodayCard();
         } catch (cause) {
           if (isCurrent()) setError(cause.message);
         }
@@ -4103,14 +4703,7 @@ window.__ModuleLoader__.load({
 
       const openSession = (sessionId) => {
         if (!sessionId) return;
-        try {
-          if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
-            services.uiWorkspace.openSession(sessionId);
-            return;
-          }
-        } catch {
-          /* service unavailable */
-        }
+        if (openSessionById(sessionId)) return;
         setError('当前环境打不开会话；会话本身没有被改动。');
       };
 
@@ -4819,7 +5412,7 @@ return h('div', { className: 'gg-page' },
     // Plugin export
     // ---------------------------------------------------------------------------
 
-    return {
+    const plugin = {
       inject: ['slots', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => installStyles(), 'goal-graph: page stylesheet');
@@ -4850,16 +5443,23 @@ return h('div', { className: 'gg-page' },
         // DSH's own completion read/unread table: optional, so a profile without
         // the status package (or an older Web bundle) keeps the old three states.
         ctx.inject(['uiSession', 'uiSession:sessionStatus'], (statusCtx) => {
+          let uiSession = null;
           let status = null;
           try {
-            status = statusCtx.uiSession?.sessionStatus ?? null;
+            uiSession = statusCtx.uiSession ?? null;
+            status = uiSession?.sessionStatus ?? null;
           } catch {
+            uiSession = null;
             status = null;
           }
+          services.uiSession = uiSession;
           services.sessionStatus = status;
+          uiSessionServiceChanged();
           sessionStatusServiceChanged();
           return () => {
+            if (services.uiSession === uiSession) services.uiSession = null;
             if (services.sessionStatus === status) services.sessionStatus = null;
+            uiSessionServiceChanged();
             sessionStatusServiceChanged();
           };
         });
@@ -4878,7 +5478,33 @@ return h('div', { className: 'gg-page' },
             SessionMenuAttach,
           ),
         );
+        // Official footer slot: sits above Settings, coexists with other plugins'
+        // footer actions (no DOM injection, issue #46).
+        ctx.slots.inject('sidebar.footer.action', () =>
+          ctx.slots.register(
+            { name: 'sidebar.footer.action', id: 'goal-graph-today', order: 20 },
+            TodayFooterCard,
+          ),
+        );
       },
     };
+    // Test seam (non-enumerable): pure card model checks live in node tests
+    // without exposing anything through the plugin contract.
+    Object.defineProperty(plugin, '__ggTodayCardModel', {
+      value: {
+        sidebarPrimaryState,
+        taskAggregateState,
+        buildTodayCardModel,
+        todaySessionTitle,
+        TodayFooterCard,
+        refreshTodayCardSnapshot,
+        getTodayCardSnapshot,
+        invalidateTodayCard,
+        openSessionById,
+        TODAY_SESSION_STATUS_LABEL,
+        TODAY_AGG_LABEL,
+      },
+    });
+    return plugin;
   },
 });

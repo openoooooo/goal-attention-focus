@@ -46,6 +46,7 @@ dsh-goal-graph/
 | Host | `export const inject = ['storageDomain']`；`ctx.storageDomain.open()` 打开三个 domain；`ctx.inject(['webServer'])` 注册路由；`ctx.inject(['sessionController'])` / `['workspaceRegistry']` 拿会话与工作区（可选能力，缺失时只降级，不阻挡插件启动） |
 | 浏览器 | `window.__ModuleLoader__.load({ id: '@local/goal-attention-focus', factory })`，返回 `{ inject: ['slots', 'uiWorkspace'], apply }` |
 | 侧栏 | `sidebar.panellist` 注册一条，id = 主面板 key = `goal-graph` |
+| 侧栏底部 | `sidebar.footer.action` 注册可折叠「今日任务」卡片（任务级聚合状态 + 向上弹出一级关联会话）；只读 `/sidebar-today` 快照，状态/标题复用客户端会话目录与 `uiSession:sessionStatus` |
 | 整页 | `main` keyed slot，key = `goal-graph`；四个视图：今日 / 结构树 / 依赖 / 收集箱。**今日**是工作台：中间有序列表 + 候选，右侧常驻会话栏，任务抽屉以浮层叠在右边（不切视图） |
 | UI 结构（2026-12-13 改版） | 顶栏＝品牌 + 视图 tab（计数徽标）+ 图切换器（下拉，含建图）+ `＋ 新建任务`；今日行动作 `交给 Agent / 记一笔 / ↑ 上移 / ↓ 下移 / 移出当天` 常驻；快捷键 `n` / `1–4` / `/` / `Esc`。细节见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §10 |
 | 会话菜单 | `sidebar.workspaces.session.menu.item` 注册「加入任务…」，一键预选会话并打开「添加执行者」弹窗（见 §5.2） |

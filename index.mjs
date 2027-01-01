@@ -16,6 +16,7 @@ import { ExecutorService, normalizeWorkspaces } from './host/executors.mjs';
 import { FocusService } from './host/focus.mjs';
 import { ReceiptService } from './host/receipts.mjs';
 import { SessionBar } from './host/sessionbar.mjs';
+import { SidebarToday } from './host/sidebar-today.mjs';
 import { DelegateService } from './host/delegate.mjs';
 import { ParkService } from './host/park.mjs';
 import { registerTaskTools } from './host/tool-registrar.mjs';
@@ -193,11 +194,12 @@ export function apply(ctx, config) {
       await service.attachFocus(today);
       const receipts = new ReceiptService(service);
       const bar = new SessionBar(service, executors, receipts);
+      const sidebarToday = new SidebarToday(executors, today);
       const delegate = new DelegateService(service, executors, () => sessionController);
       const park = new ParkService(service);
       const daysTable = days.table('days');
       ctx.logger?.info?.('[goal-graph] domains open: maingraph_core / maingraph_run / maingraph_focus / maingraph_days');
-      const services = { service, executors, focus: today, receipts, bar, delegate, park, days: daysTable };
+      const services = { service, executors, focus: today, receipts, bar, sidebarToday, delegate, park, days: daysTable };
       // Published for compositions (an agent preset) that want to bind the task
       // tools to one agent; nothing registers them by default.
       try {

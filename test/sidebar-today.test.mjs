@@ -1,0 +1,1093 @@
+// Sidebar footer 「今日任务」 card (issue #46):
+//   - the Host `/sidebar-today` snapshot carries plugin-owned today data only
+//     (order, titles, session executors) and never reads DSH sessions/titles;
+//   - the client model: session primary state priority, task aggregate state,
+//     counts, tooltips, no-session, human exclusion, catalog title resolution;
+//   - the real TodayFooterCard component over a tiny React stand-in: default
+//     collapsed/expand, badges and tooltips, the single-level popover above the
+//     card, switching/closing (close, outside, Escape, collapse), session open
+//     through uiWorkspace.openSession, 当前 marker, live status/catalog updates
+//     without another host read, and the collapsed rail chip.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+
+const { GoalGraphService } = await import('../host/service.mjs');
+const { FocusService } = await import('../host/focus.mjs');
+const { ExecutorService } = await import('../host/executors.mjs');
+const { SidebarToday } = await import('../host/sidebar-today.mjs');
+const { createApiHandler } = await import('../host/routes.mjs');
+const { fakeDomains } = await import('./fake-domain.mjs');
+
+const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+const realFetch = globalThis.fetch;
+
+const rawSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  const timer = rawSetTimeout(fn, ms, ...args);
+  if (typeof timer?.unref === 'function') timer.unref();
+  return timer;
+};
+const recordedIntervals = [];
+const rawSetInterval = globalThis.setInterval;
+globalThis.setInterval = (fn, ms, ...args) => {
+  recordedIntervals.push({ fn, ms });
+  const timer = rawSetInterval(fn, ms, ...args);
+  if (typeof timer?.unref === 'function') timer.unref();
+  return timer;
+};
+const tick = () => new Promise((resolve) => rawSetTimeout(resolve, 0));
+
+// ---------------------------------------------------------------------------
+// Host snapshot (/sidebar-today)
+// ---------------------------------------------------------------------------
+
+async function makeHost(day = '2027-01-01') {
+  let clock = 1_800_000_000_000;
+  const now = () => (clock += 1000);
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now });
+  service.metaTable = () => domains.days.table('meta');
+  const at = { day };
+  const focus = new FocusService(service, { today: () => at.day, now });
+  await service.attachFocus(focus);
+  const reads = { sessions: 0, live: 0, titles: 0 };
+  const executors = new ExecutorService(service, {
+    listSessions: async () => { reads.sessions += 1; throw new Error('snapshot must not read the session list'); },
+    listLiveSessions: async () => { reads.live += 1; throw new Error('snapshot must not read live sessions'); },
+    listWorkspaces: () => [],
+    titlesFor: async () => { reads.titles += 1; throw new Error('snapshot must not read titles'); },
+  });
+  const sidebarToday = new SidebarToday(executors, focus);
+  const graph = await service.createGraph({ name: 'G' });
+  let seq = 0;
+  /** Seed one mount directly in the plugin's own table (no DSH reads). */
+  const putExecutor = async (taskId, fields) => {
+    seq += 1;
+    const record = {
+      id: `e${seq}`, taskId, kind: 'session', sessionId: null, personId: null, label: '',
+      labelSource: 'title', intent: '', state: 'idle', note: '', orphaned: false,
+      lastActiveAt: null, createdAt: seq, updatedAt: seq, ...fields,
+    };
+    await service.executors.put(record.id, record);
+    return record;
+  };
+  return { service, focus, executors, sidebarToday, reads, graph, at, putExecutor };
+}
+
+test('host snapshot: today order, task titles, session-only executors, no DSH session/title reads', async () => {
+  const host = await makeHost();
+  const a = await host.service.createTask({ graphId: host.graph.id, title: '甲任务' });
+  const b = await host.service.createTask({ graphId: host.graph.id, title: '乙任务' });
+  const c = await host.service.createTask({ graphId: host.graph.id, title: '丙任务无会话' });
+  await host.focus.add({ taskId: a.id });
+  await host.focus.add({ taskId: b.id });
+  await host.focus.add({ taskId: c.id });
+  // Put 丙 first in today's order (order bigger = earlier).
+  await host.focus.move(c.id, { date: '2027-01-01', position: 1 });
+  // Mounts on 甲: two session executors, one human, one malformed session without an id.
+  await host.putExecutor(a.id, { sessionId: 's1', label: '自动名', labelSource: 'title' });
+  await host.putExecutor(a.id, { sessionId: 's2', label: '手写名', labelSource: 'manual' });
+  await host.putExecutor(a.id, { kind: 'human', sessionId: null, label: '小王', labelSource: 'manual' });
+  await host.putExecutor(a.id, { kind: 'session', sessionId: '', label: '无会话' });
+  // An executor on a task not in today is not listed either.
+  const outside = await host.service.createTask({ graphId: host.graph.id, title: '今天之外' });
+  await host.putExecutor(outside.id, { sessionId: 's9', label: '外' });
+
+  const snapshot = await host.sidebarToday.snapshot();
+  const expectedRows = await host.focus.list();
+  const expectedOrder = expectedRows.map((row) => row.task.id);
+  assert.equal(snapshot.date, '2027-01-01');
+  assert.deepEqual(snapshot.tasks.map((task) => task.taskId), expectedOrder, 'keeps GET /today order');
+  assert.deepEqual(snapshot.tasks.map((task) => task.title), expectedRows.map((row) => row.task.title));
+  const byTask = new Map(snapshot.tasks.map((task) => [task.taskId, task]));
+  assert.deepEqual(byTask.get(c.id).executors, [], 'a today task without mounts still shows');
+  assert.deepEqual(byTask.get(b.id).executors, []);
+  assert.deepEqual(byTask.get(a.id).executors.map((executor) => ({
+    id: executor.id, kind: executor.kind, sessionId: executor.sessionId,
+    label: executor.label, labelSource: executor.labelSource,
+  })), [
+    { id: 'e1', kind: 'session', sessionId: 's1', label: '自动名', labelSource: 'title' },
+    { id: 'e2', kind: 'session', sessionId: 's2', label: '手写名', labelSource: 'manual' },
+  ]);
+  assert.deepEqual(host.reads, { sessions: 0, live: 0, titles: 0 }, 'no host session-list/title/live read');
+});
+
+test('host snapshot sweeps earlier unfinished days like GET /today, and the route serves it', async () => {
+  const host = await makeHost('2027-01-01');
+  const carried = await host.service.createTask({ graphId: host.graph.id, title: '昨天没做完' });
+  await host.focus.add({ taskId: carried.id });
+  // Reopen on the next day with a fresh FocusService (same stored watermark).
+  host.at.day = '2027-01-02';
+  host.focus = new FocusService(host.service, { today: () => host.at.day, now: () => 1_800_000_100_000 });
+  host.focus.sweptDay = null;
+  host.focus.seenDay = null;
+  host.sidebarToday = new SidebarToday(host.executors, host.focus);
+  const snapshot = await host.sidebarToday.snapshot();
+  assert.equal(snapshot.date, '2027-01-02');
+  assert.deepEqual(snapshot.tasks.map((task) => task.taskId), [carried.id], 'the carry sweep runs before the list');
+
+  const handler = createApiHandler(host.service, {
+    executors: host.executors,
+    extras: { sidebarToday: host.sidebarToday },
+  });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address();
+    const response = await realFetch(`http://127.0.0.1:${port}/goal-graph/api/sidebar-today`);
+    const body = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(body.ok, true);
+    assert.deepEqual(body.data, snapshot);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tiny React stand-in (same shape as test/session-catalog.test.mjs)
+// ---------------------------------------------------------------------------
+
+function element(type, props, ...children) {
+  const rest = { ...(props ?? {}) };
+  delete rest.children;
+  const flat = children.length === 0 ? props?.children : children.length === 1 ? children[0] : children;
+  return { type, props: { ...rest, children: flat } };
+}
+
+const depsEqual = (left, right) => Array.isArray(left) && Array.isArray(right)
+  && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
+
+let active = null;
+
+const React = {
+  createElement: element,
+  Fragment: 'Fragment',
+  useState(initial) {
+    const instance = active;
+    const cell = instance.useCell(() => ({ value: typeof initial === 'function' ? initial() : initial }));
+    return [cell.value, (next) => {
+      const value = typeof next === 'function' ? next(cell.value) : next;
+      if (Object.is(value, cell.value)) return;
+      cell.value = value;
+      instance.dirty = true;
+    }];
+  },
+  useRef(initial) { return active.useCell(() => ({ current: initial })); },
+  useMemo(fn, deps) {
+    const cell = active.useCell(() => ({ deps: null, value: undefined, ready: false }));
+    if (!cell.ready || deps === undefined || !depsEqual(cell.deps, deps)) {
+      cell.value = fn();
+      cell.deps = deps;
+      cell.ready = true;
+    }
+    return cell.value;
+  },
+  useCallback(fn, deps) { return React.useMemo(() => fn, deps); },
+  useEffect(fn, deps) { active.useCell(() => ({ deps: null, cleanup: null, mounted: false })); active.queueEffect(fn, deps); },
+  useLayoutEffect(fn, deps) { React.useEffect(fn, deps); },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    const cell = active.useCell(() => ({ subscribe: null, getSnapshot: null, off: null, subscribedTo: null }));
+    cell.subscribe = subscribe;
+    cell.getSnapshot = getSnapshot;
+    active.storeCells.add(cell);
+    return getSnapshot();
+  },
+};
+
+class Rendered {
+  constructor(component, props = {}) {
+    this.component = component;
+    this.props = props;
+    this.instances = new Map();
+    this.effects = [];
+    this.storeCells = new Set();
+    this.dirty = false;
+    this.current = null;
+    this.cursor = 0;
+    this.tree = null;
+    this.render();
+  }
+
+  useCell(create) {
+    const inst = this.current;
+    const index = this.cursor++;
+    if (!(index in inst.hooks)) inst.hooks[index] = create();
+    return inst.hooks[index];
+  }
+
+  queueEffect(fn, deps) {
+    const cell = this.current.hooks[this.cursor - 1];
+    if (!cell.mounted || deps === undefined || !depsEqual(cell.deps, deps)) {
+      cell.deps = deps;
+      cell.mounted = true;
+      this.effects.push({ cell, fn });
+    }
+  }
+
+  renderNode(node, path) {
+    if (node == null || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return node;
+    if (Array.isArray(node)) {
+      return node.map((child, index) => this.renderNode(child, `${path}[${child?.props?.key ?? index}]`));
+    }
+    if (node.type === 'Fragment') return this.renderNode(node.props.children, path);
+    if (typeof node.type === 'function') {
+      let inst = this.instances.get(path);
+      if (!inst) {
+        inst = { hooks: [] };
+        this.instances.set(path, inst);
+      }
+      const previousActive = active;
+      active = this;
+      const previousCurrent = this.current;
+      const previousCursor = this.cursor;
+      this.current = inst;
+      this.cursor = 0;
+      let output;
+      try {
+        output = node.type(node.props);
+      } finally {
+        active = previousActive;
+        this.current = previousCurrent;
+        this.cursor = previousCursor;
+      }
+      return this.renderNode(output, `${path}/out`);
+    }
+    const rendered = this.renderNode(node.props?.children, path);
+    return { type: node.type, props: { ...node.props, children: rendered } };
+  }
+
+  syncStoreSubscriptions() {
+    for (const cell of this.storeCells) {
+      if (cell.off && cell.subscribedTo === cell.subscribe) continue;
+      if (typeof cell.off === 'function') {
+        try { cell.off(); } catch { /* ignore */ }
+      }
+      cell.subscribedTo = cell.subscribe;
+      cell.off = cell.subscribe(() => { this.dirty = true; });
+    }
+  }
+
+  renderTree() {
+    this.effects = [];
+    this.storeCells = new Set();
+    const tree = this.renderNode({ type: this.component, props: this.props }, 'root');
+    this.syncStoreSubscriptions();
+    return tree;
+  }
+
+  runEffects() {
+    for (const { cell, fn } of this.effects.splice(0)) {
+      if (typeof cell.cleanup === 'function') {
+        try { cell.cleanup(); } catch { /* ignore */ }
+      }
+      const cleanup = fn();
+      cell.cleanup = typeof cleanup === 'function' ? cleanup : null;
+    }
+  }
+
+  render() {
+    for (let pass = 0; pass < 40; pass += 1) {
+      this.dirty = false;
+      this.tree = this.renderTree();
+      this.runEffects();
+      if (!this.dirty) break;
+    }
+    return this;
+  }
+
+  nodes() {
+    const out = [];
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      out.push(node);
+      walk(node.props?.children);
+    };
+    walk(this.tree);
+    return out;
+  }
+
+  static text(node) {
+    if (node == null || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((child) => Rendered.text(child)).join('');
+    return Rendered.text(node.props?.children);
+  }
+
+  text(node) { return Rendered.text(node); }
+
+  byTestId(id) { return this.nodes().filter((node) => node.props?.['data-testid'] === id); }
+
+  click(node) {
+    assert.ok(node && typeof node.props?.onClick === 'function', 'node is clickable');
+    node.props.onClick({ target: node, preventDefault() {}, stopPropagation() {} });
+    this.render();
+  }
+}
+
+function within(root, predicate) {
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) { stack.push(...node); continue; }
+    if (predicate(node)) return node;
+    if (node.props?.children) stack.push(node.props.children);
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Fake DSH client services and fetch
+// ---------------------------------------------------------------------------
+
+function makeDocument() {
+  const listeners = new Map();
+  const key = (type, options) => `${type}:${options === true || options?.capture ? 'c' : 'b'}`;
+  return {
+    baseURI: 'http://127.0.0.1:8050/',
+    hidden: false,
+    addEventListener(type, fn, options) {
+      const k = key(type, options);
+      if (!listeners.has(k)) listeners.set(k, new Set());
+      listeners.get(k).add(fn);
+    },
+    removeEventListener(type, fn, options) {
+      listeners.get(key(type, options))?.delete(fn);
+    },
+    dispatch(type, event = {}, capture = true) {
+      for (const fn of [...(listeners.get(key(type, capture)) ?? [])]) fn(event);
+    },
+    listenerCount(type, capture = true) {
+      return listeners.get(key(type, capture))?.size ?? 0;
+    },
+    querySelector: () => null,
+    createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+    head: { append() {} },
+  };
+}
+
+function makeWindow() {
+  const listeners = new Map();
+  return {
+    __ModuleLoader__: { load(value) { this.entry = value; } },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatch(type) { for (const fn of [...(listeners.get(type) ?? [])]) fn(); },
+  };
+}
+
+function makeCatalog(initial = {}) {
+  let snapshot = {
+    ids: Object.keys(initial),
+    byId: Object.fromEntries(Object.entries(initial).map(([id, row]) => [id, { id, running: false, blank: false, updatedAt: 1, ...row }])),
+    phase: 'ready',
+    projectionsBySession: {},
+  };
+  const listeners = new Set();
+  const publish = () => { for (const fn of [...listeners]) fn(); };
+  const list = {
+    getSnapshot: () => snapshot,
+    subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    listenerCount: () => listeners.size,
+    set(id, patch) {
+      const next = { ...snapshot.byId, [id]: { ...(snapshot.byId[id] ?? { id, running: false, blank: false, updatedAt: 1 }), ...patch } };
+      snapshot = { ...snapshot, ids: Object.keys(next), byId: next };
+      publish();
+    },
+    remove(id) {
+      const next = { ...snapshot.byId };
+      delete next[id];
+      snapshot = { ...snapshot, ids: Object.keys(next), byId: next };
+      publish();
+    },
+  };
+  return { list, set: (id, patch) => list.set(id, patch), remove: (id) => list.remove(id) };
+}
+
+function makeSessionStatus(initial = {}) {
+  const normalize = (value) => ({
+    running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false, ...value,
+  });
+  let snapshot = new Map(Object.entries(initial).map(([id, value]) => [id, normalize(value)]));
+  const listeners = new Set();
+  const publish = () => { for (const fn of [...listeners]) fn(); };
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+    listenerCount: () => listeners.size,
+    set(sessionId, patch) {
+      const next = new Map(snapshot);
+      next.set(sessionId, normalize({ ...(next.get(sessionId) ?? {}), ...patch }));
+      snapshot = next;
+      publish();
+    },
+  };
+}
+
+function makeCurrentSession(initialId = null) {
+  let id = initialId;
+  const listeners = new Set();
+  const source = {
+    getSnapshot: () => ({
+      key: id ?? undefined,
+      props: id ? { sessionId: id } : {},
+      hooks: {},
+      keyedHooks: {},
+    }),
+    subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+  };
+  return {
+    adapter: { current: source },
+    current: source,
+    set(nextId) {
+      id = nextId;
+      for (const fn of [...listeners]) fn();
+    },
+  };
+}
+
+const respond = (data) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ ok: true, data }),
+});
+
+function fakeFetch(world) {
+  return async (url, init = {}) => {
+    await tick();
+    const parsed = new URL(String(url), 'http://127.0.0.1:8050/');
+    const path = parsed.pathname.replace(/^\/goal-graph\/api/, '');
+    const method = String(init.method ?? 'GET').toUpperCase();
+    world.calls.push({ path, method });
+    if (path === '/sidebar-today') {
+      if (world.snapshotError) {
+        return { ok: false, status: 500, json: async () => ({ ok: false, message: 'boom' }) };
+      }
+      return respond(world.snapshot);
+    }
+    return respond(null);
+  };
+}
+
+/**
+ * Load client.js with fake services and capture the footer slot registration.
+ * @param {{snapshot: any, calls?: any[]}} world - mutable fetch fixture.
+ * @param {{status?: any, catalog?: any, current?: any, layout?: any, openSession?: Function}} [options] - services.
+ */
+async function loadPlugin(world, options = {}) {
+  world.calls = world.calls ?? [];
+  const win = makeWindow();
+  const doc = makeDocument();
+  globalThis.window = win;
+  globalThis.document = doc;
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  globalThis.fetch = fakeFetch(world);
+  new Function('window', 'document', 'globalThis', clientSource)(globalThis.window, globalThis.document, globalThis);
+  const entry = win.__ModuleLoader__.entry;
+  assert.ok(entry, 'client.js registers itself');
+  const module = entry.factory((name) => {
+    assert.equal(name, 'react');
+    return React;
+  });
+  const registered = [];
+  const slots = {
+    register(meta, value) {
+      registered.push({ meta, value });
+      return () => {};
+    },
+    inject(name, fn) {
+      const returned = fn();
+      if (name === 'main' && returned?.next) returned.next();
+    },
+  };
+  const opened = [];
+  const layout = options.layout ?? { toggleSidebar() { layout.toggled += 1; }, toggled: 0 };
+  const uiWorkspace = {
+    openSession(sessionId) { opened.push(sessionId); },
+    ...(options.openSession ? { openSession: options.openSession } : {}),
+  };
+  const scope = {};
+  module.apply({
+    slots,
+    get: (name) => {
+      if (name === 'uiWorkspace') return uiWorkspace;
+      if (name === 'layout') return layout;
+      return null;
+    },
+    effect: (fn) => { const out = fn(); return typeof out === 'function' ? out : () => {}; },
+    inject: (deps, fn) => {
+      const ctx = {};
+      if (Array.isArray(deps) && deps.includes('sessions')) ctx.sessions = options.catalog;
+      if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) {
+        ctx.uiSession = {
+          ...(options.status ? { sessionStatus: options.status } : {}),
+          ...(options.current ? { adapter: options.current.adapter } : {}),
+        };
+      }
+      return fn(ctx);
+    },
+  });
+  const footer = registered.find((entry) => entry.meta?.name === 'sidebar.footer.action');
+  assert.ok(footer, 'the card registers in the official sidebar.footer.action slot');
+  return {
+    module,
+    model: module.__ggTodayCardModel,
+    footer,
+    registered,
+    opened,
+    layout,
+    window: win,
+    document: doc,
+    scope,
+  };
+}
+
+async function mountCard(env, props = { wide: true }) {
+  const card = new Rendered(env.footer.value, props);
+  await settle(card, 8);
+  return card;
+}
+
+const settle = async (page, turns = 10) => {
+  for (let turn = 0; turn < turns; turn += 1) {
+    await tick();
+    page.render();
+  }
+  return page;
+};
+
+const sleep = (ms) => new Promise((resolve) => rawSetTimeout(resolve, ms));
+
+// ---------------------------------------------------------------------------
+// Client model (pure)
+// ---------------------------------------------------------------------------
+
+function loadModelOnly() {
+  const win = makeWindow();
+  globalThis.window = win;
+  globalThis.document = makeDocument();
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  globalThis.fetch = async () => respond(null);
+  new Function('window', 'document', 'globalThis', clientSource)(globalThis.window, globalThis.document, globalThis);
+  const module = win.__ModuleLoader__.entry.factory(() => React);
+  return module.__ggTodayCardModel;
+}
+
+const model = loadModelOnly();
+
+test('session primary state: 待确认 > 进行中 > 失败 > 未读 > 空闲, only visible pending kinds', () => {
+  for (const kind of ['approval', 'plan-review', 'question']) {
+    assert.equal(model.sidebarPrimaryState({
+      pendingInteraction: { kind }, running: true, completionUnread: true, completionFailed: true,
+    }), 'pending', `${kind} is 待确认`);
+  }
+  assert.equal(model.sidebarPrimaryState({ pendingInteraction: { kind: 'other' }, running: true }), 'running');
+  assert.equal(model.sidebarPrimaryState({ pendingInteraction: 'approval' }), 'pending', 'a string kind also counts');
+  assert.equal(model.sidebarPrimaryState({ running: true, completionUnread: true, completionFailed: true }), 'running');
+  assert.equal(model.sidebarPrimaryState({ completionUnread: true, completionFailed: true }), 'failed');
+  assert.equal(model.sidebarPrimaryState({ completionUnread: true, completionFailed: false }), 'unread');
+  assert.equal(model.sidebarPrimaryState({ completionUnread: false, completionFailed: true }), 'idle', 'a read failure is not 失败');
+  assert.equal(model.sidebarPrimaryState({ completionUnread: false }), 'idle');
+  assert.equal(model.sidebarPrimaryState(undefined), 'idle');
+  assert.equal(model.sidebarPrimaryState(null), 'idle');
+  // Declared waiting/failed/receipt in the plugin snapshot never enter this table:
+  // the function reads only the DSH status row.
+  assert.equal(model.sidebarPrimaryState({ state: 'waiting', receipt: { id: 'r1' } }), 'idle');
+});
+
+test('task aggregate: priority, counts, failed tint and tooltip composition', () => {
+  const pendingMix = model.taskAggregateState([
+    { status: 'pending' }, { status: 'pending' }, { status: 'running' }, { status: 'idle' },
+  ]);
+  assert.equal(pendingMix.status, 'pending');
+  assert.equal(pendingMix.count, 2);
+  assert.equal(pendingMix.failed, false);
+  assert.equal(pendingMix.tooltip, '待确认 2 · 进行中 1 · 空闲 1');
+  assert.deepEqual(pendingMix.counts, { pending: 2, running: 1, failed: 0, unread: 0, idle: 1 });
+
+  const unreadMix = model.taskAggregateState([
+    { status: 'unread' }, { status: 'failed' }, { status: 'idle' },
+  ]);
+  assert.equal(unreadMix.status, 'unread', 'failed unread is part of the 未读 outer state');
+  assert.equal(unreadMix.count, 2, 'the badge counts unread + failed sessions');
+  assert.equal(unreadMix.failed, true, 'marks the red tint');
+  assert.equal(unreadMix.tooltip, '失败 1 · 未读 1 · 空闲 1');
+
+  const failedOnly = model.taskAggregateState([{ status: 'failed' }]);
+  assert.equal(failedOnly.status, 'unread');
+  assert.equal(failedOnly.count, 1);
+  assert.equal(failedOnly.failed, true);
+
+  const allRunning = model.taskAggregateState([{ status: 'running' }, { status: 'running' }]);
+  assert.equal(allRunning.status, 'running');
+  assert.equal(allRunning.count, null, '进行中 carries no count');
+  assert.equal(allRunning.tooltip, '进行中 2');
+
+  const allIdle = model.taskAggregateState([{ status: 'idle' }, { status: 'idle' }]);
+  assert.equal(allIdle.status, 'advance');
+  assert.equal(allIdle.count, null);
+
+  const partial = model.taskAggregateState([{ status: 'running' }, { status: 'idle' }]);
+  assert.equal(partial.status, 'advance', 'partly running is not "the whole task is moving"');
+  assert.equal(partial.tooltip, '进行中 1 · 空闲 1');
+
+  const none = model.taskAggregateState([]);
+  assert.equal(none.status, 'advance');
+  assert.equal(none.count, null);
+  assert.equal(none.total, 0);
+  assert.equal(none.tooltip, '暂无会话');
+});
+
+test('card model: today order, session executors only, catalog titles vs pinned manual labels', () => {
+  const built = model.buildTodayCardModel({
+    data: {
+      tasks: [
+        {
+          taskId: 't1', title: '任务一',
+          executors: [
+            { id: 'e1', kind: 'session', sessionId: 's1', label: '旧短名', labelSource: 'title' },
+            { id: 'e2', kind: 'session', sessionId: 's2', label: '手写名', labelSource: 'manual' },
+            { id: 'e3', kind: 'human', sessionId: null, label: '小王' },
+            { id: 'e4', kind: 'session', sessionId: '', label: '无会话' },
+            { id: 'e5', kind: 'session', sessionId: 'ghost', label: '幽灵旧标签', labelSource: 'title' },
+          ],
+        },
+        { taskId: 't2', title: '任务二无会话', executors: [] },
+      ],
+    },
+    catalog: {
+      phase: 'ready',
+      ids: ['s1', 's2'],
+      byId: {
+        s1: { id: 's1', title: '完整会话标题', running: true },
+        s2: { id: 's2', title: '目录里的新标题', running: false },
+      },
+    },
+    statusBySession: new Map([
+      ['s1', { running: true }],
+      ['s2', { pendingInteraction: { kind: 'plan-review' }, running: true }],
+    ]),
+  });
+  assert.deepEqual(built.tasks.map((task) => task.taskId), ['t1', 't2'], 'today order kept');
+  assert.equal(built.count, 2);
+  assert.deepEqual(built.tasks[0].sessions.map((row) => row.sessionId), ['s1', 's2', 'ghost'],
+    'only kind:session executors with a session id; no human / empty id');
+  assert.equal(built.tasks[0].sessions[0].title, '完整会话标题', 'auto label follows the DSH catalog title');
+  assert.equal(built.tasks[0].sessions[0].status, 'running');
+  assert.equal(built.tasks[0].sessions[1].title, '手写名', 'manual label stays pinned');
+  assert.equal(built.tasks[0].sessions[1].status, 'pending');
+  assert.equal(built.tasks[0].sessions[2].title, '幽灵旧标签', 'an unknown session keeps its stored label');
+  assert.equal(built.tasks[0].sessions[2].status, 'idle');
+  assert.equal(built.tasks[0].aggregate.status, 'pending');
+  assert.equal(built.tasks[0].aggregate.count, 1);
+  assert.equal(built.tasks[1].aggregate.status, 'advance');
+  assert.equal(built.tasks[1].aggregate.tooltip, '暂无会话');
+  assert.deepEqual(built.counts, { pending: 1, unread: 0, running: 0, advance: 1 });
+});
+
+// ---------------------------------------------------------------------------
+// Component: collapsed/expanded, badges, popover, realtime, rail
+// ---------------------------------------------------------------------------
+
+const LONG_TITLE = '把 DSA 插件都本地维护一版，使用 superagent Agent 来维护，并且验证非常非常长的任务标题在两行之后被省略掉';
+
+function fixture() {
+  return {
+    snapshotError: false,
+    calls: [],
+    snapshot: {
+      date: '2027-01-01',
+      tasks: [
+        {
+          taskId: 't1', title: LONG_TITLE,
+          executors: [
+            { id: 'e1', kind: 'session', sessionId: 's1', label: '旧短名', labelSource: 'title' },
+            { id: 'e2', kind: 'session', sessionId: 's2', label: '手写名', labelSource: 'manual' },
+          ],
+        },
+        {
+          taskId: 't2', title: '未读任务',
+          executors: [
+            { id: 'e3', kind: 'session', sessionId: 's3', label: '未读会话', labelSource: 'title' },
+            { id: 'e4', kind: 'session', sessionId: 's4', label: '空闲会话', labelSource: 'title' },
+          ],
+        },
+        { taskId: 't3', title: '无会话任务', executors: [] },
+      ],
+    },
+  };
+}
+
+function fixtureServices({ currentId = 's1' } = {}) {
+  const catalog = makeCatalog({
+    s1: { title: '侧栏交互方案' },
+    s2: { title: '问题提交' },
+    s3: { title: '未读结果会话' },
+    s4: { title: '空闲会话标题' },
+  });
+  const status = makeSessionStatus({
+    s1: { running: true },
+    s2: { pendingInteraction: { kind: 'approval' }, running: true },
+    s3: { completionUnread: true, completionFailed: false },
+    s4: { completionUnread: false },
+  });
+  const current = makeCurrentSession(currentId);
+  return { catalog, status, current };
+}
+
+const cardCalls = (world) => world.calls.filter((call) => call.path === '/sidebar-today').length;
+const taskRows = (page) => page.byTestId('gg-ft-task');
+const badgeOf = (page, row) => within(row, (node) => node.props?.['data-testid'] === 'gg-ft-badge');
+
+test('footer slot registration, default collapsed, expand/collapse and task-row content', async () => {
+  recordedIntervals.length = 0;
+  const world = fixture();
+  const status = makeSessionStatus({
+    s1: { running: true },
+    s2: { pendingInteraction: { kind: 'approval' }, running: true },
+    s3: { completionUnread: true, completionFailed: false },
+    s4: { completionUnread: false },
+  });
+  const env = await loadPlugin(world, {
+    status,
+    catalog: makeCatalog({
+      s1: { title: '侧栏交互方案' },
+      s2: { title: '问题提交' },
+      s3: { title: '未读结果会话' },
+      s4: { title: '空闲会话标题' },
+    }),
+    current: makeCurrentSession('s1'),
+  });
+  assert.equal(env.footer.meta.id, 'goal-graph-today');
+  assert.equal(env.footer.meta.order, 20);
+  assert.equal(env.registered.some((entry) => entry.meta?.name === 'sidebar.panellist'), true);
+
+  const page = await mountCard(env, { wide: true });
+  assert.equal(cardCalls(world), 1, 'one snapshot read on mount');
+  assert.equal(recordedIntervals.length, 0, 'the card starts no timer of its own');
+
+  const head = page.byTestId('gg-ft-head')[0];
+  assert.ok(head, 'collapsed header exists');
+  assert.equal(head.props['aria-expanded'], 'false');
+  assert.equal(page.text(head), '今日3 个任务', 'collapsed shows 今日 + N 个任务 + chevron (icon has no text)');
+  assert.equal(page.byTestId('gg-ft-list').length, 0, 'list is not rendered while collapsed');
+  assert.equal(page.byTestId('gg-ft-task').length, 0);
+
+  page.click(head);
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true');
+  const list = page.byTestId('gg-ft-list')[0];
+  assert.ok(list, 'expanded list is rendered');
+  const rows = taskRows(page);
+  assert.deepEqual(rows.map((row) => row.props['data-task-id']), ['t1', 't2', 't3'], 'today order kept');
+  assert.equal(rows.length, 3, 'all today tasks, including the session-less one');
+  assert.equal(page.text(list).includes('侧栏交互方案'), false, 'task rows never show session names');
+  assert.equal(page.text(list).includes('推到'), false, 'no pushed sentence');
+  assert.equal(page.text(list).includes('todo'), false, 'no task own status');
+  assert.equal(page.text(list).includes('筛选'), false, 'no filter tabs');
+
+  // Long title: full text in title attrs, row title element for 2-line clamp CSS.
+  const longTitle = within(rows[0], (node) => String(node.props?.className ?? '').includes('gg-ft-task-title'));
+  assert.ok(longTitle);
+  assert.equal(longTitle.props.title, LONG_TITLE);
+  assert.equal(rows[0].props.title, LONG_TITLE);
+
+  // Badges: 待确认 1 / 未读 1 / 待推进 (no count), tooltips show composition.
+  const b1 = badgeOf(page, rows[0]);
+  assert.equal(b1.props['data-status'], 'pending');
+  assert.equal(b1.props['data-count'], '1');
+  assert.equal(page.text(b1), '待确认 1');
+  assert.equal(b1.props.title, '待确认 1 · 进行中 1');
+  const b2 = badgeOf(page, rows[1]);
+  assert.equal(b2.props['data-status'], 'unread');
+  assert.equal(b2.props['data-count'], '1');
+  assert.equal(page.text(b2), '未读 1');
+  assert.equal(b2.props.title, '未读 1 · 空闲 1');
+  const b3 = badgeOf(page, rows[2]);
+  assert.equal(b3.props['data-status'], 'advance');
+  assert.equal(b3.props['data-count'], undefined, '待推进 carries no count');
+  assert.equal(page.text(b3), '待推进');
+  assert.equal(b3.props.title, '暂无会话');
+
+  // Remaining aggregate cases (all running, partial running, failed unread) drive the badge too.
+  status.set('s2', { running: true, pendingInteraction: undefined });
+  status.set('s3', { completionUnread: false, completionFailed: false });
+  status.set('s4', { running: true });
+  page.render();
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-status'], 'running', 'both sessions running');
+  assert.equal(page.text(badgeOf(page, taskRows(page)[0])), '进行中', '进行中 carries no count');
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-count'], undefined);
+  assert.equal(badgeOf(page, taskRows(page)[1]).props['data-status'], 'advance', 'unread cleared → all idle → 待推进');
+
+  status.set('s1', { running: false });
+  page.render();
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-status'], 'advance', 'part running / part idle is 待推进');
+  assert.equal(badgeOf(page, taskRows(page)[0]).props.title, '进行中 1 · 空闲 1');
+
+  status.set('s3', { completionUnread: true, completionFailed: true });
+  status.set('s4', { running: false });
+  page.render();
+  const failedBadge = badgeOf(page, taskRows(page)[1]);
+  assert.equal(failedBadge.props['data-status'], 'unread');
+  assert.equal(failedBadge.props['data-count'], '1');
+  assert.equal(failedBadge.props.className.includes('failed'), true, 'unread failure gets the red tint class');
+  assert.equal(failedBadge.props.title, '失败 1 · 空闲 1');
+
+  // Collapse hides the list again.
+  page.click(page.byTestId('gg-ft-head')[0]);
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'false');
+  assert.equal(page.byTestId('gg-ft-list').length, 0);
+});
+
+test('popover: one level above the card, header/sessions/empty state, switch, close paths and session open', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const env = await loadPlugin(world, { status, catalog, current });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+
+  // Click task t1: dialog opens above the card, header + 2 session rows.
+  page.click(taskRows(page)[0]);
+  let pop = page.byTestId('gg-ft-pop');
+  assert.equal(pop.length, 1, 'exactly one popover');
+  assert.equal(pop[0].props.role, 'dialog');
+  assert.equal(pop[0].props['data-task-id'], 't1');
+  assert.equal(taskRows(page)[0].props['aria-expanded'], 'true');
+  assert.equal(taskRows(page)[0].props['aria-controls'], pop[0].props.id);
+  assert.match(page.text(pop[0]), /任务会话 · 2 个会话/);
+  const popTitle = within(pop[0], (node) => node.props?.className === 'gg-ft-pop-title');
+  assert.equal(page.text(popTitle), LONG_TITLE);
+  assert.equal(popTitle.props.title, LONG_TITLE);
+  assert.ok(within(pop[0], (node) => node.props?.['data-testid'] === 'gg-ft-pop-close'), 'close button present');
+
+  let sessionRows = page.byTestId('gg-ft-session');
+  assert.deepEqual(sessionRows.map((row) => row.props['data-session-id']), ['s1', 's2']);
+  assert.deepEqual(sessionRows.map((row) => row.props['data-status']), ['running', 'pending']);
+  assert.equal(page.text(sessionRows[0]).includes('侧栏交互方案'), true);
+  assert.equal(page.text(sessionRows[0]).includes('进行中'), true);
+  assert.equal(page.text(sessionRows[1]).includes('手写名'), true, 'manual label is shown for the second session');
+  assert.equal(page.text(sessionRows[1]).includes('问题提交'), false);
+  assert.equal(page.text(sessionRows[1]).includes('待确认'), true);
+  assert.equal(page.byTestId('gg-ft-current').length, 1, 'only the current session carries 当前');
+  assert.equal(page.text(page.byTestId('gg-ft-current')[0]), '当前');
+  assert.equal(within(sessionRows[0], (node) => node.props?.['data-testid'] === 'gg-ft-current') !== null, true);
+  // No second-level popover exists inside the popover.
+  assert.equal(within({ props: { children: pop[0].props.children } }, (node) => node.props?.['data-testid'] === 'gg-ft-pop'), null);
+
+  // Click another task: same single popover switches content.
+  page.click(taskRows(page)[1]);
+  pop = page.byTestId('gg-ft-pop');
+  assert.equal(pop.length, 1, 'switching keeps a single popover');
+  assert.equal(pop[0].props['data-task-id'], 't2');
+  assert.match(page.text(pop[0]), /任务会话 · 2 个会话/);
+  assert.equal(taskRows(page)[0].props['aria-expanded'], 'false');
+  assert.equal(taskRows(page)[1].props['aria-expanded'], 'true');
+
+  // Session-less task: empty state, and its task-row badge says 待推进.
+  page.click(taskRows(page)[2]);
+  pop = page.byTestId('gg-ft-pop');
+  assert.equal(pop[0].props['data-task-id'], 't3');
+  assert.match(page.text(pop[0]), /任务会话 · 0 个会话/);
+  assert.equal(page.text(page.byTestId('gg-ft-pop-empty')[0]), '这个任务暂时没有关联会话');
+  assert.equal(page.byTestId('gg-ft-session').length, 0);
+  assert.equal(badgeOf(page, taskRows(page)[2]).props['data-status'], 'advance');
+
+  // Clicking the same task row again closes the popover (card stays expanded).
+  page.click(taskRows(page)[2]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 0);
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true');
+
+  // Close button.
+  page.click(taskRows(page)[0]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 1);
+  page.click(page.byTestId('gg-ft-pop-close')[0]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 0);
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true');
+
+  // Escape closes the popover first, then collapses the card on the second press.
+  page.click(taskRows(page)[0]);
+  assert.equal(env.document.listenerCount('keydown'), 1, 'Escape listener installed while open');
+  env.document.dispatch('keydown', { key: 'Escape', target: { tagName: 'DIV' }, stopPropagation() {} });
+  page.render();
+  assert.equal(page.byTestId('gg-ft-pop').length, 0, 'first Escape closes the popover');
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true', 'card stays expanded');
+  env.document.dispatch('keydown', { key: 'Escape', target: { tagName: 'DIV' } });
+  page.render();
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'false', 'second Escape collapses the card');
+  assert.equal(page.byTestId('gg-ft-list').length, 0);
+
+  // Collapsing the card closes an open popover too.
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 1);
+  page.click(page.byTestId('gg-ft-head')[0]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 0, 'collapse closes the popover');
+
+  // Click outside closes the popover.
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  assert.equal(env.document.listenerCount('pointerdown'), 1, 'outside pointerdown listener installed');
+  env.document.dispatch('pointerdown', { target: {} });
+  page.render();
+  assert.equal(page.byTestId('gg-ft-pop').length, 0, 'outside click closes the popover');
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true');
+
+  // Clicking a session row closes the popover and opens that DSH session through uiWorkspace.openSession.
+  page.click(taskRows(page)[0]);
+  const row = page.byTestId('gg-ft-session')[0];
+  page.click(row);
+  assert.deepEqual(env.opened, ['s1'], 'the existing openSession path opens the session');
+  assert.equal(page.byTestId('gg-ft-pop').length, 0, 'session click closes the popover');
+  assert.equal(page.byTestId('gg-ft-head')[0].props['aria-expanded'], 'true');
+
+  // 当前 marker follows the current main-view session.
+  page.click(taskRows(page)[0]);
+  current.set('s2');
+  page.render();
+  const rowsAfter = page.byTestId('gg-ft-session');
+  assert.equal(within(rowsAfter[0], (node) => node.props?.['data-testid'] === 'gg-ft-current') !== null, false);
+  assert.equal(within(rowsAfter[1], (node) => node.props?.['data-testid'] === 'gg-ft-current') !== null, true);
+
+  // Moving current session marker uses the same adapter subscription, no host read.
+  assert.equal(cardCalls(world), 1, 'no extra snapshot read for popover interactions');
+});
+
+test('live status and catalog subscriptions repaint task badges and popover rows without a host read', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const env = await loadPlugin(world, { status, catalog, current });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  const initialCalls = cardCalls(world);
+  assert.equal(initialCalls, 1);
+
+  // running starts → badge/session row switch to 进行中 instantly through the subscription.
+  status.set('s1', { running: true });
+  assert.equal(page.dirty, true, 'status subscription marked the card dirty');
+  page.render();
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-status'], 'pending', 'pending still outranks running');
+  assert.equal(page.byTestId('gg-ft-session')[0].props['data-status'], 'running');
+
+  // pendingInteraction appears → outer badge 待确认 with count, session row 待确认.
+  status.set('s2', { pendingInteraction: { kind: 'question' }, running: false });
+  page.render();
+  status.set('s1', { pendingInteraction: { kind: 'plan-review' } });
+  page.render();
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-status'], 'pending');
+  assert.equal(badgeOf(page, taskRows(page)[0]).props['data-count'], '2');
+  assert.equal(page.text(badgeOf(page, taskRows(page)[0])), '待确认 2');
+  assert.equal(page.byTestId('gg-ft-session')[0].props['data-status'], 'pending');
+
+  // pendingInteraction disappears → running; completionUnread + completionFailed → 失败 / 未读.
+  status.set('s1', { pendingInteraction: undefined, running: false });
+  status.set('s2', { pendingInteraction: undefined, running: false });
+  status.set('s1', { completionUnread: true, completionFailed: true });
+  status.set('s2', { completionUnread: true, completionFailed: false });
+  page.render();
+  const badge = badgeOf(page, taskRows(page)[0]);
+  assert.equal(badge.props['data-status'], 'unread');
+  assert.equal(badge.props['data-count'], '2');
+  assert.equal(badge.props.className.includes('failed'), true);
+  const sess = page.byTestId('gg-ft-session');
+  assert.equal(sess[0].props['data-status'], 'failed');
+  assert.equal(page.text(sess[0]).includes('失败'), true, 'session row labels a failed unread as 失败');
+  assert.equal(sess[1].props['data-status'], 'unread');
+  assert.equal(page.text(sess[1]).includes('未读'), true);
+
+  // Catalog title rename repaints the popover row; manual label stays pinned.
+  catalog.set('s1', { title: '改名后的会话标题' });
+  catalog.set('s2', { title: '目录里改的手写名' });
+  page.render();
+  const renamed = page.byTestId('gg-ft-session');
+  assert.equal(page.text(renamed[0]).includes('改名后的会话标题'), true);
+  assert.equal(page.text(renamed[1]).includes('手写名'), true, 'manual label stays pinned');
+  assert.equal(page.text(renamed[1]).includes('目录里改的手写名'), false);
+
+  assert.equal(cardCalls(world), initialCalls, 'no host snapshot read for live status/catalog changes');
+  assert.equal(recordedIntervals.length, 0, 'no timer created for live updates');
+});
+
+test('snapshot refresh on focus/visibility and invalidateTodayCard, no hidden polling', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const env = await loadPlugin(world, { status, catalog, current });
+  const page = await mountCard(env, { wide: true });
+  assert.equal(cardCalls(world), 1);
+
+  // Main-line refresh invalidates the card snapshot.
+  world.snapshot = {
+    date: '2027-01-01',
+    tasks: [{ taskId: 't9', title: '新加入今天的任务', executors: [] }],
+  };
+  env.model.invalidateTodayCard();
+  await settle(page, 6);
+  assert.equal(cardCalls(world), 2, 'invalidateTodayCard re-reads once');
+  assert.equal(page.text(page.byTestId('gg-ft-head')[0]), '今日1 个任务');
+
+  // Window focus re-reads; full refresh by visibility catches up.
+  world.snapshot = {
+    date: '2027-01-01',
+    tasks: [
+      { taskId: 't9', title: '新加入今天的任务', executors: [] },
+      { taskId: 't10', title: '聚焦后出现', executors: [] },
+    ],
+  };
+  env.window.dispatch('focus');
+  await settle(page, 6);
+  assert.equal(cardCalls(world), 3);
+  assert.equal(page.text(page.byTestId('gg-ft-head')[0]), '今日2 个任务');
+
+  // Hidden page ignores visibility changes; becoming visible refreshes.
+  env.document.hidden = true;
+  env.document.dispatch('visibilitychange', {}, false);
+  await settle(page, 4);
+  assert.equal(cardCalls(world), 3, 'a hidden page does not read');
+  env.document.hidden = false;
+  env.document.dispatch('visibilitychange', {}, false);
+  await settle(page, 6);
+  assert.equal(cardCalls(world), 4, 'becoming visible catches up');
+
+  // A removed task closes its popover once the snapshot refreshes.
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  assert.equal(page.byTestId('gg-ft-pop').length, 1);
+  world.snapshot = {
+    date: '2027-01-01',
+    tasks: [{ taskId: 't10', title: '聚焦后出现', executors: [] }],
+  };
+  env.model.invalidateTodayCard();
+  await settle(page, 6);
+  assert.equal(page.byTestId('gg-ft-pop').length, 0, 'a task leaving today closes its popover');
+  assert.equal(taskRows(page).length, 1);
+});
+
+test('collapsed rail renders a compact chip without the card/popover and expands the sidebar', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const layout = { toggled: 0, toggleSidebar() { layout.toggled += 1; } };
+  const env = await loadPlugin(world, { status, catalog, current, layout });
+  const page = await mountCard(env, { wide: false });
+  assert.equal(page.byTestId('gg-ft-card').length, 0, 'no wide card in the rail');
+  assert.equal(page.byTestId('gg-ft-head').length, 0);
+  assert.equal(page.byTestId('gg-ft-list').length, 0);
+  assert.equal(page.byTestId('gg-ft-pop').length, 0);
+  const rail = page.byTestId('gg-ft-rail')[0];
+  assert.ok(rail, 'rail chip rendered');
+  const button = within(rail, (node) => node.type === 'button');
+  assert.ok(button);
+  assert.equal(button.props.title, '今日任务 · 3 个任务');
+  assert.equal(button.props['aria-label'], '今日任务 · 3 个任务');
+  const dot = within(rail, (node) => node.props?.className === 'gg-ft-rail-dot');
+  assert.equal(dot?.props['data-status'], 'pending', 'rail dot reflects the most urgent state');
+  page.click(button);
+  assert.equal(layout.toggled, 1, 'clicking the rail chip expands the sidebar');
+  assert.equal(cardCalls(world), 1);
+});

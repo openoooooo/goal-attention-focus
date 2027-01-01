@@ -304,7 +304,7 @@ async function loadPage() {
     inject: (_deps, fn) => fn({ uiWorkspace: null }),
   });
   assert.equal(typeof Page, 'function', 'the client registers one page component');
-  assert.deepEqual(registered, ['sidebar.panellist', 'sidebar.workspaces.session.menu.item'], 'the sidebar and session-menu rows are registered too');
+  assert.deepEqual(registered, ['sidebar.panellist', 'sidebar.workspaces.session.menu.item', 'sidebar.footer.action'], 'the sidebar, session-menu and footer-card slots are registered too');
   return Page;
 }
 
