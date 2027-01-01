@@ -36,10 +36,11 @@ export const TITLE_EMPTY_TTL_MS = 60_000;
 /**
  * How long a live display label's title is reused before a background refresh.
  *
- * The session bar polls every 3 s: waiting for a log-backed title fold on each
- * poll kept the host busy in slow reads forever (issue #36). A short TTL keeps
- * a rename landing within this window while one bounded background observation
- * is shared by every request that needs it.
+ * A short TTL keeps a rename landing while one bounded background observation
+ * is shared by every request that needs it (issue #36). Since issue #43 the
+ * browser derives mounted labels from the subscribed DSH client catalog and
+ * only uses the bounded `/sessions/titles` endpoint when the catalog has no
+ * title, so the 3 s session-bar poll no longer exists.
  */
 export const LIVE_TITLE_CACHE_TTL_MS = 15_000;
 
@@ -341,6 +342,11 @@ export class ExecutorService {
    * plugin writing anything. A read failure returns `null` so callers can fall
    * back to the persisted state instead of mistaking "unreadable" for "none
    * running" (docs/REQUIREMENT-v4.md §7).
+   *
+   * The browser request paths no longer call this per poll (issue #43): the
+   * session bar and executor labels derive live state from the subscribed DSH
+   * client session catalog + session-status table. The helper stays for the
+   * host-side decoration API/tests.
    * @returns {Promise<Map<string, any>|null>} sessionId → list row; `null` when unreadable.
    */
   async liveSessions() {
@@ -437,7 +443,7 @@ export class ExecutorService {
   /**
    * Record ids whose title observation failed or ran out of budget. A known
    * title is kept (a stale display beats snapping back), and the attempt time
-   * is refreshed so the next 3 s poll backs off until the TTL instead of
+   * is refreshed so the next request backs off until the TTL instead of
    * starting another slow read immediately.
    * @param {string[]} sessionIds - ids that could not be read.
    * @param {number} [at] - attempt time.
@@ -650,6 +656,10 @@ export class ExecutorService {
    * compatible `label` field carries the same display name so existing clients
    * follow a rename without knowing about the new field. Stored rows and old
    * events are untouched.
+   *
+   * Kept for host-side callers/tests; the browser board/task-detail routes
+   * return stored facts and the client decorates labels from the subscribed DSH
+   * catalog (issues #36 / #43), so page loads never await a session-list read.
    * @param {object[]} rows - executor rows.
    * @returns {Promise<object[]>} decorated copies.
    */

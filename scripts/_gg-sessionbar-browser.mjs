@@ -4,7 +4,10 @@
  * stays open.
  *
  * The bug: a session mounted while it was running stayed in 空闲 forever, and
- * nothing on the page refreshed the bar until 刷新 was pressed. This script
+ * nothing on the page refreshed the bar until 刷新 was pressed. Since issue #43
+ * the bar's live state comes from the subscribed DSH client session catalog +
+ * `uiSession:sessionStatus`; `/sessionbar` is plugin data only (receipts,
+ * mounts, stored fallback state) and is not polled every 3 s. This script
  * drives the real UI against a throwaway DSH instance:
  *
  *   1. starts a slow turn in a fresh session (the smoke model, GG_SMOKE_DELAY_MS);
@@ -12,8 +15,9 @@
  *   3. requires 在跑 within 5s (the old code says 空闲);
  *   4. waits for the turn to end and requires 空闲 again without any refresh;
  *   5. starts another turn from a second tab and requires 在跑 within 5s;
- *   6. hides the page and requires no polling, shows it and requires a read;
- *   7. makes `/sessionbar` slow and requires at most one request in flight.
+ *   6. hides the page and requires no polling, shows it and catches up;
+ *   7. makes `/sessionbar` slow and requires at most one request in flight;
+ *   8. asserts the bar read rate is minimized (not one every 3 s).
  * It also counts `/today`, `/graphs` and the board: a bar tick may not reload
  * them (issue #8's OOM came from full-page refreshes).
  *
@@ -147,11 +151,13 @@ async function main() {
     assert.equal(await page.locator('[data-testid="gg-session-scope-task"]').getAttribute('aria-pressed'), 'true', 'an opened task starts on 这个任务');
     assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 1, 'task scope lists only this task');
     const liveBar = (await api(page, `/sessionbar?graphId=${graph.id}`)).json?.data;
-    const mountedSession = liveBar.groups.running[0];
+    const mountedSession = Object.values(liveBar.groups).flat().find((row) => row.taskId === task.id);
     assert.equal(mountedSession?.state, 'idle', 'the mount still stores idle: the display came from live running');
+    assert.equal(mountedSession?.liveRunning, null, 'the host fallback carries no live running; the client derives it');
     await page.screenshot({ path: `${SHOTS}/after-running.png` });
 
-    // Let the attach-triggered full refresh settle; afterwards only the bar reads.
+    // Let the attach-triggered full refresh settle; afterwards only live
+    // subscriptions should move the bar (no 3 s host poll).
     await sleep(1500);
     const settled = { today: counts.today, graphs: counts.graphs, board: counts.board, sessionbar: counts.sessionbar };
 
@@ -166,11 +172,13 @@ async function main() {
     console.log('BAR>>>\n' + await barText(page));
     await page.screenshot({ path: `${SHOTS}/after-idle.png` });
 
-    // Polling must not turn into a page refresh: only the bar was read.
-    assert.equal(counts.today, settled.today, `no /today GET while polling (${counts.today - settled.today})`);
-    assert.equal(counts.graphs, settled.graphs, `no /graphs GET while polling (${counts.graphs - settled.graphs})`);
-    assert.equal(counts.board, settled.board, `no board GET while polling (${counts.board - settled.board})`);
-    assert.ok(counts.sessionbar > settled.sessionbar, `the bar was polled (${counts.sessionbar - settled.sessionbar})`);
+    // The turn transition needs no host poll: at most the 30 s plugin-data
+    // fallback may land during this window, and no full page refresh happens.
+    assert.equal(counts.today, settled.today, `no /today GET while waiting for turns (${counts.today - settled.today})`);
+    assert.equal(counts.graphs, settled.graphs, `no /graphs GET while waiting for turns (${counts.graphs - settled.graphs})`);
+    assert.equal(counts.board, settled.board, `no board GET while waiting for turns (${counts.board - settled.board})`);
+    assert.ok(counts.sessionbar - settled.sessionbar <= 1,
+      `no 3 s bar polling (${counts.sessionbar - settled.sessionbar} reads in the turn window)`);
 
     // 5. A turn started in another tab must move this bar within 5s (subscription).
     const other = await ctx.newPage();

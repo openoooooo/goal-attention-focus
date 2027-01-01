@@ -78,6 +78,20 @@ window.__ModuleLoader__.load({
     const TITLE_ATTEMPTS = 2;
     /** Picker row caches kept per page (one per task the dialog was opened for). */
     const PICKER_CACHE_LIMIT = 12;
+    /** How long a mounted session's fallback title (when the client catalog has
+     * none) is reused: the same bounded title reader/caps as the picker (#36). */
+    const MOUNTED_TITLE_TTL_MS = 5 * 60_000;
+    /** An empty/missing title is retried sooner, like the host's title cache. */
+    const MOUNTED_TITLE_EMPTY_TTL_MS = 60_000;
+    /** Longest label kept from a session title (mirrors host/executors.mjs). */
+    const LABEL_FROM_TITLE = 24;
+    /**
+     * Fallback refresh for plugin-owned bar data (receipts, declared states,
+     * mounts). DSH live status (running/unread/failed) is subscribed directly
+     * from the client catalog + status table, so this is not a status poll and
+     * never reads the Host session list (issue #43).
+     */
+    const BAR_PLUGIN_REFRESH_MS = 30_000;
 
     // ---------------------------------------------------------------------------
     // Small view helpers
@@ -168,6 +182,268 @@ window.__ModuleLoader__.load({
       } catch {
         return null;
       }
+    }
+
+    /** A stable empty snapshot while the optional DSH session catalog is absent. */
+    const EMPTY_SESSION_CATALOG = { ids: [], byId: {}, phase: 'pending', projectionsBySession: {} };
+    const sessionCatalogListeners = new Set();
+    let subscribedSessionCatalog = null;
+    let unsubscribeSessionCatalog = null;
+
+    /**
+     * Follow the optional DSH client session catalog's `list` subscription. Like
+     * the status service it may activate later or be replaced on plugin reload;
+     * listeners always mirror the live service (issue #43).
+     */
+    function syncSessionCatalogSubscription() {
+      const service = services.sessions?.list ?? null;
+      if (service === subscribedSessionCatalog) return;
+      const previous = unsubscribeSessionCatalog;
+      unsubscribeSessionCatalog = null;
+      subscribedSessionCatalog = service;
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* the old service is gone */ }
+      }
+      if (service && typeof service.subscribe === 'function') {
+        try {
+          unsubscribeSessionCatalog = service.subscribe(() => {
+            for (const listener of [...sessionCatalogListeners]) {
+              try { listener(); } catch { /* one listener must not stop the rest */ }
+            }
+          });
+        } catch {
+          unsubscribeSessionCatalog = null;
+        }
+      }
+    }
+
+    /** `useSyncExternalStore` subscribe over the DSH client session catalog. */
+    function subscribeSessionCatalog(listener) {
+      sessionCatalogListeners.add(listener);
+      syncSessionCatalogSubscription();
+      return () => {
+        sessionCatalogListeners.delete(listener);
+        if (sessionCatalogListeners.size === 0) {
+          const off = unsubscribeSessionCatalog;
+          unsubscribeSessionCatalog = null;
+          subscribedSessionCatalog = null;
+          if (typeof off === 'function') {
+            try { off(); } catch { /* already disposed */ }
+          }
+        }
+      };
+    }
+
+    /** `useSyncExternalStore` snapshot: DSH's client session catalog, or a stable empty one. */
+    function getSessionCatalogSnapshot() {
+      const list = services.sessions?.list;
+      if (!list || typeof list.getSnapshot !== 'function') return EMPTY_SESSION_CATALOG;
+      try {
+        return list.getSnapshot() ?? EMPTY_SESSION_CATALOG;
+      } catch {
+        return EMPTY_SESSION_CATALOG;
+      }
+    }
+
+    /** Notify mounted views that the optional session catalog appeared/changed. */
+    function sessionCatalogServiceChanged() {
+      syncSessionCatalogSubscription();
+      for (const listener of [...sessionCatalogListeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /** Whether a client catalog snapshot carries authoritative membership. */
+    function sessionCatalogReady(catalog) {
+      if (!catalog || catalog === EMPTY_SESSION_CATALOG) return false;
+      if (catalog.phase === 'ready') return true;
+      return Boolean(catalog.byId && Object.keys(catalog.byId).length > 0);
+    }
+
+    /**
+     * A mount label derived from a session title: first sentence, clipped.
+     * Mirrors the host's fold so client-derived labels match stored ones (#27/#36).
+     * @param {string} title - the session's own title.
+     * @returns {string} a short label, or '' when there is nothing usable.
+     */
+    function labelFromTitle(title) {
+      const cleaned = String(title ?? '').replace(/\s+/g, ' ').trim();
+      if (!cleaned) return '';
+      const head = cleaned.split(/[。！？.!?]/)[0].trim() || cleaned;
+      return head.length > LABEL_FROM_TITLE ? `${head.slice(0, LABEL_FROM_TITLE)}…` : head;
+    }
+
+    /**
+     * The real durable title carried by one DSH client session summary.
+     * `displayTitle` is deliberately not a fallback: DSH fills it with a
+     * workspace basename or the bare id when no title exists, and those are not
+     * titles (issue #36).
+     * @param {any} summary - one `sessions.list` summary row.
+     * @returns {string} the title, or '' when the summary carries none.
+     */
+    function titleFromCatalogSummary(summary) {
+      if (!summary || typeof summary !== 'object') return '';
+      const title = typeof summary.title === 'string' ? summary.title.trim() : '';
+      if (title) return title;
+      const projected = summary.projectionValues?.title;
+      const projectionTitle = typeof projected === 'string' ? projected.trim() : '';
+      if (projectionTitle) return projectionTitle;
+      return '';
+    }
+
+    /** Legacy rows (no labelSource) already recognised as title-derived. */
+    const inferredTitleLabels = new Set();
+
+    /**
+     * Whether an executor's label should follow the session's current title.
+     * The same rule the host used: `labelSource` is authoritative, and legacy
+     * rows only follow when unmistakably derived from their title (#27).
+     */
+    function followsTitle(executor, currentTitle) {
+      if (!executor || executor.kind !== 'session' || typeof executor.sessionId !== 'string' || executor.sessionId === '') return false;
+      if (executor.labelSource === 'manual') return false;
+      if (executor.labelSource === 'title') return true;
+      if (inferredTitleLabels.has(executor.id)) return true;
+      if (!executor.label || executor.label === executor.sessionId || executor.label === '未命名') {
+        inferredTitleLabels.add(executor.id);
+        return true;
+      }
+      const folded = labelFromTitle(currentTitle);
+      if (folded && executor.label === folded) {
+        inferredTitleLabels.add(executor.id);
+        return true;
+      }
+      return false;
+    }
+
+    /**
+     * Read one fallback title from the bounded client title cache.
+     * @param {Map<string, any>|null|undefined} titleCache - sessionId → `{title, at}`.
+     * @param {string} sessionId - session id.
+     * @returns {string} title, or ''.
+     */
+    function cachedTitleOf(titleCache, sessionId) {
+      if (!titleCache || typeof titleCache.get !== 'function') return '';
+      const entry = titleCache.get(sessionId);
+      if (typeof entry === 'string') return entry.trim();
+      return typeof entry?.title === 'string' ? entry.title.trim() : '';
+    }
+
+    /**
+     * The current display label of one executor/mount row, derived at read time
+     * from the subscribed DSH client session catalog (or the bounded title-cache
+     * fallback when the catalog carries no title). Manual labels never change;
+     * an orphaned session, unknown catalog and missing title keep the stored
+     * label (#27/#36/#43).
+     * @param {object} executor - stored executor/bar row.
+     * @param {object|null} catalog - DSH client session catalog snapshot.
+     * @param {Map<string, any>|null} titleCache - fallback title cache.
+     * @param {boolean} [readyOverride] - precomputed catalog readiness.
+     * @returns {string} the label to display.
+     */
+    function clientDisplayLabel(executor, catalog, titleCache, readyOverride) {
+      if (!executor || executor.kind === 'human') return executor?.label ?? '';
+      const sessionId = executor.sessionId;
+      if (typeof sessionId !== 'string' || sessionId === '') return executor.label ?? '';
+      if (executor.labelSource === 'manual') return executor.label ?? '';
+      const ready = typeof readyOverride === 'boolean'
+        ? readyOverride
+        : Boolean(catalog && sessionCatalogReady(catalog));
+      const summary = ready ? catalog?.byId?.[sessionId] : null;
+      if (ready && !summary) return executor.label ?? '';
+      let title = titleFromCatalogSummary(summary);
+      if (!title) title = cachedTitleOf(titleCache, sessionId);
+      if (!title) return executor.label ?? '';
+      if (!followsTitle(executor, title)) return executor.label ?? '';
+      const folded = labelFromTitle(title);
+      return folded || (executor.label ?? '');
+    }
+
+    /**
+     * Resolve the plugin-owned bar rows with the subscribed DSH live state:
+     * `groupOf` = receipt > declared waiting/failed > live running > idle.
+     * Running/existence comes from the DSH client session catalog (with the
+     * status table's running bit preferred, like dsh-better-workspace), falling
+     * back to the stored state when the catalog is not ready yet. Labels follow
+     * the catalog title at read time; manual labels stay pinned.
+     * @param {any} bar - `/sessionbar` response (plugin rows, host fallback groups).
+     * @param {object|null} catalog - DSH client session catalog snapshot.
+     * @param {Map<string, any>|null} statusBySession - DSH client status table.
+     * @param {Map<string, any>|null} titleCache - bounded fallback titles.
+     * @returns {any} a new bar with live groups/counts/labels.
+     */
+    function resolveSessionBar(bar, catalog, statusBySession, titleCache) {
+      if (!bar || typeof bar !== 'object' || !bar.groups) return bar;
+      const catalogObj = catalog && catalog !== EMPTY_SESSION_CATALOG ? catalog : null;
+      const ready = Boolean(catalogObj && sessionCatalogReady(catalogObj));
+      const groups = { waiting: [], running: [], idle: [] };
+      for (const hostGroup of BAR_HOST_GROUPS) {
+        for (const source of bar.groups[hostGroup] ?? []) {
+          if (!source || typeof source !== 'object') continue;
+          const row = { ...source };
+          const isSession = typeof row.sessionId === 'string' && row.sessionId !== '';
+          if (isSession) {
+            const summary = ready ? catalogObj.byId?.[row.sessionId] : undefined;
+            const status = sessionStatusOf(row.sessionId, statusBySession);
+            if (ready) {
+              row.liveExists = summary !== undefined;
+              if (summary !== undefined) {
+                row.liveRunning = status && status.running !== undefined
+                  ? status.running === true
+                  : summary.running === true;
+              } else {
+                row.liveRunning = false;
+              }
+            } else if (typeof row.liveRunning === 'boolean') {
+              // A host response that already carried live state (older host /
+              // compatibility): keep it rather than trusting a status default.
+              if (typeof row.liveExists !== 'boolean') row.liveExists = true;
+            } else if (status && status.running !== undefined) {
+              row.liveExists = true;
+              row.liveRunning = status.running === true;
+            } else {
+              row.liveRunning = null;
+            }
+            const label = clientDisplayLabel(row, catalogObj, titleCache, ready);
+            if (label) {
+              row.label = label;
+              row.displayLabel = label;
+            }
+          }
+          let group;
+          if (row.receipt) group = 'waiting';
+          else if (row.state === 'waiting' || row.state === 'failed') group = 'waiting';
+          else if (row.liveRunning === true) group = 'running';
+          else if (row.liveRunning == null && row.state === 'running') group = 'running';
+          else group = 'idle';
+          groups[group].push(row);
+        }
+      }
+      for (const group of BAR_HOST_GROUPS) {
+        groups[group].sort((left, right) => (
+          (right.lastActiveAt ?? right.createdAt ?? 0) - (left.lastActiveAt ?? left.createdAt ?? 0)
+        ));
+      }
+      const counts = Object.fromEntries(BAR_HOST_GROUPS.map((group) => [group, groups[group].length]));
+      return { ...bar, groups, counts };
+    }
+
+    /**
+     * Copies of timeline events whose executor name reflects the latest label.
+     * The stored `text` remains the history; `displayText` is the read-time
+     * view derived from the client catalog labels (issue #36 / #43).
+     * @param {any[]} events - timeline events.
+     * @param {Map<string, string>} labelsById - executor id → current display name.
+     * @returns {any[]} decorated copies.
+     */
+    function decorateClientEvents(events, labelsById) {
+      if (!Array.isArray(events)) return events;
+      return events.map((event) => {
+        if (!event || event.kind !== 'attach' || !event.refId) return event;
+        const label = labelsById?.get?.(event.refId);
+        if (!label) return event;
+        return { ...event, displayText: `添加「${label}」` };
+      });
     }
 
     /**
@@ -2762,6 +3038,14 @@ window.__ModuleLoader__.load({
         getSessionStatusSnapshot,
         getSessionStatusSnapshot,
       );
+      // DSH's client session catalog (the native sidebar's live rows): the
+      // primary source for live running/existence and current titles. Subscribed
+      // once, every catalog change repaints the bar/rows without a host read.
+      const sessionCatalog = React.useSyncExternalStore(
+        subscribeSessionCatalog,
+        getSessionCatalogSnapshot,
+        getSessionCatalogSnapshot,
+      );
       const [graphs, setGraphs] = React.useState([]);
       const [graphId, setGraphId] = React.useState(null);
       const [tasks, setTasks] = React.useState([]);
@@ -2787,6 +3071,12 @@ window.__ModuleLoader__.load({
        */
       const [planDay, setPlanDay] = React.useState(null);
       const [bar, setBar] = React.useState(null);
+      /** Fallback titles for mounted sessions whose catalog summary has none:
+       * sessionId → `{ title, at }`, filled by the bounded `/sessions/titles`
+       * endpoint (issue #36; never awaited on the render path). */
+      const mountedTitleCache = React.useRef(new Map());
+      const mountedTitleLoading = React.useRef(new Set());
+      const [mountedTitleVersion, setMountedTitleVersion] = React.useState(0);
       const [inbox, setInbox] = React.useState([]);
       const [sessions, setSessions] = React.useState([]);
       /** Workspace records for the picker's filter (id / title / path). */
@@ -2864,32 +3154,88 @@ window.__ModuleLoader__.load({
       ].filter(Boolean);
       const inventory = [...new Map(heldTasks.map((task) => [task.id, task])).values()];
       const selectedTask = inventory.find((task) => task.id === selected) ?? null;
-      const barRows = (bar?.groups ? Object.values(bar.groups).flat() : []);
-      const execGroups = React.useMemo(() => execGroupsOf(bar), [bar]); // executor id → bar group
+      const catalogByIdView = sessionCatalog && sessionCatalog !== EMPTY_SESSION_CATALOG
+        ? (sessionCatalog.byId ?? null)
+        : null;
       /**
-       * Executors with the session bar's latest derived names. The bar is polled
-       * every few seconds while the board is not, so a session renamed in DSH
-       * updates the bar, today chip, drawer and dependency chain together without
-       * reloading the graph (or rewriting the stored executor row).
+       * The plugin bar merged with DSH's live client state: groups follow
+       * groupOf (receipt > declared waiting/failed > live running > idle), titles
+       * follow the subscribed session catalog, and unread stays derived from the
+       * status table in the views. No host read is needed for a live change.
+       */
+      const liveBar = React.useMemo(
+        () => resolveSessionBar(bar, sessionCatalog, sessionStatus, mountedTitleCache.current),
+        [bar, sessionCatalog, sessionStatus, mountedTitleVersion],
+      );
+      const barRows = (liveBar?.groups ? Object.values(liveBar.groups).flat() : []);
+      const execGroups = React.useMemo(() => execGroupsOf(liveBar), [liveBar]); // executor id → bar group
+      /**
+       * Executors with the current catalog-derived names. A session renamed in
+       * DSH repaints the bar, today chip, drawer and dependency chain together
+       * without reloading the graph (or rewriting the stored executor row).
        */
       const displayExecutors = React.useMemo(() => {
         if (!executors.length) return executors;
-        const liveLabels = new Map();
-        for (const group of ['waiting', 'running', 'idle']) {
-          for (const row of bar?.groups?.[group] ?? []) {
-            if (!row?.sessionId || !row.id) continue;
-            const name = row.displayLabel || row.label;
-            if (name) liveLabels.set(row.id, name);
-          }
-        }
-        if (!liveLabels.size) return executors;
         return executors.map((executor) => {
-          if (executor.kind === 'human' || !executor.sessionId) return executor;
-          const live = liveLabels.get(executor.id);
+          if (executor?.kind === 'human' || !executor?.sessionId) return executor;
+          const live = clientDisplayLabel(executor, sessionCatalog, mountedTitleCache.current);
           if (!live || live === executor.label) return executor;
           return { ...executor, label: live, displayLabel: live };
         });
-      }, [executors, bar]);
+      }, [executors, sessionCatalog, mountedTitleVersion]);
+      const labelsById = React.useMemo(
+        () => new Map(displayExecutors.map((row) => [row.id, row.displayLabel ?? row.label])),
+        [displayExecutors],
+      );
+      /**
+       * Fill missing mounted-session titles through the same bounded title
+       * reader/cache the picker uses (issue #36). Triggered only when the DSH
+       * client catalog carries no title for an auto-labelled mount; the result is
+       * cached per id (5 min for a title, 60 s for a miss) so a render or the
+       * slow plugin-data refresh never starts an unbounded read.
+       */
+      React.useEffect(() => {
+        if (sessionCatalog === EMPTY_SESSION_CATALOG || typeof fetch !== 'function') return;
+        const ready = sessionCatalogReady(sessionCatalog);
+        const now = Date.now();
+        const wanted = [];
+        const seen = new Set();
+        const consider = (row) => {
+          if (!row || row.kind === 'human') return;
+          if (typeof row.sessionId !== 'string' || row.sessionId === '') return;
+          if (row.labelSource === 'manual' || seen.has(row.sessionId)) return;
+          seen.add(row.sessionId);
+          const summary = ready ? catalogByIdView?.[row.sessionId] : null;
+          if (ready && !summary) return;
+          if (titleFromCatalogSummary(summary)) return;
+          const cached = mountedTitleCache.current.get(row.sessionId);
+          const ttl = cached?.title ? MOUNTED_TITLE_TTL_MS : MOUNTED_TITLE_EMPTY_TTL_MS;
+          if (cached && now - cached.at < ttl) return;
+          if (mountedTitleLoading.current.has(row.sessionId)) return;
+          wanted.push(row.sessionId);
+        };
+        for (const row of executors) consider(row);
+        for (const row of barRows) consider(row);
+        if (wanted.length === 0) return;
+        const chunk = wanted.slice(0, TITLE_CHUNK);
+        for (const sessionId of chunk) mountedTitleLoading.current.add(sessionId);
+        void (async () => {
+          let data = null;
+          try {
+            data = await getWithin(`/sessions/titles?ids=${chunk.map(encodeURIComponent).join(',')}`, TITLE_WAIT_MS);
+          } catch {
+            /* bounded background fill; keep the stored label */
+          }
+          const at = Date.now();
+          const titles = data && typeof data.titles === 'object' && data.titles !== null ? data.titles : {};
+          for (const sessionId of chunk) {
+            mountedTitleLoading.current.delete(sessionId);
+            const title = typeof titles[sessionId] === 'string' ? titles[sessionId].trim() : '';
+            mountedTitleCache.current.set(sessionId, { title, at });
+          }
+          setMountedTitleVersion((value) => value + 1);
+        })();
+      }, [executors, barRows, sessionCatalog, mountedTitleVersion]);
       const candidates = candidatesOf(inventory, links, { rows: todayRows, yesterday: yesterdayIds });
       const openGraphTasks = tasks.filter((task) => task.status !== 'done' && task.status !== 'dropped');
       /** Task the session picker list was loaded for (null: none yet). */
@@ -3434,63 +3780,26 @@ window.__ModuleLoader__.load({
       }, [refresh]);
 
       /**
-       * Keep the session bar live (issue #10).
+       * Keep plugin-owned bar data fresh without polling for live status (#10 / #43).
        *
-       * Two sources, one read: big/unchanged state never gets re-pulled. The DSH
-       * client session list is the same source the native sidebar reads, and its
-       * `running` changes refresh the bar at once; a bounded poll covers what the
-       * subscription cannot (a receipt written by a tool, another tab, a session
-       * the list no longer carries). Both only call `loadBar`, never `refresh`.
-       *
-       * Polling stops while `document.hidden`; a visible page reads at most one
-       * request at a time (`loadBar` is single-flight).
+       * DSH live state (running / unread / failed) arrives through the subscribed
+       * client catalog + `uiSession:sessionStatus` table above: those updates
+       * repaint immediately and never ask this host for a session list read.
+       * Only plugin-owned data (a tool-written receipt, a declared waiting/failed,
+       * another tab's mount change) has no client change feed, so one slow
+       * fallback read remains; visibility changes catch up at once. Polling stops
+       * while `document.hidden`, and `loadBar` is single-flight.
        */
       React.useEffect(() => {
         // The page runs in a browser; a markup harness without the Page
         // Visibility API has no hidden state to respect and nothing to poll for.
         if (typeof document.addEventListener !== 'function' || typeof document.hidden !== 'boolean') return undefined;
-        let unsubscribe = null;
-        /**
-         * Mounted session ids plus their live running bit. Any other session-list
-         * change (title, metadata) must not trigger a bar read.
-         * @param {any} sessions - the DSH client `sessions` service.
-         * @returns {string} comparable signature.
-         */
-        const signature = (sessions) => {
-          const list = sessions?.list?.getSnapshot?.();
-          if (!list?.byId) return '';
-          const ids = Array.isArray(list.ids) ? list.ids : null;
-          return (stateRef.current.barRows ?? []).map((row) => {
-            if (!row.sessionId) return '-';
-            const present = ids ? ids.includes(row.sessionId) : Boolean(list.byId[row.sessionId]);
-            const summary = present ? list.byId[row.sessionId] : null;
-            // A rename changes the row's title: reload the bar for the new name,
-            // while unrelated metadata still does not trigger a read.
-            const title = summary?.title || summary?.displayTitle || '';
-            return `${row.sessionId}:${present ? (summary?.running === true ? 1 : 0) : 'x'}:${title}`;
-          }).join('|');
-        };
-        let lastSignature = '';
-        const ensureSubscription = () => {
-          if (unsubscribe) return;
-          const sessions = services.sessions;
-          if (!sessions?.list?.subscribe) return;
-          lastSignature = signature(sessions);
-          unsubscribe = sessions.list.subscribe(() => {
-            const next = signature(sessions);
-            if (next === lastSignature) return;
-            lastSignature = next;
-            if (!document.hidden) void loadBar();
-          });
-        };
         const tick = () => {
           if (document.hidden) return;
-          ensureSubscription();
           void loadBar();
         };
-        // The service may activate after this page mounts; the next tick picks it up.
         tick();
-        const timer = setInterval(tick, 3000);
+        const timer = setInterval(tick, BAR_PLUGIN_REFRESH_MS);
         const onVisible = () => {
           // A tab that comes back into view catches up immediately, then resumes.
           if (!document.hidden) tick();
@@ -3499,7 +3808,6 @@ window.__ModuleLoader__.load({
         return () => {
           clearInterval(timer);
           document.removeEventListener('visibilitychange', onVisible);
-          if (unsubscribe) { unsubscribe(); unsubscribe = null; }
         };
       }, [loadBar]);
 
@@ -4317,7 +4625,7 @@ return h('div', { className: 'gg-page' },
             // 会话栏 stays on 今日 whether or not the drawer is open: that is the
             // page where order and sessions are read together (HANDOFF §3.2).
             view === 'today' ? h(SessionBarPanel, {
-              bar, sessionStatus,
+              bar: liveBar, sessionStatus,
               focusTask: selectedTask,
               scope: sessionScope,
               onScope: (next) => setScopePick({ taskId: selected, scope: next }),
@@ -4328,8 +4636,8 @@ return h('div', { className: 'gg-page' },
             }) : null,
             selectedTask ? h(TaskDrawer, {
               graph, tasks: inventory, task: selectedTask, links, executors: displayExecutors, execGroups, sessionStatus,
-              events: detail.events ?? (events[selectedTask.id] ?? []),
-              receiptEvents: detail.events ?? (events[selectedTask.id] ?? []),
+              events: decorateClientEvents(detail.events ?? (events[selectedTask.id] ?? []), labelsById),
+              receiptEvents: decorateClientEvents(detail.events ?? (events[selectedTask.id] ?? []), labelsById),
               onClose: () => setSelected(null),
               onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
               onAddExecutor: (task) => openAddExecutor(task, { mode: 'existing' }),
@@ -4527,12 +4835,17 @@ return h('div', { className: 'gg-page' },
             services.layout = null;
           };
         }, 'goal-graph: client services');
-        // The native sidebar's session catalog is the same live state source:
-        // its `running` subscription refreshes the bar without polling. Optional:
-        // a profile without the sessions service falls back to the bounded poll.
+        // The native sidebar's session catalog is the live state source the page
+        // subscribes to (issue #43): running/existence and current titles repaint
+        // immediately without a host read. Optional, so a profile without the
+        // sessions service keeps the stored/plugin fallback.
         ctx.inject(['sessions'], (sessionCtx) => {
           services.sessions = sessionCtx.sessions;
-          return () => { services.sessions = null; };
+          sessionCatalogServiceChanged();
+          return () => {
+            services.sessions = null;
+            sessionCatalogServiceChanged();
+          };
         });
         // DSH's own completion read/unread table: optional, so a profile without
         // the status package (or an older Web bundle) keeps the old three states.

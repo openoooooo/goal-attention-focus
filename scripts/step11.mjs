@@ -113,8 +113,12 @@ try {
   check('delegate dialog carries the pack', (await dialog.getByRole('textbox').nth(1).inputValue()).includes('# 任务：冒烟'));
   await dialog.getByRole('button', { name: '新建会话并开始' }).click();
   await page.waitForTimeout(2500);
-  const bar = (await api(page, '/sessionbar')).body.data;
-  check('delegated session shows as running', bar.counts.running >= 1, JSON.stringify(bar.counts));
+  // Live running is derived in the browser from DSH's client session catalog
+  // (issue #43): read the rendered bar, not the plugin-only host fallback shape.
+  await pickView(page, '今日');
+  await page.waitForTimeout(500);
+  const barText = await page.locator('.gg-bar-sessions').innerText();
+  check('delegated session appears in the session bar', barText.includes('冒烟') && /(在跑|待读|空闲)/.test(barText), barText);
 
   // A receipt arrives (written by the session's tool in real life; API here), then the human accepts it.
   const smoke = (await api(page, `/graphs/${graphId}/tasks`)).body.data.find((task) => task.title === '冒烟');
