@@ -1,0 +1,59 @@
+/**
+ * 「今日任务」侧栏快照：今日列表（当天 slots 按今日顺序）的每个任务标题与
+ * 挂在它上面的会话执行者。
+ *
+ * 只返回插件自有数据（focus / executors），不新增表、不写状态；不读取
+ * DSH 会话列表、标题或状态，也不做 decorateExecutors / liveSessions。会话
+ * 标题、running / pendingInteraction / completionUnread / completionFailed
+ * 全部由浏览器从 DSH 客户端会话目录 + `uiSession:sessionStatus` 读取
+ * （issue #46）。
+ */
+export class SidebarToday {
+  /**
+   * @param {import('./executors.mjs').ExecutorService} executors - mounts.
+   * @param {import('./focus.mjs').FocusService} focus - today's list.
+   */
+  constructor(executors, focus) {
+    this.executors = executors;
+    this.focus = focus;
+  }
+
+  /**
+   * One read of today's sidebar snapshot.
+   * @returns {Promise<{date: string|null, tasks: object[]}>} snapshot.
+   */
+  async snapshot() {
+    // Same projection as GET /today: the carry sweep runs before today's list
+    // so a fresh sitting sees yesterday's leftovers once per day.
+    await this.focus.scan();
+    const rows = await this.focus.list();
+    const tasks = [];
+    for (const row of rows) {
+      const task = row?.task;
+      if (!task || typeof task.id !== 'string' || task.id === '') continue;
+      const executors = [];
+      for (const executor of this.executors.ofTask(task.id)) {
+        // Only session executors with a session id are associated sessions:
+        // humans are names on the task, never sidebar sessions.
+        if (!executor || executor.kind !== 'session') continue;
+        if (typeof executor.sessionId !== 'string' || executor.sessionId === '') continue;
+        executors.push({
+          id: executor.id,
+          kind: 'session',
+          sessionId: executor.sessionId,
+          label: typeof executor.label === 'string' ? executor.label : '',
+          labelSource: executor.labelSource ?? null,
+        });
+      }
+      tasks.push({
+        taskId: task.id,
+        title: typeof task.title === 'string' ? task.title : '',
+        executors,
+      });
+    }
+    return {
+      date: typeof this.focus.dayOf === 'function' ? this.focus.dayOf() : null,
+      tasks,
+    };
+  }
+}
