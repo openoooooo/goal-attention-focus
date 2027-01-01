@@ -2,11 +2,15 @@
  * 「今日任务」侧栏快照：今日列表（当天 slots 按今日顺序）的每个任务标题与
  * 挂在它上面的会话执行者。
  *
- * 只返回插件自有数据（focus / executors），不新增表、不写状态；不读取
+ * 只返回插件自有数据（focus / executors），不新增表、不写会话状态；不读取
  * DSH 会话列表、标题或状态，也不做 decorateExecutors / liveSessions。会话
- * 标题、running / pendingInteraction / completionUnread / completionFailed
- * 全部由浏览器从 DSH 客户端会话目录 + `uiSession:sessionStatus` 读取
- * （issue #46）。
+ * 标题与四态（待确认 / 进行中 / 未读 / 空闲，失败是未读的红色变体）全部
+ * 由浏览器从 DSH 客户端会话目录 + `uiSession:sessionStatus` 读取
+ * （issue #46 / #48）。
+ *
+ * 每日结转：和 `GET /today` 一样，当天首次读取时会调用 `focus.scan()` 做
+ * carry 扫描（写插件自己的 slots / lastSeen），保留这个行为；它只碰插件
+ * 自己的数据，不读取 DSH 会话数据。
  */
 export class SidebarToday {
   /**

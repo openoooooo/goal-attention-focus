@@ -241,8 +241,9 @@ test('board, task detail and sessionbar never read the session list or fold titl
     const sessionbar = await timed(`/sessionbar?graphId=${graph.id}`);
     assert.equal(sessionbar.status, 200);
     assert.ok(sessionbar.ms < 500, `sessionbar answered in ${sessionbar.ms} ms`);
-    const barRows = Object.values(sessionbar.json.data.groups).flat();
+    const barRows = [...sessionbar.json.data.rows, ...sessionbar.json.data.receipts];
     assert.equal(barRows.length, 21);
+    assert.equal(sessionbar.json.data.groups, undefined, 'the host no longer groups sessions');
     assert.equal(barRows.find((row) => row.id === manual.id).label, '手动名');
     assert.equal(barRows.every((row) => row.liveRunning === null), true, 'live running is client-derived');
     assert.deepEqual(reads, { sessions: 0, live: 0, titles: 0, activeTitles: 0 },

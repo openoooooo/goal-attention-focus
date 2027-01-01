@@ -215,7 +215,7 @@ async function main() {
     const slowBar = await timedFetch(page, `/sessionbar?graphId=${graph.id}`);
     assert.equal(slowBar.status, 200);
     assert.ok(slowBar.ms < 500, `sessionbar must answer < 500 ms (took ${slowBar.ms} ms)`);
-    const slowBarRows = Object.values(slowBar.json.data.groups).flat();
+    const slowBarRows = [...(slowBar.json.data.rows ?? []), ...(slowBar.json.data.receipts ?? [])];
     assert.equal(slowBarRows.length, 21);
     assert.equal(slowBarRows.find((row) => row.id === manualMount.id).label, '人工写好的名字');
     log(`PASS hot endpoints while title read sleeps 2.5s: board ${slowBoard.ms}ms, detail ${slowDetail.ms}ms, sessionbar ${slowBar.ms}ms`);
@@ -331,7 +331,7 @@ async function main() {
     const statsBeforeReads = readStats();
     const labelOf = async () => {
       const bar = (await api(page, `/sessionbar?graphId=${graph.id}`)).json.data;
-      return Object.fromEntries(Object.values(bar.groups).flat().map((row) => [row.id, row]));
+      return Object.fromEntries([...(bar.rows ?? []), ...(bar.receipts ?? [])].map((row) => [row.id, row]));
     };
     const pluginRows = await labelOf();
     assert.equal(pluginRows[manualMount.id].label, '人工写好的名字');

@@ -208,7 +208,8 @@ try {
   await page.waitForTimeout(1200);
   const barText = await page.locator('.gg-bar-sessions').innerText().catch(() => '');
   const barButtons = await page.evaluate(() => [...document.querySelectorAll('.gg-bar-sessions button')].map((node) => node.textContent));
-  check(barText.includes('有回执'), '5a the receipt shows in the session bar', barText.slice(0, 60));
+  check(/回执 · 1/.test(barText) && barText.includes('待判断回执'),
+    '5a the receipt-only task shows in the session bar 回执 area', barText.slice(0, 80));
   check(barButtons.some((text) => text.includes('看结果')), '5b session-bar actions are real buttons', JSON.stringify(barButtons));
   await page.evaluate(() => {
     const button = [...document.querySelectorAll('.gg-bar-sessions button')].find((node) => node.textContent?.includes('看结果'));
@@ -383,7 +384,7 @@ try {
   check(pickerRows.length > 0, '12c sessions are listed', String(pickerRows.length));
   const pickerBody = pickerRows.map((text) => text.replace(/\s+/g, ' ').trim());
   check(!pickerBody.some((text) => text.includes('未命名会话')), '12d no 未命名会话 rows', JSON.stringify(pickerBody.slice(0, 2)));
-  check(pickerBody.every((text) => /(在跑|空闲)/.test(text) && /(不在工作区|工作区|gg-workspace)/.test(text) && /(刚刚|分钟前|小时前|昨天|天前)/.test(text)),
+  check(pickerBody.every((text) => /(进行中|空闲)/.test(text) && /(不在工作区|工作区|gg-workspace)/.test(text) && /(刚刚|分钟前|小时前|昨天|天前)/.test(text)),
     '12e rows show state, workspace and relative time', JSON.stringify(pickerBody.slice(0, 2)));
   // The search box is the new hard requirement: a substring narrows the list.
   await page.getByTestId('gg-session-search').fill('联调');

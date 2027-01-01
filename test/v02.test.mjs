@@ -95,15 +95,19 @@ test('receipt makes a task 待判断; accept keeps status; close sets done', asy
   await assert.rejects(receipts.judge(a.id, { action: 'accept' }), { code: 'no-receipt' });
 });
 
-test('judging acts on receipts only; an executor with a receipt is never listed as running', async () => {
+test('judging acts on receipts only; a receipt never changes the mounted row or makes a second one', async () => {
   const { service, receipts, executors, bar } = make();
   const { a } = await twoTasks(service);
   await executors.attach(a.id, { sessionId: 's1', state: 'running' });
-  assert.equal((await bar.list()).counts.running, 1);
+  let listed = await bar.list();
+  assert.equal(listed.rows.length, 1);
+  assert.equal(listed.rows[0].state, 'running');
   await receipts.record(a.id, { text: '结论：等我决定' });
-  const grouped = await bar.list();
-  assert.equal(grouped.counts.running, 0);
-  assert.equal(grouped.counts.waiting, 1);
+  listed = await bar.list();
+  assert.equal(listed.rows.length, 1, 'the receipt is attached to the mounted row');
+  assert.equal(listed.rows[0].receipt.text, '结论：等我决定');
+  assert.equal(listed.rows[0].state, 'running', 'a receipt never rewrites the stored declaration');
+  assert.deepEqual(listed.receipts, [], 'no receipt-only duplicate while a mount exists');
 });
 
 test('park marks the branch and leaves statuses alone', async () => {
@@ -192,6 +196,9 @@ test('agent tools move only their own mount and cannot close a task', async () =
   assert.equal(receipts.pending(a.id), true);
   const stateSet = await tools.task_state_set.execute({ state: 'waiting' }, { sessionId: 'session-9' });
   assert.equal(stateSet.state, 'waiting');
+  assert.match(tools.task_state_set.description, /进行中/);
+  assert.match(tools.task_state_set.description, /不决定会话主状态/);
+  assert.doesNotMatch(tools.task_state_set.description, /在跑/);
   const today = await tools.focus_today_get.execute({}, { sessionId: 'session-9' });
   assert.equal(today.length, 1);
   const noted = await tools.task_note.execute({ text: '顺手记一句' }, { sessionId: 'session-9' });
@@ -214,13 +221,15 @@ test('inbox tasks carry no graph until settled', async () => {
 });
 test('a receipt with nothing mounted is still reachable from the session bar', async () => {
   // HANDOFF §3.2: 有回执 → 看结果 must work even when the receipt came from the
-  // human, a tool, or a session that has since been detached.
+  // human, a tool, or a session that has since been detached. It lives in the
+  // separate 回执 list, never in a primary-state group.
   const { service, receipts, bar } = make();
   const { a } = await twoTasks(service);
   await receipts.record(a.id, { text: '结论：一个人补的回执' });
   const listed = await bar.list({ graphId: service.requireTask(a.id).graphId });
-  const row = listed.groups.waiting.find((item) => item.taskId === a.id);
-  assert.ok(row, 'the task with the receipt is in 等你');
+  assert.deepEqual(listed.rows, []);
+  const row = listed.receipts.find((item) => item.taskId === a.id);
+  assert.ok(row, 'the task with the receipt is in the 回执 list');
   assert.equal(row.receipt.text, '结论：一个人补的回执');
   assert.equal(row.sessionId, null);
 });
@@ -265,12 +274,12 @@ test('a human stays out of the session bar; a receipt on that task still shows',
   const { a } = await twoTasks(service);
   await executors.attach(a.id, { kind: 'human', label: '张三', note: '负责联调' });
   const empty = await bar.list({ graphId: service.requireTask(a.id).graphId });
-  assert.deepEqual(empty.counts, { waiting: 0, running: 0, idle: 0 });
-  assert.deepEqual(Object.values(empty.groups).flat(), []);
+  assert.deepEqual(empty.rows, []);
+  assert.deepEqual(empty.receipts, []);
   await receipts.record(a.id, { text: '结论：人写的回执' });
   const listed = await bar.list({ graphId: service.requireTask(a.id).graphId });
-  assert.equal(listed.counts.waiting, 1);
-  const row = listed.groups.waiting.find((item) => item.taskId === a.id);
-  assert.ok(row, 'the receipt row is still reachable from 等你');
+  assert.deepEqual(listed.rows, []);
+  const row = listed.receipts.find((item) => item.taskId === a.id);
+  assert.ok(row, 'the receipt row is still reachable from 回执');
   assert.equal(row.sessionId, null);
 });

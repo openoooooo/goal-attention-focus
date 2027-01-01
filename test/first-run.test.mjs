@@ -207,7 +207,7 @@ function fakeFetch(url, init = {}) {
   if (path === '/inbox') return Promise.resolve(respond([]));
   if (path === '/sessions') return Promise.resolve(respond({ sessions: [], workspaces: [] }));
   if (/^\/graphs\/[^/]+\/board$/.test(path)) return Promise.resolve(respond({ graph: world.graphs[0] ?? null, tasks: [], links: [], executors: [], events: {} }));
-  if (path.startsWith('/sessionbar')) return Promise.resolve(respond({ waiting: [], running: [], idle: [] }));
+  if (path.startsWith('/sessionbar')) return Promise.resolve(respond({ rows: [], receipts: [] }));
   return Promise.resolve(respond(null));
 }
 

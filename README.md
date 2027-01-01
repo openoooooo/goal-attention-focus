@@ -21,7 +21,8 @@ dsh-goal-graph/
 │   ├── service.mjs       图/任务/依赖/事件的全部规则（不碰 HTTP）
 │   ├── focus.mjs         执行层：执行日（slots）/ 队列（queue_rows）/ 今日 / carry（遗留 next 只读）
 │   ├── receipts.mjs      回执与人的四个判断
-│   ├── sessionbar.mjs    会话栏分组（等你 / 在跑 / 空闲）
+│   ├── sessionbar.mjs    会话栏插件自有数据（挂载行 + 无挂载回执行；不读 DSH 状态，不分组四态）
+│   ├── sidebar-today.mjs 今日任务侧栏快照（只返回插件自有数据；每日结转同 `/today`，不读 DSH 会话）
 │   ├── delegate.mjs      上下文包 + 建会话 + 投递 + 挂载
 │   ├── park.mjs          分支暂停 / 恢复
 │   ├── tools.mjs         agent 的五个工具（默认不注册）
@@ -46,7 +47,7 @@ dsh-goal-graph/
 | Host | `export const inject = ['storageDomain']`；`ctx.storageDomain.open()` 打开三个 domain；`ctx.inject(['webServer'])` 注册路由；`ctx.inject(['sessionController'])` / `['workspaceRegistry']` 拿会话与工作区（可选能力，缺失时只降级，不阻挡插件启动） |
 | 浏览器 | `window.__ModuleLoader__.load({ id: '@local/goal-attention-focus', factory })`，返回 `{ inject: ['slots', 'uiWorkspace'], apply }` |
 | 侧栏 | `sidebar.panellist` 注册一条，id = 主面板 key = `goal-graph` |
-| 侧栏底部 | `sidebar.footer.action` 注册可折叠「今日任务」卡片（任务级聚合状态 + 向上弹出一级关联会话）；只读 `/sidebar-today` 快照，状态/标题复用客户端会话目录与 `uiSession:sessionStatus` |
+| 侧栏底部 | `sidebar.footer.action` 注册可折叠「今日任务」卡片（任务级聚合状态 + 向上弹出一级关联会话）；`/sidebar-today` 只返回插件自有数据、不读 DSH 会话，但和主线 `GET /today` 一样在当天首次读取时触发每日结转（写插件自己的 slots / lastSeen），这是保留行为；会话标题与四态（待确认 / 进行中 / 未读 / 空闲）复用客户端会话目录与 `uiSession:sessionStatus` |
 | 整页 | `main` keyed slot，key = `goal-graph`；四个视图：今日 / 结构树 / 依赖 / 收集箱。**今日**是工作台：中间有序列表 + 候选，右侧常驻会话栏，任务抽屉以浮层叠在右边（不切视图） |
 | UI 结构（2026-12-13 改版） | 顶栏＝品牌 + 视图 tab（计数徽标）+ 图切换器（下拉，含建图）+ `＋ 新建任务`；今日行动作 `交给 Agent / 记一笔 / ↑ 上移 / ↓ 下移 / 移出当天` 常驻；快捷键 `n` / `1–4` / `/` / `Esc`。细节见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §10 |
 | 会话菜单 | `sidebar.workspaces.session.menu.item` 注册「加入任务…」，一键预选会话并打开「添加执行者」弹窗（见 §5.2） |
@@ -122,7 +123,7 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 ## 6. 验证
 
 ```bash
-npm test          # 103 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
+npm test          # 158 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
 node scripts/step12-interaction.mjs   # 32 条交互（今日工作台、回执判断、暂停/完成、候选、收件箱）
 
 # 执行模型：自己起的一次性实例（独立 DSH_HOME + profile 副本 + 8050/8051 端口），跑完自动停并删 profile

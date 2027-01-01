@@ -110,11 +110,11 @@ export class DelegateService {
       sessionId: created.sessionId,
       label: input.label ?? `交给：${task.title}`.slice(0, 40),
       intent: input.intent ?? '',
-      // No `state: 'running'` here: the bar derives running from the subscribed
-      // DSH client session catalog on every render (issue #43), so this mount
-      // shows 在跑 only while the session really is, and falls back to 空闲 once
-      // it stops. Persisting running would outlive the turn and leave the bar
-      // stuck on 在跑.
+      // No `state: 'running'` here: the bar derives the primary state from the
+      // subscribed DSH client session catalog + status table on every render
+      // (issue #43 / #48), so this mount shows 进行中 only while the session
+      // really is, and falls back to 空闲 once it stops. Persisting running
+      // would outlive the turn and leave a stale declaration.
     });
     await this.service.appendEvent(taskId, 'delegate', {
       actor: 'human',
