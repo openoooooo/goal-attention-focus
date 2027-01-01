@@ -1,13 +1,15 @@
 // Client-side session state source (issue #43).
 //
-// The session bar/rows derive live running, unread/failed and current labels
-// from DSH's subscribed client session catalog + `uiSession:sessionStatus`
-// table. These tests expand the real client.js with a tiny React stand-in and
-// mutable fake services, proving:
-//   - grouping keeps the existing rule (receipt > waiting/failed > live running
-//     > idle, then unread only while idle) with manual labels pinned;
-//   - running / unread / failed / rename subscriptions repaint immediately and
-//     never trigger another `/sessionbar` host request;
+// The session bar/rows derive the four primary states (待确认 / 进行中 / 未读 /
+// 空闲, with failed as the red variant of 未读) and current labels from DSH's
+// subscribed client session catalog + `uiSession:sessionStatus` table. Receipts
+// and executor-declared waiting/failed never decide the state; receipt-only rows
+// stay in the separate 回执 area outside the four groups. These tests expand the
+// real client.js with a tiny React stand-in and mutable fake services, proving:
+//   - grouping follows the shared four-state priority (pending > running >
+//     failed > unread > idle) with manual labels pinned;
+//   - pending / running / unread / failed / rename subscriptions repaint
+//     immediately and never trigger another `/sessionbar` host request;
 //   - the fixed 3 s host poll is gone: only a minimized plugin-data fallback
 //     remains, and a hidden page stays quiet;
 //   - missing catalog titles still use the bounded `/sessions/titles` reader

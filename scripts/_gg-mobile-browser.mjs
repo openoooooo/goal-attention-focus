@@ -217,7 +217,7 @@ async function checkViewport(page, width, height, fixture) {
   await insideViewport(page, page.locator('.gg-bar-sessions'), `${width}: 会话 sheet`, { minWidth: width - 2 });
   if (fixture.hasSession) {
     const groupLabels = await page.locator('.gg-group h4').allInnerTexts();
-    assert.ok(groupLabels.some((text) => /等你|在跑|空闲/.test(text)), `${width}: 会话 groups are missing`);
+    assert.ok(groupLabels.some((text) => /(待确认|进行中|未读|空闲)/.test(text)), `${width}: 会话 groups are missing`);
     const row = page.locator('.gg-srow').first();
     await row.waitFor({ timeout: 5000 });
     await insideViewport(page, row, `${width}: 会话 row`, { minHeight: 44 });

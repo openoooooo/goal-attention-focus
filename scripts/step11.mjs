@@ -99,7 +99,7 @@ try {
   const today = (await api(page, '/today')).body.data;
   check('intent saved', today[0].intent === '把冒烟跑一遍', JSON.stringify(today[0].intent));
 
-  // 委托 from the drawer: creates a session, sends the pack, mounts it running.
+  // 交给 Agent from the tree drawer: creates a session, sends the pack, mounts it.
   await page.locator('.gg-day-row').nth(0).locator('.gg-day-main').click();
   await page.waitForTimeout(600);
   check('the row offers 移出当天', (await page.locator('[data-act="day-remove"]').count()) >= 1);
@@ -107,18 +107,20 @@ try {
   await page.waitForTimeout(700);
   await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
   await page.waitForTimeout(600);
-  await page.getByRole('button', { name: '委托' }).first().click();
+  await page.getByRole('button', { name: '＋ 添加执行者' }).first().click();
+  await page.waitForTimeout(600);
+  const dialog = page.getByRole('dialog', { name: '添加执行者' });
+  await dialog.getByTestId('gg-add-mode-new').click();
   await page.waitForTimeout(1200);
-  const dialog = page.getByRole('dialog', { name: '委托' });
   check('delegate dialog carries the pack', (await dialog.getByRole('textbox').nth(1).inputValue()).includes('# 任务：冒烟'));
-  await dialog.getByRole('button', { name: '新建会话并开始' }).click();
+  await dialog.getByTestId('gg-executor-submit').click();
   await page.waitForTimeout(2500);
   // Live running is derived in the browser from DSH's client session catalog
   // (issue #43): read the rendered bar, not the plugin-only host fallback shape.
   await pickView(page, '今日');
   await page.waitForTimeout(500);
   const barText = await page.locator('.gg-bar-sessions').innerText();
-  check('delegated session appears in the session bar', barText.includes('冒烟') && /(在跑|待读|空闲)/.test(barText), barText);
+  check('delegated session appears in the session bar', barText.includes('冒烟') && /(待确认|进行中|未读|空闲)/.test(barText), barText);
 
   // A receipt arrives (written by the session's tool in real life; API here), then the human accepts it.
   const smoke = (await api(page, `/graphs/${graphId}/tasks`)).body.data.find((task) => task.title === '冒烟');
@@ -127,7 +129,10 @@ try {
   await pickGraph(page, g.name);
   await pickView(page, '今日');
   await page.waitForTimeout(1200);
-  check('session bar shows 等你', (await page.locator('.gg-bar-sessions').innerText()).includes('等你'));
+  const barReceiptText = await page.locator('.gg-bar-sessions').innerText();
+  check('session bar keeps the receipt marker in its true state',
+    barReceiptText.includes('有回执') && /(待确认|进行中|未读|空闲) · \d+/.test(barReceiptText) && !/等你|在跑|待读/.test(barReceiptText),
+    barReceiptText);
   check('receipt visible in bar', (await page.locator('.gg-bar-sessions').innerText()).includes('有回执'));
   await page.locator('.gg-bar-sessions .gg-srow').first().click();
   await page.waitForTimeout(900);
@@ -135,13 +140,16 @@ try {
   await page.waitForTimeout(600);
   await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
   await page.waitForTimeout(700);
-  check('drawer shows the receipt', (await page.locator('.gg-side').innerText()).includes('回执 · 等你判断'));
+  check('drawer shows the receipt', (await page.locator('.gg-side').innerText()).includes('回执 · 待判断'));
   await page.getByRole('button', { name: '接受', exact: true }).click();
   await page.waitForTimeout(1200);
   const after = (await api(page, `/tasks/${smoke.id}`)).body.data.task;
   check('accept leaves status unchanged', after.status !== 'done', after.status);
   const barAfter = (await api(page, '/sessionbar')).body.data;
-  check('judged receipt leaves the waiting group', barAfter.groups.waiting.every((row) => row.taskId !== smoke.id), JSON.stringify(barAfter.counts));
+  check('judged receipt leaves the bar receipt marker',
+    !(barAfter.rows ?? []).some((row) => row.taskId === smoke.id && row.receipt)
+      && !(barAfter.receipts ?? []).some((row) => row.taskId === smoke.id),
+    JSON.stringify({ rows: barAfter.rows?.length ?? 0, receipts: barAfter.receipts?.length ?? 0 }));
 
   // 记一笔 with text only; empty text refuses.
   const empty = await api(page, `/tasks/${smoke.id}/events`, 'POST', { kind: 'log', text: '  ' });
@@ -207,7 +215,8 @@ try {
 
   // Restart: today's order and the graph survive.
   const { execSync } = await import('node:child_process');
-  execSync('bash /home/zzz/dsh_plugin/goal-attention-focus/scripts/restart-verification.sh', { stdio: 'inherit' });
+  const restart = new URL('./restart-verification.sh', import.meta.url).pathname;
+  execSync(`bash "${restart}"`, { stdio: 'inherit' });
   const again = await open();
   try {
     await goto(again.page);

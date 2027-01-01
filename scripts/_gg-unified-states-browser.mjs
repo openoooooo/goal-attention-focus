@@ -50,6 +50,23 @@ async function write(page, path, method, body) {
   return result.json?.data;
 }
 
+/** Only this optional sibling route (dsh-usage probing an uninstalled plugin) may 404. */
+const ALLOWED_EXTERNAL_404_PATHS = new Set(['/api/dsh-chatgpt-subscription/hub/overview']);
+
+function assertPageClean(phase, failures, notFound) {
+  const unexpected404 = notFound.filter((url) => !ALLOWED_EXTERNAL_404_PATHS.has(new URL(url).pathname));
+  assert.deepEqual(unexpected404, [], `${phase}: unexpected 404 responses ${JSON.stringify(notFound)}`);
+  assert.equal(notFound.some((url) => new URL(url).pathname.startsWith('/goal-graph/')), false,
+    `${phase}: no /goal-graph 404`);
+  const pageErrors = failures.filter((item) => item.startsWith('PAGEERR'));
+  assert.deepEqual(pageErrors, [], `${phase}: no page errors ${JSON.stringify(pageErrors)}`);
+  const non404Console = failures.filter((item) => !item.startsWith('PAGEERR')
+    && !/^CONSOLE Failed to load resource: the server responded with a status of 404/.test(item));
+  assert.deepEqual(non404Console, [], `${phase}: no other console errors ${JSON.stringify(non404Console)}`);
+  const console404 = failures.filter((item) => /^CONSOLE Failed to load resource: the server responded with a status of 404/.test(item));
+  if (console404.length) assert.ok(notFound.length > 0, `${phase}: 404 console entry without a matching response`);
+}
+
 const setPending = (page, detail) => page.evaluate((detail) => {
   window.dispatchEvent(new CustomEvent('gg-fixture-pending', { detail }));
 }, detail);
@@ -57,6 +74,10 @@ const setPending = (page, detail) => page.evaluate((detail) => {
 async function main() {
   const { browser, page, failures } = await open({ width: 1600, height: 1000 });
   page.setDefaultTimeout(15000);
+  const notFound = [];
+  page.on('response', (response) => {
+    if (response.status() === 404) notFound.push(response.url());
+  });
   const stamp = Date.now() % 1_000_000;
   try {
     await goto(page);
@@ -67,7 +88,7 @@ async function main() {
     }
     const graph = await write(page, '/graphs', 'POST', { name: `统一四态 ${PHASE} ${stamp}` });
     const makeTask = (title) => write(page, '/tasks', 'POST', { graphId: graph.id, title });
-    const tPending = await makeTask('等你确认方案');
+    const tPending = await makeTask('确认方案');
     const tRunning = await makeTask('慢跑进行中');
     const tUnread = await makeTask('跑完未读');
     const tReceipt = await makeTask('有回执的空闲会话任务');
@@ -119,11 +140,13 @@ async function main() {
     assert.ok(unreadDelegate?.sessionId);
     const delayMs = Number(process.env.GG_SMOKE_DELAY_MS || 15000);
     await sleep(delayMs + 2500);
-    // Refresh loads the new mount row and the bar; the finished unviewed turn shows 未读/待读.
+    // Refresh loads the new mount row and the bar; the finished unviewed turn shows 未读.
+    // Baseline (GG_PHASE=before) is the only phase allowed to match the old 待读 label.
+    const unreadLabel = PHASE === 'after' ? /未读/ : /(未读|待读)/;
     await page.locator('.gg-head button', { hasText: '刷新' }).first().click();
     await page.waitForTimeout(1200);
     const unreadChip = page.locator(`[data-testid="gg-day-row"][data-task-id="${tUnread.id}"] [data-testid="gg-exec-status"]`);
-    await until('t-unread chip shows unread (未读 or baseline 待读)', async () => /(未读|待读)/.test(await unreadChip.innerText()), { timeout: 12000 });
+    await until(`t-unread chip shows ${PHASE === 'after' ? '未读' : '未读/待读'}`, async () => unreadLabel.test(await unreadChip.innerText()), { timeout: 12000 });
 
     // 2) Start a new slow turn for 进行中; refresh loads its mount row while it runs.
     const runningDelegate = await write(page, `/delegate/${tRunning.id}`, 'POST', { pack: '验证进行中：请慢慢做。' });
@@ -131,7 +154,8 @@ async function main() {
     await page.locator('.gg-head button', { hasText: '刷新' }).first().click();
     await page.waitForTimeout(1200);
     const runningChip = page.locator(`[data-testid="gg-day-row"][data-task-id="${tRunning.id}"] [data-testid="gg-exec-status"]`);
-    await until('t-running chip shows running (进行中 or baseline 在跑)', async () => /(进行中|在跑)/.test(await runningChip.innerText()), { timeout: 8000 });
+    const runningLabel = PHASE === 'after' ? /进行中/ : /(进行中|在跑)/;
+    await until(`t-running chip shows ${PHASE === 'after' ? '进行中' : '进行中/在跑'}`, async () => runningLabel.test(await runningChip.innerText()), { timeout: 8000 });
     await page.waitForTimeout(500);
 
     // Screenshot the 今日 main view with the session bar (same seed, viewport, light theme).
@@ -268,14 +292,13 @@ async function main() {
       await page.screenshot({ path: `${SHOTS}/after-card-light.png` });
       log('PASS sidebar card + cost-meter / better-workspace / dsh-usage coexistence');
 
-      assert.deepEqual(failures.filter((item) => !/404/.test(item)), [], 'no console/page errors from the plugin');
-      assert.equal(failures.some((item) => item.startsWith('PAGEERR')), false, 'no page errors');
-      if (failures.length) log('filtered external 404 console entries:', JSON.stringify(failures));
+      assertPageClean('after', failures, notFound);
+      if (notFound.length) log('allowed external 404 responses:', JSON.stringify(notFound));
       log('PASS issue #48 browser verification');
     } else {
       // Baseline only records what the old bar showed; the screenshot is the evidence.
       log('baseline bar captured for before/after comparison');
-      assert.deepEqual(failures.filter((item) => !/404/.test(item) && !item.startsWith('PAGEERR')), [], 'baseline page errors');
+      assertPageClean('before', failures, notFound);
     }
   } finally {
     await browser.close().catch(() => {});

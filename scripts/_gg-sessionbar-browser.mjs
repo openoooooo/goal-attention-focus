@@ -12,9 +12,9 @@
  *
  *   1. starts a slow turn in a fresh session (the smoke model, GG_SMOKE_DELAY_MS);
  *   2. mounts it on a task through 「＋ 加入会话」 while it runs;
- *   3. requires 在跑 within 5s (the old code says 空闲);
+ *   3. requires 进行中 within 5s (the old code says 空闲);
  *   4. waits for the turn to end and requires 空闲 again without any refresh;
- *   5. starts another turn from a second tab and requires 在跑 within 5s;
+ *   5. starts another turn from a second tab and requires 进行中 within 5s;
  *   6. hides the page and requires no polling, shows it and catches up;
  *   7. makes `/sessionbar` slow and requires at most one request in flight;
  *   8. asserts the bar read rate is minimized (not one every 3 s).
@@ -115,7 +115,7 @@ async function main() {
     // 1. A real session and a slow turn (20s by default in the test profile).
     await page.getByRole('button', { name: 'New session', exact: true }).first().click();
     await page.waitForTimeout(1200);
-    await sendPrompt(page, `会话栏${token}：请慢慢做，这是一条验证「在跑」的消息。`);
+    await sendPrompt(page, `会话栏${token}：请慢慢做，这是一条验证「进行中」的消息。`);
     log('message sent');
 
     // 2. Mount it while it runs, through the user's 「＋ 加入会话」 flow.
@@ -138,20 +138,20 @@ async function main() {
     await dialog.locator('[data-testid="gg-executor-submit"]').click();
     log('mounted while running');
 
-    // 3. The bug's core assertion: it is 在跑, not 空闲, right away.
-    const appeared = await until('在跑 after mounting a running session', () => hasGroup(page, '在跑 · 1'), { timeout: 5000 });
-    log(`PASS 在跑 appeared after ${appeared}ms`);
+    // 3. The bug's core assertion: it is 进行中, not 空闲, right away.
+    const appeared = await until('进行中 after mounting a running session', () => hasGroup(page, '进行中 · 1'), { timeout: 5000 });
+    log(`PASS 进行中 appeared after ${appeared}ms`);
     console.log('BAR>>>\n' + await barText(page));
     // The bug was here: the chip and the drawer showed the mount's persisted
     // `idle` while the bar knew it was running. Both must read the bar's group.
     const chip = page.locator(`.gg-day-row[data-task-id="${task.id}"] [data-testid="gg-exec-status"]`);
     await chip.waitFor({ timeout: 5000 });
-    assert.match(await chip.innerText(), /在跑/, 'today chip shows 在跑');
-    assert.match(await page.locator('.gg-side [data-testid="gg-exec-status"]').innerText(), /在跑/, 'drawer shows 在跑');
+    assert.match(await chip.innerText(), /进行中/, 'today chip shows 进行中');
+    assert.match(await page.locator('.gg-side [data-testid="gg-exec-status"]').innerText(), /进行中/, 'drawer shows 进行中');
     assert.equal(await page.locator('[data-testid="gg-session-scope-task"]').getAttribute('aria-pressed'), 'true', 'an opened task starts on 这个任务');
     assert.equal(await page.locator('.gg-bar-sessions .gg-srow').count(), 1, 'task scope lists only this task');
     const liveBar = (await api(page, `/sessionbar?graphId=${graph.id}`)).json?.data;
-    const mountedSession = Object.values(liveBar.groups).flat().find((row) => row.taskId === task.id);
+    const mountedSession = (liveBar.rows ?? []).find((row) => row.taskId === task.id);
     assert.equal(mountedSession?.state, 'idle', 'the mount still stores idle: the display came from live running');
     assert.equal(mountedSession?.liveRunning, null, 'the host fallback carries no live running; the client derives it');
     await page.screenshot({ path: `${SHOTS}/after-running.png` });
@@ -164,7 +164,7 @@ async function main() {
     // 4. The turn ends on its own: 空闲 without pressing 刷新.
     const stopped = await until('空闲 after the turn ends', async () => {
       const text = await barText(page);
-      return text.includes('空闲 · 1') && !text.includes('在跑 · 1');
+      return text.includes('空闲 · 1') && !text.includes('进行中 · 1');
     }, { timeout: 40000, every: 250 });
     log(`PASS 空闲 after ${stopped}ms`);
     assert.match(await chip.innerText(), /空闲/, 'the chip follows the turn back to 空闲');
@@ -194,8 +194,8 @@ async function main() {
     const secondSend = other.getByRole('button', { name: 'Send message', exact: true });
     assert.equal(await secondSend.isDisabled(), false, 'the second tab can send');
     await secondSend.click();
-    const fromOther = await until('在跑 from another tab', () => hasGroup(page, '在跑 · 1'), { timeout: 5000, every: 100 });
-    log(`PASS 在跑 from another tab after ${fromOther}ms`);
+    const fromOther = await until('进行中 from another tab', () => hasGroup(page, '进行中 · 1'), { timeout: 5000, every: 100 });
+    log(`PASS 进行中 from another tab after ${fromOther}ms`);
     await other.close();
     await until('空闲 again', () => hasGroup(page, '空闲 · 1'), { timeout: 40000, every: 250 });
 
