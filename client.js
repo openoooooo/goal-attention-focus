@@ -98,7 +98,7 @@ window.__ModuleLoader__.load({
     let unsubscribeSessionStatus = null;
 
     /**
-     * Follow the optional `uiSession.sessionStatus` service's own subscription.
+     * Follow the optional `uiSession:sessionStatus` service's own subscription.
      * The service may be absent (a profile without that package), appear later,
      * or be replaced on plugin reload; listeners always mirror the live one.
      */
@@ -4536,7 +4536,7 @@ return h('div', { className: 'gg-page' },
         });
         // DSH's own completion read/unread table: optional, so a profile without
         // the status package (or an older Web bundle) keeps the old three states.
-        ctx.inject(['uiSession', 'uiSession.sessionStatus'], (statusCtx) => {
+        ctx.inject(['uiSession', 'uiSession:sessionStatus'], (statusCtx) => {
           let status = null;
           try {
             status = statusCtx.uiSession?.sessionStatus ?? null;

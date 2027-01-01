@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const { GoalGraphService } = await import('../host/service.mjs');
-const { ExecutorService, TITLE_IDS_MAX } = await import('../host/executors.mjs');
+const { ExecutorService, TITLE_IDS_MAX, titleFromSessionRow, normalizeWorkspaces } = await import('../host/executors.mjs');
 const { fakeDomains } = await import('./fake-domain.mjs');
 
 const SESSIONS = [
@@ -348,6 +348,112 @@ test('the Host list displayTitle is a title fallback before the log read', async
   state.sessions = [{ ...state.sessions[0], title: undefined, displayTitle: '新显示标题' }];
   const [decorated] = await executors.decorateExecutors(executors.ofTask(task.id));
   assert.equal(decorated.label, '新显示标题');
+});
+
+test('DSH 0.4 projections.values.title is a row title; null and a bare id are not', () => {
+  const projected = (title) => ({ sessionId: 's1', projections: { kind: 'cached', asOfSeq: 1, values: { title } } });
+  assert.equal(titleFromSessionRow(projected('投影标题')), '投影标题');
+  assert.equal(titleFromSessionRow(projected('  带空格的标题  ')), '带空格的标题');
+  assert.equal(titleFromSessionRow(projected(null)), '', 'null is not a title');
+  assert.equal(titleFromSessionRow(projected('')), '');
+  assert.equal(titleFromSessionRow(projected('   ')), '');
+  assert.equal(titleFromSessionRow(projected(42)), '', 'only non-empty strings count');
+  assert.equal(titleFromSessionRow(projected('s1')), '', 'a session id is not a title');
+  assert.equal(titleFromSessionRow({ sessionId: 's1' }), '');
+  // Existing order is preserved: row.title, then displayTitle, then the projection.
+  assert.equal(titleFromSessionRow({
+    sessionId: 's1', title: '行标题', displayTitle: '显示标题', projections: { values: { title: '投影标题' } },
+  }), '行标题');
+  assert.equal(titleFromSessionRow({
+    sessionId: 's1', displayTitle: '显示标题', projections: { values: { title: '投影标题' } },
+  }), '显示标题');
+});
+
+test('DSH 0.4 projections.values.title feeds /sessions and mounted labels without a log read', async () => {
+  const sessions = [
+    {
+      sessionId: 's1', updatedAt: 100, running: false, blank: false, cwd: '/w1',
+      projections: { kind: 'cached', asOfSeq: 3, values: { title: '兼容性测试会话' } },
+    },
+    {
+      sessionId: 's2', updatedAt: 90, running: false, blank: false, cwd: '/w1',
+      projections: { kind: 'cached', asOfSeq: 4, values: { title: null } },
+    },
+  ];
+  const { service, executors } = make({
+    listSessions: async () => sessions,
+    listLiveSessions: async () => sessions,
+    titlesFor: async () => { throw new Error('the Host row title needs no log read'); },
+  });
+  const { sessions: rows, titlesPending } = await executors.workspaceSessions();
+  assert.equal(rows.find((row) => row.sessionId === 's1').title, '兼容性测试会话');
+  assert.equal(rows.find((row) => row.sessionId === 's2').title, '');
+  assert.equal(titlesPending, true, 'a null projection title still waits for the bounded fill');
+
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  assert.equal(mount.label, '兼容性测试会话');
+  assert.equal(mount.labelSource, 'title');
+});
+
+test('DSH 0.4 workspace normalization reads defaultEnvironmentId via environments.mainDirectory', () => {
+  const workspaces = [
+    { id: 'ws1', title: 'ws', defaultEnvironmentId: 'env1' },
+    { id: 'ws2', title: '', defaultEnvironmentId: 'env2' },
+  ];
+  const environments = {
+    mainDirectory: (id) => (id === 'env1' ? '/tmp/gg-040/ws' : id === 'env2' ? '/repos/two' : ''),
+  };
+  assert.deepEqual(normalizeWorkspaces(workspaces, environments), [
+    { id: 'ws1', title: 'ws', path: '/tmp/gg-040/ws' },
+    { id: 'ws2', title: '', path: '/repos/two' },
+  ]);
+});
+
+test('workspace normalization falls back to the old Workspace.path when environments are unavailable', () => {
+  assert.deepEqual(normalizeWorkspaces([{ id: 'ws1', title: '旧工作区', path: '/old/ws' }]), [
+    { id: 'ws1', title: '旧工作区', path: '/old/ws' },
+  ]);
+  assert.deepEqual(normalizeWorkspaces([{ id: 'ws3', path: '/srv/三号' }]), [
+    { id: 'ws3', title: '', path: '/srv/三号' },
+  ]);
+  // Environments exist but the lookup fails: the old field still wins.
+  assert.deepEqual(normalizeWorkspaces(
+    [{ id: 'ws1', title: '旧工作区', path: '/old/ws', defaultEnvironmentId: 'gone' }],
+    { mainDirectory: () => { throw new Error('unknown environment'); } },
+  ), [{ id: 'ws1', title: '旧工作区', path: '/old/ws' }]);
+  // A 0.4 row whose environment is unreadable has no path at all.
+  assert.deepEqual(normalizeWorkspaces(
+    [{ id: 'ws2', title: '新工作区', defaultEnvironmentId: 'gone' }],
+    { mainDirectory: () => { throw new Error('unknown environment'); } },
+  ), [{ id: 'ws2', title: '新工作区', path: '' }]);
+});
+
+test('normalized DSH 0.4 workspaces give sessions their workspaceId and workspace title', async () => {
+  const registry = {
+    list: () => [{ id: 'ws1', title: 'ws', defaultEnvironmentId: 'env1' }],
+    environments: { mainDirectory: (id) => (id === 'env1' ? '/tmp/gg-040/ws' : '') },
+  };
+  const workspaces = normalizeWorkspaces(registry.list(), registry.environments);
+  const sessions = [
+    {
+      sessionId: 'in', updatedAt: 200, running: false, blank: false, cwd: '/tmp/gg-040/ws',
+      projections: { kind: 'cached', asOfSeq: 1, values: { title: '兼容性测试会话' } },
+    },
+    { sessionId: 'sub', updatedAt: 100, running: false, blank: false, cwd: '/tmp/gg-040/ws/sub' },
+  ];
+  const { executors } = make({ listWorkspaces: () => workspaces, listSessions: async () => sessions });
+  assert.deepEqual(executors.workspaceList(), [{ id: 'ws1', title: 'ws', path: '/tmp/gg-040/ws' }]);
+  const { sessions: rows } = await executors.workspaceSessions();
+  const inside = rows.find((row) => row.sessionId === 'in');
+  assert.equal(inside.workspaceId, 'ws1');
+  assert.equal(inside.workspace, 'ws');
+  assert.equal(inside.outsideWorkspaces, false);
+  assert.equal(inside.title, '兼容性测试会话');
+  const sub = rows.find((row) => row.sessionId === 'sub');
+  assert.equal(sub.workspaceId, 'ws1');
+  assert.equal(sub.outsideWorkspaces, false);
 });
 
 test('a user-entered label is never overwritten by a session rename', async () => {
