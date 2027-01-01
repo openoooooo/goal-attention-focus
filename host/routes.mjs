@@ -238,6 +238,10 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
     return { data: await required(extras.bar, '会话栏').list({ graphId: url.searchParams.get('graphId') ?? undefined }) };
   }
 
+  if (head === 'sidebar-goals' && parts.length === 1 && method === 'GET') {
+    return { data: await required(extras.sidebarGoals, '今日目标').snapshot() };
+  }
+
   if (head === 'delegate') {
     const delegate = required(extras.delegate, '委托服务');
     // Send into an existing session: the reused-pack flow and the 回答 (peek) reply.

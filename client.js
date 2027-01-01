@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     React = require('react');
     h = React.createElement;
     /** Live client services captured by `apply`. */
-    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null };
+    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null, workspaces: null };
 
     const PAGE_KEY = 'goal-graph';
     const API = 'goal-graph/api';
@@ -202,6 +202,385 @@ window.__ModuleLoader__.load({
         for (const row of bar?.groups?.[group] ?? []) if (row.sessionId) map.set(row.id, group);
       }
       return map;
+    }
+
+    // ---------------------------------------------------------------------------
+    // DSH session catalog + workspace archive store subscriptions (for the sidebar)
+    // ---------------------------------------------------------------------------
+
+    /** Stable empty snapshot while the optional client catalog is absent. */
+    const EMPTY_SESSION_CATALOG = { ids: [], byId: {}, phase: 'empty', projectionsBySession: {} };
+    /** Stable empty snapshot while the optional workspace registry is absent. */
+    const EMPTY_WORKSPACE_CATALOG = { items: [], archivedSessionIds: [], pinnedSessionIds: [], phase: 'ready' };
+    const sessionCatalogListeners = new Set();
+    const workspaceCatalogListeners = new Set();
+    let subscribedSessionCatalog = null;
+    let unsubscribeSessionCatalog = null;
+    let subscribedWorkspaceCatalog = null;
+    let unsubscribeWorkspaceCatalog = null;
+
+    /** Mirror the live DSH session catalog's own subscription for sidebar readers. */
+    function syncSessionCatalogSubscription() {
+      const source = services.sessions?.list ?? null;
+      if (source === subscribedSessionCatalog) return;
+      const previous = unsubscribeSessionCatalog;
+      unsubscribeSessionCatalog = null;
+      subscribedSessionCatalog = source;
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* the old catalog is gone */ }
+      }
+      if (source && typeof source.subscribe === 'function') {
+        try {
+          unsubscribeSessionCatalog = source.subscribe(() => {
+            for (const listener of [...sessionCatalogListeners]) {
+              try { listener(); } catch { /* one listener must not stop the rest */ }
+            }
+          });
+        } catch {
+          unsubscribeSessionCatalog = null;
+        }
+      }
+    }
+
+    function subscribeSessionCatalog(listener) {
+      sessionCatalogListeners.add(listener);
+      syncSessionCatalogSubscription();
+      return () => {
+        sessionCatalogListeners.delete(listener);
+        if (sessionCatalogListeners.size === 0) {
+          const off = unsubscribeSessionCatalog;
+          unsubscribeSessionCatalog = null;
+          subscribedSessionCatalog = null;
+          if (typeof off === 'function') {
+            try { off(); } catch { /* already disposed */ }
+          }
+        }
+      };
+    }
+
+    function getSessionCatalogSnapshot() {
+      const source = services.sessions?.list;
+      if (!source || typeof source.getSnapshot !== 'function') return EMPTY_SESSION_CATALOG;
+      try {
+        return source.getSnapshot() ?? EMPTY_SESSION_CATALOG;
+      } catch {
+        return EMPTY_SESSION_CATALOG;
+      }
+    }
+
+    function sessionCatalogServiceChanged() {
+      syncSessionCatalogSubscription();
+      for (const listener of [...sessionCatalogListeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /** Mirror the live DSH workspace registry's own subscription (archived session ids). */
+    function syncWorkspaceCatalogSubscription() {
+      const source = services.workspaces?.list ?? null;
+      if (source === subscribedWorkspaceCatalog) return;
+      const previous = unsubscribeWorkspaceCatalog;
+      unsubscribeWorkspaceCatalog = null;
+      subscribedWorkspaceCatalog = source;
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* the old registry is gone */ }
+      }
+      if (source && typeof source.subscribe === 'function') {
+        try {
+          unsubscribeWorkspaceCatalog = source.subscribe(() => {
+            for (const listener of [...workspaceCatalogListeners]) {
+              try { listener(); } catch { /* one listener must not stop the rest */ }
+            }
+          });
+        } catch {
+          unsubscribeWorkspaceCatalog = null;
+        }
+      }
+    }
+
+    function subscribeWorkspaceCatalog(listener) {
+      workspaceCatalogListeners.add(listener);
+      syncWorkspaceCatalogSubscription();
+      return () => {
+        workspaceCatalogListeners.delete(listener);
+        if (workspaceCatalogListeners.size === 0) {
+          const off = unsubscribeWorkspaceCatalog;
+          unsubscribeWorkspaceCatalog = null;
+          subscribedWorkspaceCatalog = null;
+          if (typeof off === 'function') {
+            try { off(); } catch { /* already disposed */ }
+          }
+        }
+      };
+    }
+
+    function getWorkspaceCatalogSnapshot() {
+      const source = services.workspaces?.list;
+      if (!source || typeof source.getSnapshot !== 'function') return EMPTY_WORKSPACE_CATALOG;
+      try {
+        return source.getSnapshot() ?? EMPTY_WORKSPACE_CATALOG;
+      } catch {
+        return EMPTY_WORKSPACE_CATALOG;
+      }
+    }
+
+    function workspaceCatalogServiceChanged() {
+      syncWorkspaceCatalogSubscription();
+      for (const listener of [...workspaceCatalogListeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 「今日目标」sidebar model (pure: status priority, visibility, grouping, filter)
+    // ---------------------------------------------------------------------------
+
+    /** The four DSH status filters + 全部, in display order. */
+    const SIDEBAR_FILTERS = [
+      { id: 'all', label: '全部' },
+      { id: 'unread', label: '未读' },
+      { id: 'pending', label: '待处理' },
+      { id: 'running', label: '进行中' },
+      { id: 'failed', label: '失败' },
+    ];
+    const SIDEBAR_STATUS_LABEL = { idle: '空闲', unread: '未读', pending: '待处理', running: '进行中', failed: '失败' };
+    /** Only these pending interaction kinds light the warning state (DSH 原生). */
+    const SIDEBAR_PENDING_KINDS = new Set(['approval', 'plan-review', 'question']);
+
+    /**
+     * One DSH status row's primary state, by the native priority:
+     * pending interaction (only the three visible kinds) → running → failed
+     * unread completion → unread completion → idle. Any other pending kind,
+     * a read failure, or a declared/receipt state does not promote the row.
+     * @param {any} status - `{ running, pendingInteraction, completionUnread, completionFailed }` or absent.
+     * @returns {'pending'|'running'|'failed'|'unread'|'idle'} primary state.
+     */
+    function sidebarPrimaryState(status) {
+      if (!status || typeof status !== 'object') return 'idle';
+      const pending = status.pendingInteraction;
+      const kind = typeof pending === 'string' ? pending : (pending && typeof pending === 'object' ? pending.kind : undefined);
+      if (SIDEBAR_PENDING_KINDS.has(kind)) return 'pending';
+      if (status.running === true) return 'running';
+      if (status.completionUnread === true && status.completionFailed === true) return 'failed';
+      if (status.completionUnread === true) return 'unread';
+      return 'idle';
+    }
+
+    /** A session title from the DSH catalog summary, falling back to 无标题. */
+    function sidebarCatalogSummaryTitle(summary, sessionId) {
+      if (summary) {
+        const title = typeof summary.title === 'string' ? summary.title.trim() : '';
+        if (title) return title;
+        const display = typeof summary.displayTitle === 'string' ? summary.displayTitle.trim() : '';
+        if (display && display !== sessionId && display !== summary.id) return display;
+      }
+      return '（无标题会话）';
+    }
+
+    /** Title shown for a session mounted on a today goal. */
+    function sidebarAttachedTitle(executor, summary, sessionId) {
+      const manual = executor && executor.labelSource === 'manual';
+      if (manual) {
+        const label = typeof executor.label === 'string' ? executor.label.trim() : '';
+        if (label) return label;
+      }
+      if (summary) {
+        const title = typeof summary.title === 'string' ? summary.title.trim() : '';
+        if (title) return title;
+        const display = typeof summary.displayTitle === 'string' ? summary.displayTitle.trim() : '';
+        if (display && display !== sessionId && display !== summary.id) return display;
+      }
+      if (executor) {
+        const fallback = executor.displayLabel || executor.label;
+        if (typeof fallback === 'string' && fallback.trim()) return fallback.trim();
+      }
+      return sessionId || '会话';
+    }
+
+    /** Whether a catalog session is visible in the 未关联 group (DSH native visibility). */
+    function sidebarUnassociatedVisible(summary, sessionId, archivedSet) {
+      if (!summary || typeof summary !== 'object') return false;
+      if (summary.origin === 'subagent' || summary.origin === 'side') return false;
+      if (summary.blank === true) return false;
+      if (archivedSet && archivedSet.has(sessionId)) return false;
+      return true;
+    }
+
+    /**
+     * Build the full sidebar model from the host snapshot + live DSH client stores.
+     * @param {{data?: any, catalog?: any, statusBySession?: any, archivedSessionIds?: any}} input - raw inputs.
+     * @returns {{goalCount: number, goals: object[], unassociated: object[], counts: Record<string, number>}} model.
+     */
+    function sidebarBuildModel({ data, catalog, statusBySession, archivedSessionIds } = {}) {
+      const catalogList = catalog && typeof catalog === 'object' ? catalog : null;
+      const byId = catalogList?.byId && typeof catalogList.byId === 'object' ? catalogList.byId : {};
+      const statusOf = (sessionId) => {
+        if (!sessionId || !statusBySession || typeof statusBySession.get !== 'function') return null;
+        try { return statusBySession.get(sessionId) ?? null; } catch { return null; }
+      };
+      const archived = archivedSessionIds instanceof Set
+        ? archivedSessionIds
+        : new Set(Array.isArray(archivedSessionIds) ? archivedSessionIds : []);
+      const mounted = new Set(Array.isArray(data?.mountedSessionIds) ? data.mountedSessionIds : []);
+      const rawGoals = Array.isArray(data?.goals) ? data.goals : [];
+      const goals = rawGoals.map((goal) => {
+        const sessions = [];
+        for (const executor of Array.isArray(goal?.executors) ? goal.executors : []) {
+          if (!executor || executor.kind === 'human') continue;
+          if (executor.kind !== undefined && executor.kind !== 'session') continue;
+          const sessionId = typeof executor.sessionId === 'string' ? executor.sessionId : '';
+          if (!sessionId) continue;
+          const summary = byId[sessionId];
+          sessions.push({
+            key: `${goal.taskId}:${executor.id ?? sessionId}:${sessions.length}`,
+            sessionId,
+            title: sidebarAttachedTitle(executor, summary, sessionId),
+            status: sidebarPrimaryState(statusOf(sessionId)),
+            executorId: executor.id ?? null,
+            orphaned: executor.orphaned === true,
+            labelSource: executor.labelSource ?? null,
+          });
+        }
+        return {
+          taskId: typeof goal.taskId === 'string' ? goal.taskId : '',
+          graphId: typeof goal.graphId === 'string' ? goal.graphId : null,
+          title: typeof goal.title === 'string' ? goal.title : '',
+          intent: typeof goal.intent === 'string' ? goal.intent : '',
+          status: typeof goal.status === 'string' ? goal.status : null,
+          blocked: goal.blocked === true,
+          sessions,
+        };
+      });
+      const unassociated = [];
+      const ids = catalogList && Array.isArray(catalogList.ids) ? catalogList.ids : Object.keys(byId);
+      for (const id of ids) {
+        const summary = byId[id];
+        if (!summary || mounted.has(id)) continue;
+        if (!sidebarUnassociatedVisible(summary, id, archived)) continue;
+        unassociated.push({
+          key: `unassoc:${id}`,
+          sessionId: id,
+          title: sidebarCatalogSummaryTitle(summary, id),
+          status: sidebarPrimaryState(statusOf(id)),
+          updatedAt: Number(summary.updatedAt) || 0,
+          orphaned: false,
+        });
+      }
+      unassociated.sort((left, right) => (right.updatedAt - left.updatedAt)
+        || (left.sessionId < right.sessionId ? -1 : left.sessionId > right.sessionId ? 1 : 0));
+      const counts = { all: 0, unread: 0, pending: 0, running: 0, failed: 0 };
+      const countRow = (row) => {
+        counts.all += 1;
+        if (row.status === 'unread' || row.status === 'pending' || row.status === 'running' || row.status === 'failed') {
+          counts[row.status] += 1;
+        }
+      };
+      for (const goal of goals) for (const row of goal.sessions) countRow(row);
+      for (const row of unassociated) countRow(row);
+      return { goalCount: goals.length, goals, unassociated, counts };
+    }
+
+    /**
+     * Apply one status filter to a model: goals with no matching session are
+     * hidden and each kept goal lists only its matching sessions.
+     * @param {any} model - from {@link sidebarBuildModel}.
+     * @param {string} filter - `all` | `unread` | `pending` | `running` | `failed`.
+     * @returns {{filter: string, goalCount: number, goals: object[], unassociated: object[], counts: Record<string, number>}} view.
+     */
+    function sidebarFilterModel(model, filter) {
+      const active = SIDEBAR_FILTERS.some((entry) => entry.id === filter) ? filter : 'all';
+      if (active === 'all') {
+        return {
+          filter: active,
+          goalCount: model.goalCount,
+          goals: model.goals,
+          unassociated: model.unassociated,
+          counts: model.counts,
+        };
+      }
+      return {
+        filter: active,
+        goalCount: model.goalCount,
+        goals: model.goals
+          .map((goal) => ({ ...goal, sessions: goal.sessions.filter((row) => row.status === active) }))
+          .filter((goal) => goal.sessions.length > 0),
+        unassociated: model.unassociated.filter((row) => row.status === active),
+        counts: model.counts,
+      };
+    }
+
+    /** The sidebar's host snapshot store (today goals + mounted session ids). */
+    const sidebarGoalsStore = {
+      snapshot: { status: 'idle', data: null, error: null, loading: false },
+      listeners: new Set(),
+      seq: 0,
+      busy: false,
+      queued: false,
+    };
+
+    function subscribeSidebarGoals(listener) {
+      sidebarGoalsStore.listeners.add(listener);
+      return () => { sidebarGoalsStore.listeners.delete(listener); };
+    }
+
+    function getSidebarGoalsSnapshot() {
+      return sidebarGoalsStore.snapshot;
+    }
+
+    function setSidebarGoalsSnapshot(next) {
+      sidebarGoalsStore.snapshot = next;
+      for (const listener of [...sidebarGoalsStore.listeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /** Read the host snapshot once; later calls during a read coalesce into one retry. */
+    function refreshSidebarGoals() {
+      const store = sidebarGoalsStore;
+      if (store.busy) { store.queued = true; return; }
+      store.busy = true;
+      const seq = ++store.seq;
+      const current = store.snapshot;
+      setSidebarGoalsSnapshot({ ...current, loading: true, error: null });
+      getWithin('/sidebar-goals', 5000).then((data) => {
+        if (seq !== store.seq) return;
+        setSidebarGoalsSnapshot({ status: 'ready', data, error: null, loading: false });
+      }).catch((cause) => {
+        if (seq !== store.seq) return;
+        const previous = store.snapshot;
+        setSidebarGoalsSnapshot({
+          status: previous.data ? 'ready' : 'error',
+          data: previous.data ?? null,
+          error: previous.data ? null : String(cause?.message ?? cause),
+          loading: false,
+        });
+      }).finally(() => {
+        store.busy = false;
+        if (store.queued) {
+          store.queued = false;
+          if (store.listeners.size > 0) refreshSidebarGoals();
+        }
+      });
+    }
+
+    /** Called after a 主线 write/refresh: the sidebar re-reads its host snapshot. */
+    function invalidateSidebarGoals() {
+      if (sidebarGoalsStore.listeners.size === 0) return;
+      refreshSidebarGoals();
+    }
+
+    /** Open one DSH session through the shell's own navigation path. */
+    function openSessionById(sessionId) {
+      if (!sessionId) return false;
+      try {
+        if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
+          services.uiWorkspace.openSession(sessionId);
+          return true;
+        }
+      } catch {
+        /* service unavailable */
+      }
+      return false;
     }
 
     /** The dot class for one display group (the bar's own colours). */
@@ -896,6 +1275,48 @@ window.__ModuleLoader__.load({
       .gg-more,.gg-acts{opacity:1}
       .gg-day-row:hover .gg-more,.gg-row:hover .gg-acts{opacity:1}
     }
+    /* ---- 左侧栏「今日目标」 (injected into the DSH sidebar) ---------------- */
+    [data-gg-sidebar-goals]{flex:none;min-width:0}
+    [class*="_collapsed"] [data-gg-sidebar-goals]{display:none}
+    .gg-sb{display:flex;flex-direction:column;gap:2px;padding:2px 0 8px;margin:0 0 8px;border-bottom:1px solid var(--dsw-alias-border-l1);color:var(--dsw-alias-label-primary);font:var(--dsw-font-xs-13);min-width:0}
+    .gg-sb *{box-sizing:border-box}
+    .gg-sb-head{display:flex;align-items:center;gap:6px;min-width:0;padding:4px 10px 3px 12px;font-size:11px;font-weight:600;letter-spacing:.03em;color:var(--dsw-alias-label-tertiary)}
+    .gg-sb-head-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .gg-sb-filters{display:flex;flex-wrap:wrap;gap:4px;padding:1px 8px 5px}
+    .gg-sb-filter{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 7px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1;cursor:pointer;white-space:nowrap;min-width:0}
+    .gg-sb-filter:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary);border-color:var(--dsw-alias-border-l4)}
+    .gg-sb-filter[aria-pressed="true"]{background:var(--dsw-alias-state-business-tertiary);border-color:var(--dsw-alias-state-business-primary);color:var(--dsw-alias-state-business-primary);font-weight:500}
+    .gg-sb-fc{font-variant-numeric:tabular-nums;font-size:10px;opacity:.85}
+    .gg-sb-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+    .gg-sb-goal{min-width:0;padding:1px 0}
+    .gg-sb-goal+.gg-sb-goal{border-top:1px solid var(--dsw-alias-border-l1)}
+    .gg-sb-goal-btn{display:flex;flex-direction:column;align-items:stretch;gap:1px;width:100%;min-width:0;padding:5px 10px 4px 12px;border:0;border-radius:8px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+    .gg-sb-goal-btn:hover{background:var(--dsw-alias-interactive-bg-hover)}
+    .gg-sb-goal-title{font-size:13px;font-weight:500;line-height:1.35;color:var(--dsw-alias-label-primary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .gg-sb-goal-intent{font-size:11px;line-height:1.35;color:var(--dsw-alias-label-tertiary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+    .gg-sb-goal-intent:empty{display:none}
+    .gg-sb-sessions{display:flex;flex-direction:column;gap:1px;min-width:0}
+    .gg-sb-sess{display:flex;align-items:center;gap:6px;width:100%;min-width:0;min-height:26px;padding:3px 8px 3px 22px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:12px;text-align:left;cursor:pointer}
+    .gg-sb-sess:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-sb-sess-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary)}
+    .gg-sb-sess-state{flex:none;font-size:10px;line-height:1.2;color:var(--dsw-alias-label-tertiary);white-space:nowrap}
+    .gg-sb-dot{width:7px;height:7px;border-radius:50%;flex:none;display:inline-block;background:var(--dsw-alias-state-idle-primary,var(--dsw-alias-border-l4))}
+    .gg-sb-dot.running{background:var(--dsw-alias-state-business-primary);box-shadow:0 0 0 2px var(--dsw-alias-state-business-tertiary)}
+    .gg-sb-dot.pending{background:var(--dsw-alias-state-warn-primary);box-shadow:0 0 0 2px var(--dsw-alias-state-warn-tertiary)}
+    .gg-sb-dot.unread{background:var(--dsw-alias-state-success-primary)}
+    .gg-sb-dot.failed{background:var(--dsw-alias-state-error-primary)}
+    .gg-sb-sess-state.running{color:var(--dsw-alias-state-business-primary)}
+    .gg-sb-sess-state.pending{color:var(--dsw-alias-state-warn-label)}
+    .gg-sb-sess-state.unread{color:var(--dsw-alias-state-success-primary)}
+    .gg-sb-sess-state.failed{color:var(--dsw-alias-state-error-primary)}
+    .gg-sb-unassoc{display:flex;flex-direction:column;gap:1px;min-width:0;margin-top:4px;padding-top:5px;border-top:1px solid var(--dsw-alias-border-l2)}
+    .gg-sb-group-h{display:flex;align-items:center;gap:6px;min-width:0;padding:2px 10px 3px 12px;font-size:11px;font-weight:600;letter-spacing:.02em;color:var(--dsw-alias-label-tertiary)}
+    .gg-sb-unassoc .gg-sb-sess{padding-left:12px}
+    .gg-sb-empty{padding:4px 12px 6px;font-size:11px;color:var(--dsw-alias-label-tertiary);line-height:1.5}
+    .gg-sb-error{display:flex;align-items:center;gap:8px;padding:4px 12px 6px;font-size:11px;color:var(--dsw-alias-state-error-primary)}
+    .gg-sb-retry{margin-left:auto;flex:none;height:22px;padding:0 8px;border-radius:7px;border:1px solid var(--dsw-alias-border-l3);background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;cursor:pointer}
+    .gg-sb-retry:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-primary)}
+    .gg-sb :where(button):focus-visible{outline:var(--dsw-focus-ring-width) solid var(--dsw-alias-state-business-primary);outline-offset:-1px}
     `;
     /**
      * Inject the page stylesheet once per module materialization.
@@ -993,6 +1414,53 @@ window.__ModuleLoader__.load({
       } catch {
         return false;
       }
+    }
+
+    /**
+     * Sidebar → 主线 task focus requests: clicking a goal's title/推到 opens
+     * 主线 and locates that task. Kept separate from attachStore so a locate
+     * never opens a dialog.
+     * @type {{current: any, listeners: Set<() => void>}}
+     */
+    const focusTaskStore = { current: null, listeners: new Set() };
+
+    function notifyFocusTask() {
+      for (const listener of [...focusTaskStore.listeners]) {
+        try { listener(); } catch { /* keep notifying */ }
+      }
+    }
+
+    /**
+     * Publish one locate-task request.
+     * @param {{taskId: string, graphId?: string|null}} task - clicked goal.
+     * @returns {void}
+     */
+    function requestFocusTask(task) {
+      if (!task || typeof task.taskId !== 'string' || task.taskId === '') return;
+      focusTaskStore.current = { taskId: task.taskId, graphId: task.graphId ?? null, at: Date.now() };
+      notifyFocusTask();
+    }
+
+    function focusTaskSnapshot() {
+      return focusTaskStore.current;
+    }
+
+    function focusTaskChange(listener) {
+      focusTaskStore.listeners.add(listener);
+      return () => { focusTaskStore.listeners.delete(listener); };
+    }
+
+    /**
+     * Take the current locate-task request exactly once, once the page can act.
+     * @param {(request: any) => boolean} [ready] - can the caller answer it now?
+     * @returns {any} the request taken, or null.
+     */
+    function takeFocusTaskRequest(ready) {
+      const request = focusTaskStore.current;
+      if (!request) return null;
+      if (ready && !ready(request)) return null;
+      focusTaskStore.current = null;
+      return request;
     }
 
     function PanelIcon({ size = 16 }) {
@@ -3413,6 +3881,7 @@ window.__ModuleLoader__.load({
           await loadDetail();
           if (!isCurrent()) return;
           setError(null);
+          invalidateSidebarGoals();
         } catch (cause) {
           if (isCurrent()) setError(cause.message);
         }
@@ -3686,6 +4155,7 @@ window.__ModuleLoader__.load({
       // target task, open the attach dialog with that session already selected.
       // -------------------------------------------------------------------------
       const attachRequest = React.useSyncExternalStore(attachChange, attachRequestSnapshot, attachRequestSnapshot);
+      const focusTaskRequest = React.useSyncExternalStore(focusTaskChange, focusTaskSnapshot, focusTaskSnapshot);
 
       /**
        * Where an attach request should land.
@@ -3739,6 +4209,22 @@ window.__ModuleLoader__.load({
         const request = takeAttachRequest(() => stateRef.current.loadedGraphId === stateRef.current.graphId);
         if (request) armAttach(request);
       }, [attachRequest, graphId, armAttach]);
+
+      React.useEffect(() => {
+        // The sidebar's goal click asks 主线 to locate one task: wait until the
+        // page has its graph list, refresh when the task is newer than the page,
+        // then open the drawer on that task.
+        if (!graphsLoaded || !focusTaskRequest) return;
+        const request = takeFocusTaskRequest(() => graphsLoaded);
+        if (!request) return;
+        setView('today');
+        void (async () => {
+          if (!inventory.some((task) => task?.id === request.taskId)) {
+            await refresh(request.graphId ?? undefined);
+          }
+          await openTask(request.taskId);
+        })();
+      }, [focusTaskRequest, graphsLoaded, inventory, refresh, openTask]);
 
       /**
        * 记一笔 from a today row: open the row's inline input, or submit the line.
@@ -3795,14 +4281,7 @@ window.__ModuleLoader__.load({
 
       const openSession = (sessionId) => {
         if (!sessionId) return;
-        try {
-          if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
-            services.uiWorkspace.openSession(sessionId);
-            return;
-          }
-        } catch {
-          /* service unavailable */
-        }
+        if (openSessionById(sessionId)) return;
         setError('当前环境打不开会话；会话本身没有被改动。');
       };
 
@@ -4508,10 +4987,247 @@ return h('div', { className: 'gg-page' },
     }
 
     // ---------------------------------------------------------------------------
+    // 左侧栏「今日目标」 view + DOM injection
+    // ---------------------------------------------------------------------------
+
+    /** One compact session row: primary status dot + title + status label. */
+    function SidebarSessionRow({ row }) {
+      const label = SIDEBAR_STATUS_LABEL[row.status] ?? row.status;
+      return h('button', {
+        type: 'button',
+        className: 'gg-sb-sess',
+        'data-testid': 'gg-sb-session',
+        'data-session-id': row.sessionId,
+        'data-status': row.status,
+        title: `${row.title} · ${label}`,
+        'aria-label': `${row.title} · ${label}`,
+        onClick: () => { openSessionById(row.sessionId); },
+      },
+      h('span', { className: `gg-sb-dot ${row.status}`, 'aria-hidden': 'true' }),
+      h('span', { className: 'gg-sb-sess-title' }, row.title),
+      h('span', { className: `gg-sb-sess-state ${row.status}` }, label));
+    }
+
+    /**
+     * The sidebar 「今日目标」 section. Reads the host's today snapshot once and
+     * subscribes to DSH's own session catalog, workspace archive set and
+     * `uiSession:sessionStatus` table, so status changes paint without polling.
+     */
+    function SidebarGoals() {
+      const goalsSnapshot = React.useSyncExternalStore(subscribeSidebarGoals, getSidebarGoalsSnapshot, getSidebarGoalsSnapshot);
+      const sessionStatus = React.useSyncExternalStore(subscribeSessionStatus, getSessionStatusSnapshot, getSessionStatusSnapshot);
+      const sessionCatalog = React.useSyncExternalStore(subscribeSessionCatalog, getSessionCatalogSnapshot, getSessionCatalogSnapshot);
+      const workspaceCatalog = React.useSyncExternalStore(subscribeWorkspaceCatalog, getWorkspaceCatalogSnapshot, getWorkspaceCatalogSnapshot);
+      const [filter, setFilter] = React.useState('all');
+      React.useEffect(() => {
+        refreshSidebarGoals();
+        const onVisible = () => {
+          if (typeof document !== 'undefined' && document.hidden === true) return;
+          refreshSidebarGoals();
+        };
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('focus', onVisible);
+        }
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          document.addEventListener('visibilitychange', onVisible);
+        }
+        return () => {
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('focus', onVisible);
+          }
+          if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+            document.removeEventListener('visibilitychange', onVisible);
+          }
+        };
+      }, []);
+      const model = React.useMemo(() => sidebarBuildModel({
+        data: goalsSnapshot.data,
+        catalog: sessionCatalog,
+        statusBySession: sessionStatus,
+        archivedSessionIds: workspaceCatalog?.archivedSessionIds,
+      }), [goalsSnapshot.data, sessionCatalog, sessionStatus, workspaceCatalog]);
+      const view = React.useMemo(() => sidebarFilterModel(model, filter), [model, filter]);
+      const openGoal = (goal) => {
+        requestFocusTask(goal);
+        openPage();
+      };
+      const header = h('div', { className: 'gg-sb-head', 'data-testid': 'gg-sb-head' },
+        h('span', { className: 'gg-sb-head-title' }, `今日目标 · ${model.goalCount}`));
+      const filters = h('div', { className: 'gg-sb-filters', role: 'group', 'aria-label': '按会话状态筛选' },
+        SIDEBAR_FILTERS.map(({ id, label }) => {
+          const count = model.counts[id] ?? 0;
+          const active = filter === id;
+          return h('button', {
+            key: id,
+            type: 'button',
+            className: 'gg-sb-filter',
+            'data-filter': id,
+            'data-testid': `gg-sb-filter-${id}`,
+            'aria-pressed': active ? 'true' : 'false',
+            onClick: () => setFilter(id),
+          },
+          h('span', null, label),
+          h('span', { className: 'gg-sb-fc', 'data-count': String(count) }, String(count)));
+        }));
+      let body;
+      if (goalsSnapshot.status === 'error' && !goalsSnapshot.data) {
+        body = h('div', { className: 'gg-sb-error', 'data-testid': 'gg-sb-error' },
+          h('span', null, '今日目标读取失败'),
+          h('button', { type: 'button', className: 'gg-sb-retry', onClick: () => refreshSidebarGoals() }, '重试'));
+      } else if (!goalsSnapshot.data) {
+        body = h('div', { className: 'gg-sb-empty', 'data-testid': 'gg-sb-loading' },
+          goalsSnapshot.loading ? '读取今日目标…' : '');
+      } else {
+        const parts = [];
+        for (const goal of view.goals) {
+          parts.push(h('div', {
+            key: goal.taskId,
+            className: 'gg-sb-goal',
+            'data-testid': 'gg-sb-goal',
+            'data-task-id': goal.taskId,
+          },
+          h('button', {
+            type: 'button',
+            className: 'gg-sb-goal-btn',
+            'data-testid': 'gg-sb-goal-btn',
+            title: goal.title,
+            onClick: () => openGoal(goal),
+          },
+          h('span', { className: 'gg-sb-goal-title', 'data-testid': 'gg-sb-goal-title' }, goal.title),
+          h('span', { className: 'gg-sb-goal-intent', 'data-testid': 'gg-sb-goal-intent' }, goal.intent || '')),
+          goal.sessions.length
+            ? h('div', { className: 'gg-sb-sessions' },
+              goal.sessions.map((row) => h(SidebarSessionRow, { key: row.key, row })))
+            : null));
+        }
+        if (parts.length === 0 && view.unassociated.length === 0) {
+          parts.push(h('div', { key: 'empty', className: 'gg-sb-empty', 'data-testid': 'gg-sb-empty' },
+            view.filter === 'all'
+              ? (model.goalCount === 0 ? '今天还没有目标' : '今天的目标还没有关联会话')
+              : '没有符合条件的会话'));
+        }
+        if (view.unassociated.length > 0) {
+          parts.push(h('div', {
+            key: 'unassoc',
+            className: 'gg-sb-unassoc',
+            'data-testid': 'gg-sb-unassoc',
+          },
+          h('div', { className: 'gg-sb-group-h', 'data-testid': 'gg-sb-unassoc-head' }, `未关联 · ${view.unassociated.length}`),
+          view.unassociated.map((row) => h(SidebarSessionRow, { key: row.key, row }))));
+        }
+        body = h('div', { className: 'gg-sb-body', 'data-testid': 'gg-sb-body' }, parts);
+      }
+      return h('section', { className: 'gg-sb', 'data-testid': 'gg-sidebar-goals' }, header, filters, body);
+    }
+
+    /** The sidebar host: the region holding the workspace list (`sidebar.workspaces`). */
+    function sidebarHostElement() {
+      if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+      const column = document.querySelector('[data-pane="sidebar"], [class*="sidebarCol"]');
+      if (!column) return null;
+      const slot = typeof column.querySelector === 'function' ? column.querySelector('[data-slot="sidebar.workspaces"]') : null;
+      const area = slot && slot.parentElement
+        ? slot.parentElement
+        : (typeof column.querySelector === 'function' ? column.querySelector('[class*="regionArea"]') : null);
+      if (!area || typeof area.insertBefore !== 'function') return null;
+      return area;
+    }
+
+    const SIDEBAR_MOUNT_KEY = Symbol.for('goal-attention-focus.sidebar-today-goals.mount');
+
+    /**
+     * Inject one 「今日目标」 node into the DSH sidebar above the workspace list
+     * (the `sidebar.workspaces` seat stays untouched). Follows the page's own
+     * DOM mutations to re-seat the node after shell re-renders, and cleans the
+     * root, node and observer up on unload/reload.
+     * @returns {() => void} dispose.
+     */
+    function mountSidebarGoals() {
+      if (typeof document === 'undefined'
+        || typeof MutationObserver !== 'function'
+        || typeof document.createElement !== 'function') {
+        return () => {};
+      }
+      const rootNode = document.body ?? document.documentElement;
+      if (!rootNode || typeof rootNode.appendChild !== 'function') return () => {};
+      const registry = globalThis;
+      const previous = registry[SIDEBAR_MOUNT_KEY];
+      if (typeof previous === 'function') {
+        try { previous(); } catch { /* replace the stale mount */ }
+      }
+      let ReactDOMClient = null;
+      try { ReactDOMClient = require('react-dom/client'); } catch { ReactDOMClient = null; }
+      const createRoot = ReactDOMClient && typeof ReactDOMClient.createRoot === 'function'
+        ? ReactDOMClient.createRoot.bind(ReactDOMClient)
+        : (ReactDOMClient?.default && typeof ReactDOMClient.default.createRoot === 'function'
+          ? ReactDOMClient.default.createRoot.bind(ReactDOMClient.default)
+          : null);
+      if (typeof createRoot !== 'function') return () => {};
+      let disposed = false;
+      let frame = null;
+      const container = document.createElement('div');
+      container.setAttribute('data-gg-sidebar-goals', '');
+      container.setAttribute('data-testid', 'gg-sidebar-goals-host');
+      let root = null;
+      try {
+        root = createRoot(container);
+        root.render(h(SidebarGoals));
+      } catch {
+        try { container.remove?.(); } catch { /* nothing mounted */ }
+        return () => {};
+      }
+      const place = () => {
+        if (disposed) return;
+        const host = sidebarHostElement();
+        if (!host) return;
+        if (container.parentNode !== host || host.firstChild !== container) {
+          host.insertBefore(container, host.firstChild ?? null);
+        }
+      };
+      const schedule = () => {
+        if (disposed || frame !== null) return;
+        if (typeof requestAnimationFrame === 'function') {
+          frame = requestAnimationFrame(() => { frame = null; place(); });
+        } else {
+          place();
+        }
+      };
+      place();
+      let observer = null;
+      try {
+        observer = new MutationObserver((records) => {
+          if (disposed) return;
+          for (const record of records) {
+            if (typeof container.contains === 'function' && container.contains(record.target)) continue;
+            schedule();
+            return;
+          }
+        });
+        observer.observe(rootNode, { childList: true, subtree: true });
+      } catch {
+        observer = null;
+      }
+      const dispose = () => {
+        if (disposed) return;
+        disposed = true;
+        if (frame !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(frame);
+          frame = null;
+        }
+        if (observer) { try { observer.disconnect(); } catch { /* already gone */ } }
+        try { root?.unmount?.(); } catch { /* already unmounted */ }
+        try { container.remove?.(); } catch { /* already detached */ }
+        if (registry[SIDEBAR_MOUNT_KEY] === dispose) delete registry[SIDEBAR_MOUNT_KEY];
+      };
+      registry[SIDEBAR_MOUNT_KEY] = dispose;
+      return dispose;
+    }
+
+    // ---------------------------------------------------------------------------
     // Plugin export
     // ---------------------------------------------------------------------------
 
-    return {
+    const plugin = {
       inject: ['slots', 'uiWorkspace'],
       apply(ctx) {
         ctx.effect(() => installStyles(), 'goal-graph: page stylesheet');
@@ -4532,7 +5248,21 @@ return h('div', { className: 'gg-page' },
         // a profile without the sessions service falls back to the bounded poll.
         ctx.inject(['sessions'], (sessionCtx) => {
           services.sessions = sessionCtx.sessions;
-          return () => { services.sessions = null; };
+          sessionCatalogServiceChanged();
+          return () => {
+            if (services.sessions === sessionCtx.sessions) services.sessions = null;
+            sessionCatalogServiceChanged();
+          };
+        });
+        // The workspace registry carries the archived-session set the sidebar's
+        // 未关联 group hides, exactly like the native workspace browser.
+        ctx.inject(['workspaces'], (workspaceCtx) => {
+          services.workspaces = workspaceCtx.workspaces ?? null;
+          workspaceCatalogServiceChanged();
+          return () => {
+            if (services.workspaces === workspaceCtx.workspaces) services.workspaces = null;
+            workspaceCatalogServiceChanged();
+          };
         });
         // DSH's own completion read/unread table: optional, so a profile without
         // the status package (or an older Web bundle) keeps the old three states.
@@ -4565,7 +5295,21 @@ return h('div', { className: 'gg-page' },
             SessionMenuAttach,
           ),
         );
+        ctx.effect(() => mountSidebarGoals(), 'goal-graph: sidebar today goals');
       },
     };
+    // Test seam (non-enumerable): pure sidebar model checks live in node tests
+    // without exposing anything through the plugin contract.
+    Object.defineProperty(plugin, '__ggSidebarModel', {
+      value: {
+        sidebarPrimaryState,
+        sidebarBuildModel,
+        sidebarFilterModel,
+        sidebarUnassociatedVisible,
+        mountSidebarGoals,
+      },
+      enumerable: false,
+    });
+    return plugin;
   },
 });
