@@ -1,0 +1,773 @@
+// Client-side session state source (issue #43).
+//
+// The session bar/rows derive live running, unread/failed and current labels
+// from DSH's subscribed client session catalog + `uiSession:sessionStatus`
+// table. These tests expand the real client.js with a tiny React stand-in and
+// mutable fake services, proving:
+//   - grouping keeps the existing rule (receipt > waiting/failed > live running
+//     > idle, then unread only while idle) with manual labels pinned;
+//   - running / unread / failed / rename subscriptions repaint immediately and
+//     never trigger another `/sessionbar` host request;
+//   - the fixed 3 s host poll is gone: only a minimized plugin-data fallback
+//     remains, and a hidden page stays quiet;
+//   - missing catalog titles still use the bounded `/sessions/titles` reader
+//     with a per-id cache; attach display text follows current labels.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+
+const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+
+const rawSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = (fn, ms, ...args) => {
+  const timer = rawSetTimeout(fn, ms, ...args);
+  if (typeof timer?.unref === 'function') timer.unref();
+  return timer;
+};
+const rawSetInterval = globalThis.setInterval;
+const recordedIntervals = [];
+globalThis.setInterval = (fn, ms, ...args) => {
+  recordedIntervals.push({ fn, ms });
+  const timer = rawSetInterval(fn, ms, ...args);
+  if (typeof timer?.unref === 'function') timer.unref();
+  return timer;
+};
+const tick = () => new Promise((resolve) => rawSetTimeout(resolve, 0));
+
+// ---------------------------------------------------------------------------
+// Tiny React stand-in (same shape as test/unread-status.test.mjs).
+// ---------------------------------------------------------------------------
+
+function element(type, props, ...children) {
+  const rest = { ...(props ?? {}) };
+  delete rest.children;
+  const flat = children.length === 0 ? props?.children : children.length === 1 ? children[0] : children;
+  return { type, props: { ...rest, children: flat } };
+}
+
+const depsEqual = (left, right) => Array.isArray(left) && Array.isArray(right)
+  && left.length === right.length && left.every((value, index) => Object.is(value, right[index]));
+
+let active = null;
+
+const React = {
+  createElement: element,
+  Fragment: 'Fragment',
+  forwardRef: (render) => ({ $$forwardRef: render }),
+  useState(initial) {
+    const instance = active;
+    const cell = instance.useCell(() => ({ value: typeof initial === 'function' ? initial() : initial }));
+    return [cell.value, (next) => {
+      const value = typeof next === 'function' ? next(cell.value) : next;
+      if (Object.is(value, cell.value)) return;
+      cell.value = value;
+      instance.dirty = true;
+    }];
+  },
+  useRef(initial) { return active.useCell(() => ({ current: initial })); },
+  useMemo(fn, deps) {
+    const cell = active.useCell(() => ({ deps: null, value: undefined, ready: false }));
+    if (!cell.ready || deps === undefined || !depsEqual(cell.deps, deps)) {
+      cell.value = fn();
+      cell.deps = deps;
+      cell.ready = true;
+    }
+    return cell.value;
+  },
+  useCallback(fn, deps) { return React.useMemo(() => fn, deps); },
+  useEffect(fn, deps) { active.useCell(() => ({ deps: null, cleanup: null, mounted: false })); active.queueEffect(fn, deps); },
+  useLayoutEffect(fn, deps) { React.useEffect(fn, deps); },
+  useSyncExternalStore(subscribe, getSnapshot) {
+    const cell = active.useCell(() => ({ subscribe: null, getSnapshot: null, off: null, subscribedTo: null }));
+    cell.subscribe = subscribe;
+    cell.getSnapshot = getSnapshot;
+    active.storeCells.add(cell);
+    return getSnapshot();
+  },
+  useContext: () => null,
+};
+
+class Rendered {
+  constructor(component) {
+    this.component = component;
+    this.instances = new Map();
+    this.effects = [];
+    this.storeCells = new Set();
+    this.dirty = false;
+    this.current = null;
+    this.cursor = 0;
+    this.tree = null;
+    this.render();
+  }
+
+  useCell(create) {
+    const inst = this.current;
+    const index = this.cursor++;
+    if (!(index in inst.hooks)) inst.hooks[index] = create();
+    return inst.hooks[index];
+  }
+
+  queueEffect(fn, deps) {
+    const cell = this.current.hooks[this.cursor - 1];
+    if (!cell.mounted || deps === undefined || !depsEqual(cell.deps, deps)) {
+      cell.deps = deps;
+      cell.mounted = true;
+      this.effects.push({ cell, fn });
+    }
+  }
+
+  renderNode(node, path) {
+    if (node == null || typeof node === 'boolean') return null;
+    if (typeof node === 'string' || typeof node === 'number') return node;
+    if (Array.isArray(node)) {
+      return node.map((child, index) => this.renderNode(child, `${path}[${child?.props?.key ?? index}]`));
+    }
+    if (node.type === 'Fragment') return this.renderNode(node.props.children, path);
+    if (typeof node.type === 'function' || node.type?.$$forwardRef) {
+      let inst = this.instances.get(path);
+      if (!inst) {
+        inst = { hooks: [] };
+        this.instances.set(path, inst);
+      }
+      const previousActive = active;
+      active = this;
+      const previousCurrent = this.current;
+      const previousCursor = this.cursor;
+      this.current = inst;
+      this.cursor = 0;
+      let output;
+      try {
+        output = typeof node.type === 'function'
+          ? node.type(node.props)
+          : node.type.$$forwardRef(node.props, null);
+      } finally {
+        active = previousActive;
+        this.current = previousCurrent;
+        this.cursor = previousCursor;
+      }
+      return this.renderNode(output, `${path}/out`);
+    }
+    const rendered = this.renderNode(node.props?.children, path);
+    return { type: node.type, props: { ...node.props, children: rendered } };
+  }
+
+  syncStoreSubscriptions() {
+    for (const cell of this.storeCells) {
+      if (cell.off && cell.subscribedTo === cell.subscribe) continue;
+      if (typeof cell.off === 'function') {
+        try { cell.off(); } catch { /* ignore */ }
+      }
+      cell.subscribedTo = cell.subscribe;
+      cell.off = cell.subscribe(() => { this.dirty = true; });
+    }
+  }
+
+  renderTree() {
+    this.effects = [];
+    this.storeCells = new Set();
+    const tree = this.renderNode({ type: this.component, props: {} }, 'root');
+    this.syncStoreSubscriptions();
+    return tree;
+  }
+
+  runEffects() {
+    for (const { cell, fn } of this.effects.splice(0)) {
+      if (typeof cell.cleanup === 'function') {
+        try { cell.cleanup(); } catch { /* ignore */ }
+      }
+      const cleanup = fn();
+      cell.cleanup = typeof cleanup === 'function' ? cleanup : null;
+    }
+  }
+
+  render() {
+    for (let pass = 0; pass < 60; pass += 1) {
+      this.dirty = false;
+      this.tree = this.renderTree();
+      this.runEffects();
+      if (!this.dirty) break;
+    }
+    return this;
+  }
+
+  nodes() {
+    const out = [];
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) { node.forEach(walk); return; }
+      out.push(node);
+      walk(node.props?.children);
+    };
+    walk(this.tree);
+    return out;
+  }
+
+  static text(node) {
+    if (node == null || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map((child) => Rendered.text(child)).join('');
+    return Rendered.text(node.props?.children);
+  }
+
+  text(node) { return Rendered.text(node); }
+
+  byTestId(id) { return this.nodes().filter((node) => node.props?.['data-testid'] === id); }
+
+  clickable(pattern) {
+    return this.nodes().find((node) => node.type === 'button' && pattern.test(Rendered.text(node)));
+  }
+}
+
+const within = (root, predicate) => {
+  const stack = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== 'object') continue;
+    if (Array.isArray(node)) { stack.push(...node); continue; }
+    if (predicate(node)) return node;
+    if (node.props?.children) stack.push(node.props.children);
+  }
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// Fake DSH services (client session catalog + status table) and host API.
+// ---------------------------------------------------------------------------
+
+const respond = (data, extra = {}) => ({
+  ok: true,
+  status: 200,
+  json: async () => ({ ok: true, data, ...extra }),
+});
+
+/** Mutable fake of the DSH client `sessions.list` snapshot store. */
+function makeCatalog(initial = {}, phase = 'ready') {
+  const normalize = (id, value) => ({
+    id, displayTitle: id, running: false, blank: false, updatedAt: 1, ...value,
+  });
+  const byId = Object.fromEntries(Object.entries(initial).map(([id, value]) => [id, normalize(id, value)]));
+  let snapshot = { ids: Object.keys(byId), byId, phase, projectionsBySession: {} };
+  const listeners = new Set();
+  const notify = () => { for (const listener of [...listeners]) listener(); };
+  return {
+    list: {
+      getSnapshot: () => snapshot,
+      subscribe(listener) {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    },
+    listenerCount: () => listeners.size,
+    set(sessionId, patch) {
+      const current = snapshot.byId[sessionId];
+      const summary = normalize(sessionId, { ...(current ?? {}), ...patch });
+      snapshot = {
+        ...snapshot,
+        ids: snapshot.ids.includes(sessionId) ? snapshot.ids : [...snapshot.ids, sessionId],
+        byId: { ...snapshot.byId, [sessionId]: summary },
+      };
+      notify();
+    },
+    remove(sessionId) {
+      const byId = { ...snapshot.byId };
+      delete byId[sessionId];
+      snapshot = { ...snapshot, ids: snapshot.ids.filter((id) => id !== sessionId), byId };
+      notify();
+    },
+    setPhase(nextPhase) {
+      snapshot = { ...snapshot, phase: nextPhase };
+      notify();
+    },
+  };
+}
+
+/** Mutable fake of the real `uiSession:sessionStatus` table. */
+function makeSessionStatus(initial = {}) {
+  const normalize = (value) => ({
+    running: false, pendingInteraction: undefined, completionUnread: false, completionFailed: false, ...value,
+  });
+  let snapshot = new Map(Object.entries(initial).map(([id, value]) => [id, normalize(value)]));
+  const listeners = new Set();
+  return {
+    getSnapshot: () => snapshot,
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    listenerCount: () => listeners.size,
+    set(sessionId, patch) {
+      const next = new Map(snapshot);
+      next.set(sessionId, normalize({ ...(next.get(sessionId) ?? {}), ...patch }));
+      snapshot = next;
+      for (const listener of [...listeners]) listener();
+    },
+    remove(sessionId) {
+      const next = new Map(snapshot);
+      next.delete(sessionId);
+      snapshot = next;
+      for (const listener of [...listeners]) listener();
+    },
+  };
+}
+
+function makeWorld() {
+  const now = 1_700_000_000_000;
+  const task = (id, title) => ({
+    id, graphId: 'g1', title, status: 'todo', parentId: null, sortKey: id, touchDays: 0,
+    parkedAt: null, collapsed: false, updatedAt: 1, createdAt: 1,
+  });
+  const tasks = [
+    task('t-run', '在跑任务'),
+    task('t-wait', '等你任务'),
+    task('t-unread', '待读任务'),
+    task('t-fail', '失败任务'),
+    task('t-idle', '空闲任务'),
+    task('t-manual', '手动名任务'),
+    task('t-auto', '自动标题任务'),
+    task('t-orphan', '孤儿会话任务'),
+  ];
+  const executor = (id, taskId, sessionId, label, state, labelSource = 'manual') => ({
+    id, taskId, kind: 'session', sessionId, personId: null, label, labelSource,
+    intent: '', state, note: '', orphaned: false, lastActiveAt: now, createdAt: now, updatedAt: now,
+  });
+  const executors = [
+    executor('e-run', 't-run', 's2', '旧在跑标签', 'idle', 'title'),
+    executor('e-wait', 't-wait', 's3', '等你会话', 'waiting'),
+    executor('e-unread', 't-unread', 's1', '跑完未读', 'idle'),
+    executor('e-fail', 't-fail', 's4', '失败会话', 'idle'),
+    executor('e-idle', 't-idle', 's5', '空闲会话', 'idle'),
+    executor('e-manual', 't-manual', 's7', '人工写好的名字', 'idle'),
+    executor('e-auto', 't-auto', 's8', '旧标签', 'idle', 'title'),
+    executor('e-orphan', 't-orphan', 's9', '孤儿旧标签', 'idle', 'title'),
+  ];
+  const byId = new Map(executors.map((row) => [row.id, row]));
+  const barRow = (id, extra = {}) => {
+    const row = byId.get(id);
+    return {
+      ...row,
+      displayLabel: row.label,
+      taskTitle: tasks.find((item) => item.id === row.taskId).title,
+      taskStatus: 'todo',
+      graphId: 'g1',
+      receipt: null,
+      liveRunning: null,
+      liveExists: null,
+      ...extra,
+    };
+  };
+  return {
+    graphId: 'g1',
+    graphs: [{ id: 'g1', name: '状态来源测试图', kind: 'goal', createdAt: 1, updatedAt: 1, archivedAt: null }],
+    tasks,
+    links: [],
+    executors,
+    todayRows: tasks.map((item, index) => ({
+      id: `row-${index}`, taskId: item.id, task: item, order: tasks.length - index, pushed: false, intent: '', source: 'manual',
+    })),
+    taskEvents: {
+      't-auto': [{
+        id: 'ev-attach', taskId: 't-auto', kind: 'attach', actor: 'human', at: now, day: '2027-01-01',
+        refId: 'e-auto', text: '添加「旧标签」',
+      }],
+    },
+    // Plugin-only /sessionbar shape: stored fallback groups, no live reads.
+    bar: {
+      groups: {
+        waiting: [barRow('e-wait', { receipt: { id: 'r1', at: now, text: '看一下' } })],
+        running: [],
+        idle: [barRow('e-run'), barRow('e-unread'), barRow('e-fail'), barRow('e-idle'), barRow('e-manual'), barRow('e-auto'), barRow('e-orphan')],
+      },
+      counts: { waiting: 1, running: 0, idle: 7 },
+    },
+    titles: {},
+    pendingTitles: [],
+    calls: [],
+    titleCalls: [],
+  };
+}
+
+function fakeFetch(world) {
+  return async (url, init = {}) => {
+    await tick();
+    const parsed = new URL(String(url), 'http://127.0.0.1:8050/');
+    const path = parsed.pathname.replace(/^\/goal-graph\/api/, '');
+    const method = String(init.method ?? 'GET').toUpperCase();
+    world.calls.push({ path, method, query: parsed.search });
+    if (method === 'GET' && path === '/graphs') return respond(world.graphs);
+    if (method === 'GET' && path === `/graphs/${world.graphId}/board`) {
+      return respond({
+        graph: world.graphs[0], tasks: world.tasks, links: world.links,
+        executors: world.executors, events: world.taskEvents,
+      });
+    }
+    if (method === 'GET' && path === '/today') {
+      if (parsed.searchParams.has('date')) return respond([]);
+      return respond(world.todayRows, { next: [], blocked: [] });
+    }
+    if (method === 'GET' && path === '/inbox') return respond([]);
+    if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
+    if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
+    if (method === 'GET' && path === '/sessions/titles') {
+      const ids = (parsed.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+      world.titleCalls.push(ids);
+      const titles = Object.fromEntries(ids.filter((id) => typeof world.titles[id] === 'string').map((id) => [id, world.titles[id]]));
+      const pending = world.pendingTitles.filter((id) => ids.includes(id));
+      return respond({ titles, pending });
+    }
+    if (method === 'GET' && path === '/sessionbar') return respond(world.bar);
+    if (method === 'GET' && /^\/tasks\/[^/]+$/.test(path)) {
+      const id = path.split('/').pop();
+      return respond({
+        task: world.tasks.find((item) => item.id === id),
+        events: world.taskEvents?.[id] ?? [],
+        ancestors: [], blocked: false, upstream: [],
+      });
+    }
+    if (method === 'GET' && /^\/tasks\/[^/]+$/.test(path)) return respond({ events: [], ancestors: [], blocked: false });
+    return respond(null);
+  };
+}
+
+function makeDocument() {
+  const listeners = new Map();
+  return {
+    baseURI: 'http://127.0.0.1:8050/',
+    hidden: false,
+    querySelector: () => null,
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+    dispatch(type) { for (const fn of [...(listeners.get(type) ?? [])]) fn(); },
+    createElement: () => ({ dataset: {}, textContent: '', remove() {} }),
+    head: { append() {} },
+  };
+}
+
+async function loadPage(world, { catalog = undefined, status = undefined } = {}) {
+  let entry = null;
+  globalThis.window = { __ModuleLoader__: { load: (value) => { entry = value; } } };
+  globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
+  globalThis.fetch = fakeFetch(world);
+  globalThis.document = makeDocument();
+  new Function('window', 'document', 'globalThis', clientSource)(globalThis.window, globalThis.document, globalThis);
+  assert.ok(entry, 'client.js registers itself');
+  const module = entry.factory((name) => {
+    assert.equal(name, 'react');
+    return React;
+  });
+  let Page = null;
+  const slots = {
+    register: (meta, value) => {
+      if (meta?.name === 'main') Page = value;
+      return () => {};
+    },
+    inject: (name, fn) => {
+      const returned = fn();
+      if (name === 'main' && returned?.next) returned.next();
+    },
+  };
+  module.apply({
+    slots,
+    get: () => null,
+    effect: (fn) => { fn(); return () => {}; },
+    inject: (deps, fn) => {
+      const scope = { uiWorkspace: null };
+      if (Array.isArray(deps) && deps.includes('sessions') && catalog) scope.sessions = catalog;
+      if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) {
+        if (status) scope.uiSession = { sessionStatus: status };
+      }
+      return fn(scope);
+    },
+  });
+  assert.equal(typeof Page, 'function');
+  return Page;
+}
+
+async function mount(world, options) {
+  const Page = await loadPage(world, options);
+  const page = new Rendered(Page);
+  for (let turn = 0; turn < 30; turn += 1) {
+    await tick();
+    page.render();
+  }
+  return page;
+}
+
+const settle = async (page, turns = 20) => {
+  for (let turn = 0; turn < turns; turn += 1) {
+    await tick();
+    page.render();
+  }
+};
+
+const statusSnapshot = () => makeSessionStatus({
+  s1: { running: false, completionUnread: true },
+  s2: { running: true },
+  s3: { running: true },
+  s4: { running: false, completionUnread: true, completionFailed: true },
+  s5: { running: false },
+  s7: { running: false },
+  s8: { running: false },
+});
+
+const catalogSnapshot = () => makeCatalog({
+  s1: { title: '跑完未读' },
+  s2: { title: '在跑任务会话', running: true },
+  s3: { title: '等你会话', running: true },
+  s4: { title: '失败会话' },
+  s5: { title: '空闲会话' },
+  s7: { title: '改名后的标题' },
+  s8: { title: '新标题。第二句' },
+});
+
+const sessionbarCalls = (world) => world.calls.filter((call) => call.path === '/sessionbar').length;
+const barNode = (page) => page.nodes().find((node) => String(node.props?.className ?? '').includes('gg-bar-sessions'));
+const barRow = (page, name) => page.byTestId('gg-srow').find((node) => {
+  const label = within(node, (child) => String(child.props?.className ?? '').split(/\s+/).includes('gg-l'));
+  return Boolean(label) && page.text(label) === name;
+});
+const headingsOf = (page) => {
+  const headings = [];
+  const collect = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) { node.forEach(collect); return; }
+    if (node.type === 'h4') headings.push(page.text(node));
+    collect(node.props?.children);
+  };
+  collect(barNode(page));
+  return headings;
+};
+const todayRowOf = (page, taskId) => page.byTestId('gg-day-row').find((node) => node.props['data-task-id'] === taskId);
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test('initial bar derives live running, unread/failed and labels from the client catalog + status table', async () => {
+  recordedIntervals.length = 0;
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+
+  assert.equal(sessionbarCalls(world), 1, 'one plugin-data read on mount, no polling burst');
+  assert.equal(catalog.listenerCount(), 1, 'Page subscribed to the DSH client session catalog');
+  assert.equal(status.listenerCount(), 1, 'Page subscribed to the DSH session status table');
+  assert.deepEqual(headingsOf(page), ['等你 · 1', '在跑 · 1', '待读 · 2', '空闲 · 4']);
+  assert.equal(page.text(page.byTestId('gg-session-summary')[0]), '1 等你 · 1 在跑 · 2 待读 · 4 空闲');
+
+  // 在跑 comes from the client catalog even though the host fallback put it in idle.
+  const runningRow = barRow(page, '在跑任务会话');
+  assert.ok(runningRow, 'auto label follows the catalog title');
+  assert.equal(runningRow.props['data-group'], 'running');
+  // Receipt/waiting keeps priority over live running.
+  const waitingRow = barRow(page, '等你会话');
+  assert.equal(waitingRow.props['data-group'], 'waiting');
+  assert.match(page.text(waitingRow), /有回执/);
+  // Idle + unread/failed is 待读; manual label stays pinned.
+  const unreadRow = barRow(page, '跑完未读');
+  assert.equal(unreadRow.props['data-group'], 'unread');
+  const failedRow = barRow(page, '失败会话');
+  assert.equal(failedRow.props['data-group'], 'unread');
+  const manualRow = barRow(page, '人工写好的名字');
+  assert.equal(manualRow.props['data-group'], 'idle');
+  assert.equal(page.text(manualRow).includes('改名后的标题'), false, 'manual label is never overwritten');
+  const autoRow = barRow(page, '新标题');
+  assert.ok(autoRow, 'auto label folds the catalog title to its first sentence');
+  assert.equal(autoRow.props['data-group'], 'idle');
+  const orphanRow = barRow(page, '孤儿旧标签');
+  assert.ok(orphanRow, 'an orphaned session keeps its stored label');
+  assert.equal(orphanRow.props['data-group'], 'idle');
+
+  // Today chips/tags use the same derived groups and labels.
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-unread'))), '跑完未读 · 待读');
+  assert.equal(statusOf(page, todayRowOf(page, 't-run')).props['data-group'], 'running');
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-wait'))), '等你会话 · 等你');
+  assert.equal(page.text(within(todayRowOf(page, 't-auto'), (node) => node.props?.['data-testid'] === 'gg-exec-status')), '新标题 · 空闲');
+  const failedTag = within(todayRowOf(page, 't-fail'), (node) => node.props?.['data-testid'] === 'gg-day-unread');
+  assert.ok(failedTag);
+  assert.equal(failedTag.props.title, '跑完还没看，最近一次执行失败');
+  assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread') !== null, true);
+
+  // The old fixed 3 s host poll is gone; only the slow plugin-data fallback remains.
+  assert.equal(recordedIntervals.some((entry) => entry.ms === 3000), false, 'no fixed 3 s poll');
+  assert.equal(recordedIntervals.some((entry) => entry.ms === 30_000), true, 'the minimized plugin-data fallback remains');
+});
+
+function statusOf(page, rowNode) {
+  return within(rowNode, (node) => node.props?.['data-testid'] === 'gg-exec-status');
+}
+
+test('catalog and status subscriptions repaint running/unread/failed immediately without another /sessionbar read', async () => {
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+  const initialCalls = sessionbarCalls(world);
+
+  // Catalog running change (running -> idle).
+  catalog.set('s2', { running: false });
+  status.set('s2', { running: false });
+  assert.equal(page.dirty, true);
+  page.render();
+  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'idle');
+  assert.equal(headingsOf(page).some((heading) => heading.startsWith('在跑')), false);
+  assert.equal(sessionbarCalls(world), initialCalls, 'live running never asks the host');
+
+  // Status table running bit is preferred over the catalog summary (as in dsh-better-workspace).
+  status.set('s5', { running: true });
+  assert.equal(page.dirty, true);
+  page.render();
+  assert.equal(headingsOf(page).some((heading) => heading === '在跑 · 1'), true);
+  assert.equal(barRow(page, '空闲会话').props['data-group'], 'running');
+  status.set('s5', { running: false });
+  page.render();
+  assert.equal(barRow(page, '空闲会话').props['data-group'], 'idle');
+
+  // Unread completion acknowledged -> 待读 disappears without a host read.
+  status.set('s1', { completionUnread: false });
+  page.render();
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-unread'))), '跑完未读 · 空闲');
+  assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
+  assert.equal(barRow(page, '跑完未读').props['data-group'], 'idle');
+
+  // Failure flag updates the 待读 tooltip; removing unread clears it.
+  status.set('s1', { completionUnread: true, completionFailed: true });
+  page.render();
+  assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread').props.title,
+    '跑完还没看，最近一次执行失败');
+  status.set('s1', { completionUnread: false, completionFailed: false });
+  page.render();
+  assert.equal(within(todayRowOf(page, 't-unread'), (node) => node.props?.['data-testid'] === 'gg-day-unread'), null);
+
+  // Session removed from the catalog: orphaned, idle, stored label kept.
+  catalog.remove('s2');
+  page.render();
+  assert.equal(barRow(page, '旧在跑标签').props['data-group'], 'idle');
+  assert.equal(barRow(page, '旧在跑标签') !== undefined, true);
+  assert.equal(sessionbarCalls(world), initialCalls, 'zero host reads for any live state change');
+});
+
+test('catalog renames follow on the bar, today chip and timeline attach text while manual labels stay pinned', async () => {
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+
+  catalog.set('s8', { title: '新的会话标题。后面一句' });
+  assert.equal(page.dirty, true);
+  page.render();
+  assert.ok(barRow(page, '新的会话标题'), 'bar row follows the new catalog title');
+  assert.equal(barRow(page, '旧标签'), undefined, 'old auto label is replaced');
+  assert.equal(page.text(within(todayRowOf(page, 't-auto'), (node) => node.props?.['data-testid'] === 'gg-exec-status')),
+    '新的会话标题 · 空闲', 'today chip follows the rename');
+
+  // Open the drawer: its attach event renders the read-time displayText.
+  within(todayRowOf(page, 't-auto'), (node) => node.props?.className === 'gg-day-main').props.onClick();
+  await settle(page);
+  const drawer = page.byTestId('gg-drawer')[0];
+  assert.ok(drawer, 'drawer opens');
+  assert.ok(page.text(drawer).includes('添加「新的会话标题」'), 'attach display text follows the current label');
+  assert.equal(page.text(drawer).includes('添加「旧标签」'), false);
+
+  // Close the drawer (the bar stays scoped to its task while open).
+  page.nodes().find((node) => node.type === 'button' && node.props?.['aria-label'] === '关闭')?.props.onClick();
+  page.render();
+  // Manual label survives another rename.
+  catalog.set('s7', { title: '又改了一个标题' });
+  page.render();
+  assert.ok(barRow(page, '人工写好的名字'));
+  assert.equal(barRow(page, '又改了一个标题'), undefined);
+});
+
+test('a mounted session without a catalog title uses the bounded /sessions/titles fallback once and caches it', async () => {
+  const world = makeWorld();
+  world.executors = [world.executors.find((row) => row.id === 'e-auto'), world.executors.find((row) => row.id === 'e-manual')];
+  world.tasks = world.tasks.filter((task) => task.id === 't-auto' || task.id === 't-manual');
+  world.todayRows = world.todayRows.filter((row) => row.taskId === 't-auto' || row.taskId === 't-manual');
+  world.bar = {
+    groups: {
+      waiting: [],
+      running: [],
+      idle: [
+        { ...world.executors[0], displayLabel: '旧标签', taskTitle: '自动标题任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
+        { ...world.executors[1], displayLabel: '人工写好的名字', taskTitle: '手动名任务', taskStatus: 'todo', graphId: 'g1', receipt: null, liveRunning: null, liveExists: null },
+      ],
+    },
+    counts: { waiting: 0, running: 0, idle: 2 },
+  };
+  world.titles = { s8: '日志标题。后一句' };
+  const catalog = makeCatalog({
+    s8: { title: undefined, displayTitle: 'gg-workspace-test', running: false },
+    s7: { title: undefined, displayTitle: 'gg-workspace-test', running: false },
+  });
+  const status = makeSessionStatus({ s8: {}, s7: {} });
+  const page = await mount(world, { catalog, status });
+
+  assert.equal(world.titleCalls.length, 1, 'one bounded title read for the auto-labelled session');
+  assert.deepEqual(world.titleCalls[0], ['s8'], 'manual labels and titled catalog sessions are not asked');
+  assert.ok(barRow(page, '日志标题'), 'the bounded title becomes the display label');
+  assert.ok(barRow(page, '人工写好的名字'), 'manual label stays');
+  assert.equal(world.titleCalls.length, 1);
+
+  // Another catalog change within the TTL does not re-ask.
+  catalog.set('s8', { updatedAt: 2 });
+  page.render();
+  await settle(page, 5);
+  assert.equal(world.titleCalls.length, 1, 'the title cache prevents repeated reads');
+  assert.equal(sessionbarCalls(world), 1, 'the title fallback does not poll /sessionbar');
+});
+
+test('the minimized plugin-data fallback refreshes receipt/mount data and pauses while hidden', async () => {
+  recordedIntervals.length = 0;
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+  const initialCalls = sessionbarCalls(world);
+  const interval = recordedIntervals.find((entry) => entry.ms === 30_000);
+  assert.ok(interval, 'plugin-data fallback interval exists');
+
+  // New receipt written by a tool/another tab: the slow fallback picks it up.
+  const row = { ...world.bar.groups.idle[0], taskId: 't-idle', receipt: { id: 'r2', at: 1, text: '新回执' } };
+  world.bar = {
+    groups: {
+      waiting: [...world.bar.groups.waiting, row],
+      running: [],
+      idle: world.bar.groups.idle.filter((item) => item.taskId !== 't-idle'),
+    },
+    counts: { waiting: 2, running: 0, idle: 6 },
+  };
+  const todayCallsBefore = world.calls.filter((call) => call.path === '/today').length;
+  interval.fn();
+  await settle(page, 8);
+  assert.equal(sessionbarCalls(world), initialCalls + 1, 'the fallback refreshes only the plugin bar');
+  assert.equal(world.calls.filter((call) => call.path === '/today').length, todayCallsBefore, 'no full page refresh');
+  assert.equal(headingsOf(page)[0], '等你 · 2');
+  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'waiting');
+  assert.match(page.text(barRow(page, '在跑任务会话')), /有回执/);
+
+  // Hidden page does not poll; becoming visible catches up immediately.
+  document.hidden = true;
+  interval.fn();
+  await settle(page, 4);
+  assert.equal(sessionbarCalls(world), initialCalls + 1, 'a hidden page stays quiet');
+  document.hidden = false;
+  document.dispatch('visibilitychange');
+  await settle(page, 8);
+  assert.equal(sessionbarCalls(world), initialCalls + 2, 'becoming visible catches up');
+});
+
+test('without the status table the client catalog still drives live running', async () => {
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const page = await mount(world, { catalog, status: null });
+  assert.equal(headingsOf(page)[1], '在跑 · 1');
+  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'running');
+  catalog.set('s2', { running: false });
+  page.render();
+  assert.equal(barRow(page, '在跑任务会话').props['data-group'], 'idle');
+  assert.equal(sessionbarCalls(world), 1);
+});

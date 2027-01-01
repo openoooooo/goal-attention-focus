@@ -1,22 +1,25 @@
 /**
- * The session bar: every mounted session with the state it is in right now.
+ * The session bar's plugin-owned rows: every mounted session with the state the
+ * plugin itself stores, grouped for the client.
  *
- * Groups follow HANDOFF §3.2: **等你** (a receipt, or the session is blocked on
- * the human), **在跑**, **空闲**. A session with an unread receipt is never
- * listed as running (the prototype fixed that bug); its receipt comes first.
+ * Live running / unread / failed state is a DSH client fact now: the browser
+ * reads it from the subscribed client session catalog and the
+ * `uiSession:sessionStatus` table, so this endpoint never calls the Host session
+ * list or title reader on each poll (issue #43). The groups here are the
+ * stored-state fallback the client starts from (and keeps when the client-side
+ * catalog is unavailable): a receipt wins, then a declared `waiting`/`failed`,
+ * then a stored `running`, then idle.
  *
- * "Right now" comes from the Host session list, read once per request and never
- * stored: a mount records what the human/session declared, while `running` is a
- * live fact that changes without our participation. The live read is a hint
- * (REQUIREMENT-v4 §7): it never overrides a receipt, `waiting` or `failed`.
+ * Receipt rows for tasks without a mount stay here too: a receipt is
+ * plugin-owned data and must remain reachable from the bar (HANDOFF §3.2).
  */
 const GROUPS = ['waiting', 'running', 'idle'];
 
 /**
- * The group one row belongs to, by the contract in HANDOFF §3.2 / issue #10:
- * a receipt wins, then a declared `waiting`/`failed`, then live running, then
- * idle. When the live list could not be read, a stored `running` keeps its old
- * meaning so the bar never goes blank or lies about a session it cannot see.
+ * The fallback group one row belongs to when no live client state is known:
+ * a receipt wins, then a declared `waiting`/`failed`, then a stored `running`,
+ * then idle. The browser applies live running and unread on top of this
+ * (issue #43).
  * @param {object} row - one bar row (executor or receipt-only).
  * @returns {'waiting'|'running'|'idle'} the group.
  */
@@ -31,17 +34,22 @@ function groupOf(row) {
 export class SessionBar {
   /**
    * @param {import('./service.mjs').GoalGraphService} service - the graph service.
-   * @param {import('./executors.mjs').ExecutorService} executors - mounts.
+   * @param {import('./executors.mjs').ExecutorService} _executors - kept for the
+   *   composition signature; live session reads no longer happen here.
    * @param {import('./receipts.mjs').ReceiptService} receipts - receipts.
    */
-  constructor(service, executors, receipts) {
+  constructor(service, _executors, receipts) {
     this.service = service;
-    this.executors = executors;
     this.receipts = receipts;
   }
 
   /**
    * Every mount of one graph (default: every graph), grouped and sorted.
+   *
+   * This is plugin-owned data only (executors, tasks, pending receipts). It
+   * never awaits the Host session list or title reads: the browser merges its
+   * live DSH client catalog and status table over the same rows without a
+   * per-poll Host read (issue #43).
    * @param {{graphId?: string}} [filter] - limit to one graph.
    * @returns {Promise<{groups: Record<string, object[]>, counts: Record<string, number>}>} the bar.
    */
@@ -55,36 +63,23 @@ export class SessionBar {
       if (!task) continue;
       if (filter.graphId && task.graphId !== filter.graphId) continue;
       const receipt = this.receipts.pendingOf(task.id);
+      const label = executor.label;
       rows.push({
         ...executor,
+        // The stored label is the fallback; the browser derives the current
+        // display name from the subscribed DSH client session catalog, and a
+        // bounded `/sessions/titles` read fills any title the catalog lacks.
+        label,
+        displayLabel: label,
         taskTitle: task.title,
         taskStatus: task.status,
         graphId: task.graphId,
         receipt: receipt ? { id: receipt.id, at: receipt.at, text: receipt.text } : null,
+        // Live existence/running is derived on the client from the DSH client
+        // catalog; null means "unknown here, use live state or stored fallback".
+        liveRunning: null,
+        liveExists: null,
       });
-    }
-    // Read the Host session list only when a mount is a session. A human mount
-    // or an empty bar has no live row to ask about (and a graph with nothing
-    // mounted must not pay for a session-list read on every poll). `null` means
-    // the read failed: grouping then falls back to the stored state instead of
-    // answering 500 or pretending every session is idle.
-    const hasSession = rows.some((row) => typeof row.sessionId === 'string' && row.sessionId !== '');
-    const live = hasSession ? await this.executors.liveSessions() : null;
-    // Annotate only when a mount is a session; a failed read leaves
-    // `liveRunning`/`liveExists` null so grouping can fall back to the stored
-    // state. These fields are derived per request, never persisted.
-    // Auto labels follow the current session title at read time (stored rows
-    // are never rewritten by a poll). Manual labels, orphaned sessions and
-    // failed/empty title reads keep the stored label.
-    const displayLabels = await this.executors.displayLabels(rows, live);
-    for (const row of rows) {
-      const isSession = typeof row.sessionId === 'string' && row.sessionId !== '';
-      const liveRow = isSession ? live?.get(row.sessionId) : undefined;
-      row.liveRunning = isSession ? (live === null ? null : liveRow?.running === true) : null;
-      row.liveExists = isSession ? (live === null ? null : liveRow !== undefined) : null;
-      const label = displayLabels.get(row.id) ?? row.label;
-      row.label = label;
-      row.displayLabel = label;
     }
     // A receipt is a reason to look at the bar even when nothing is mounted on
     // the task (a receipt can be written by the human, by a tool, or after the

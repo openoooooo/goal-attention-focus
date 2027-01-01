@@ -292,7 +292,7 @@ async function main() {
     await page.screenshot({ path: `${SHOTS}/after-tree-expanded.png` });
     log(`PASS collapse persisted across reload; expand after reload ${expandAfterReload}ms`);
 
-    // 5. Ten real 3 s bar polls: title reads stay sequential and bounded.
+    // 5. A 31 s page stay: no 3 s host poll, hot endpoints stay plugin-only.
     await openView(page, '今日');
     await page.locator('.gg-bar-sessions').waitFor({ timeout: 6000 });
     const statsBeforePolls = readStats();
@@ -309,9 +309,8 @@ async function main() {
     const statsAfterPolls = readStats();
     const pollBatches = statsAfterPolls.batches.slice(beforeBatches);
     const ourBatches = pollBatches.filter((batch) => batch.ids.some((id) => sessionIds.includes(id)));
-    assert.ok(barPolls >= 8, `the client polled /sessionbar during the 10 poll window (${barPolls} polls)`);
-    assert.ok(ourBatches.length > 0, 'the slow title reader was exercised during the poll window');
-    assert.ok(ourBatches.length <= 8, `slow title reads did not accumulate over 10 polls (${ourBatches.length} batches)`);
+    assert.ok(barPolls <= 1, `no fixed 3 s bar polling: ${barPolls} /sessionbar reads in 31 s`);
+    assert.ok(ourBatches.length <= 8, `slow title reads did not accumulate during the window (${ourBatches.length} batches)`);
     assert.ok(ourBatches.every((batch) => batch.active <= 1), `slow title reads never overlap: ${JSON.stringify(ourBatches.map((b) => b.active))}`);
     assert.ok(ourBatches.every((batch) => batch.ids.length > 0 && batch.ids.length <= 8), 'each observation stays within one chunk of 8 ids');
     assert.ok(ourBatches.every((batch) => batch.ids.every((id) => sessionIds.includes(id))), 'only mounted sessions are read');
@@ -320,56 +319,56 @@ async function main() {
     ));
     const slowestHot = hotDuringPolls.reduce((max, entry) => Math.max(max, entry.ms), 0);
     assert.ok(slowestHot < 500, `hot requests stayed < 500 ms during polls (slowest ${slowestHot} ms)`);
-    log(`PASS 10 poll window: ${barPolls} /sessionbar polls, ${ourBatches.length} slow title batches, max concurrency 1, slowest hot response ${slowestHot}ms`);
+    log(`PASS 31 s window: ${barPolls} /sessionbar reads, ${ourBatches.length} slow title batches, max concurrency 1, slowest hot response ${slowestHot}ms`);
     void slowSnapshotFrom;
 
-    // Wait for any background read to settle before renaming.
     await until('background title reads settle', async () => readStats().active === 0, { timeout: 8000 });
 
-    // 6. Rename in the fixture: manual label stays, auto labels follow after TTL.
-    const renamedTitles = Object.fromEntries(sessionIds.map((id, index) => [id, `改名标题 ${String(index + 1).padStart(2, '0')}`]));
-    setFixture({ delayMs: 300, titles: renamedTitles });
+    // 6. The host endpoints stay plugin-only now (issue #43): stored labels stay
+    //    put, no request waits on or triggers a title fold, and manual labels
+    //    are pinned. The browser derives live labels from DSH's client catalog
+    //    (real rename coverage: test/session-catalog.test.mjs + issue #43 checks).
+    const statsBeforeReads = readStats();
     const labelOf = async () => {
       const bar = (await api(page, `/sessionbar?graphId=${graph.id}`)).json.data;
-      return Object.fromEntries(Object.values(bar.groups).flat().map((row) => [row.id, row.label]));
+      return Object.fromEntries(Object.values(bar.groups).flat().map((row) => [row.id, row]));
     };
-    const beforeRename = await labelOf();
-    assert.equal(beforeRename[manualMount.id], '人工写好的名字');
-    assert.ok(autoMounts.every((mount) => beforeRename[mount.id] === initialTitles[mount.sessionId]));
+    const pluginRows = await labelOf();
+    assert.equal(pluginRows[manualMount.id].label, '人工写好的名字');
+    assert.ok(autoMounts.every((mount) => pluginRows[mount.id].label === initialTitles[mount.sessionId]),
+      'host /sessionbar keeps stored labels; live title reads are client-side');
+    assert.ok(Object.values(pluginRows).every((row) => row.liveRunning === null), 'no live status is read by the host endpoint');
 
-    const renameWait = await until('auto labels follow the rename while the manual one stays pinned', async () => {
-      const labels = await labelOf();
-      return labels[manualMount.id] === '人工写好的名字'
-        && autoMounts.every((mount) => labels[mount.id] === renamedTitles[mount.sessionId]);
-    }, { timeout: 30_000, every: 500 });
-    log(`PASS auto labels followed rename after ${renameWait}ms`);
-
-    const boardAfterRename = (await api(page, `/graphs/${graph.id}/board`)).json.data;
+    const boardAfter = (await api(page, `/graphs/${graph.id}/board`)).json.data;
     for (const mount of autoMounts) {
-      const row = boardAfterRename.executors.find((item) => item.id === mount.id);
-      assert.equal(row.label, renamedTitles[mount.sessionId], `auto label ${mount.label} follows rename`);
-      assert.equal(row.labelSource, 'title', 'following a rename does not change labelSource');
+      const row = boardAfter.executors.find((item) => item.id === mount.id);
+      assert.equal(row.label, initialTitles[mount.sessionId], `stored auto label ${mount.label} stays on the board`);
+      assert.equal(row.labelSource, 'title', 'the stored row keeps its label source');
+      assert.equal(row.displayLabel, undefined);
     }
-    const manualAfterRename = boardAfterRename.executors.find((item) => item.id === manualMount.id);
-    assert.equal(manualAfterRename.label, '人工写好的名字');
-    assert.equal(manualAfterRename.labelSource, 'manual');
+    assert.equal(boardAfter.executors.find((item) => item.id === manualMount.id).label, '人工写好的名字');
 
-    // Stored attach events keep the add-time text; only the read-time display follows.
+    // Stored attach events keep the add-time text; the browser renders the
+    // current label at read time (host events stay raw).
     const detail = (await api(page, `/tasks/${parent.id}`)).json.data;
     const attachManual = detail.events.find((event) => event.kind === 'attach' && event.refId === manualMount.id);
     assert.equal(attachManual.text, '添加「人工写好的名字」');
-    assert.equal(attachManual.displayText, '添加「人工写好的名字」');
+    assert.equal(attachManual.displayText, undefined);
     const autoOnParent = autoMounts.find((mount) => mount.taskId === parent.id);
     const attachAuto = detail.events.find((event) => event.kind === 'attach' && event.refId === autoOnParent.id);
     assert.equal(attachAuto.text, `添加「${initialTitles[autoOnParent.sessionId]}」`, 'the stored event keeps its historical text');
-    assert.equal(attachAuto.displayText, `添加「${renamedTitles[autoOnParent.sessionId]}」`, 'the read-time view follows the rename');
+    assert.equal(attachAuto.displayText, undefined, 'the host returns stored events; the browser decorates them');
+    const statsAfterReads = readStats();
+    assert.equal(statsAfterReads.calls, statsBeforeReads.calls,
+      'serialized/board calls trigger no title read now');
 
-    // The visible session bar carries both the renamed auto label and the manual one.
-    await until('the session bar repaints renamed and manual labels', async () => {
+    // The visible session bar shows all mounted rows and keeps the manual label.
+    await until('the session bar shows the mounted rows and the manual label', async () => {
+      const rows = await page.locator('.gg-bar-sessions .gg-srow').count();
       const text = await page.locator('.gg-bar-sessions').innerText().catch(() => '');
-      return text.includes(renamedTitles[autoOnParent.sessionId]) && text.includes('人工写好的名字');
+      return rows === 21 && text.includes('人工写好的名字');
     }, { timeout: 10_000, every: 300 });
-    await page.screenshot({ path: `${SHOTS}/after-renamed-bar.png` });
+    await page.screenshot({ path: `${SHOTS}/after-plugin-bar.png` });
 
     const real = failures.filter((failure) => !/favicon/.test(failure));
     assert.deepEqual(real, [], `no page errors: ${JSON.stringify(real.slice(0, 3))}`);
