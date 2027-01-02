@@ -16,7 +16,7 @@ window.__ModuleLoader__.load({
     React = require('react');
     h = React.createElement;
     /** Live client services captured by `apply`. */
-    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null, uiSession: null };
+    const services = { uiWorkspace: null, layout: null, sessions: null, sessionStatus: null, uiSession: null, workspaces: null };
 
     const PAGE_KEY = 'goal-graph';
     const API = 'goal-graph/api';
@@ -92,6 +92,8 @@ window.__ModuleLoader__.load({
      * never reads the Host session list (issue #43).
      */
     const BAR_PLUGIN_REFRESH_MS = 30_000;
+    /** How long 取消归档并打开 waits for DSH's archive snapshot to drop the session. */
+    const ARCHIVE_UPDATE_TIMEOUT_MS = 5000;
 
     // ---------------------------------------------------------------------------
     // Small view helpers
@@ -182,6 +184,72 @@ window.__ModuleLoader__.load({
 
       return { subscribe, getSnapshot, serviceChanged };
     }
+
+    /** A stable empty snapshot while the optional DSH workspaces service is absent. */
+    const EMPTY_ARCHIVED_SESSION_IDS = Object.freeze([]);
+
+    /**
+     * The archive snapshot source exposed by DSH's optional `workspaces` service.
+     * WorkspaceController puts the Host-authoritative Workspace state (including
+     * `archivedSessionIds`) on `workspaces.list`; a bare snapshot service is
+     * tolerated for compatibility.
+     * @param {any} workspaces - optional DSH client `workspaces` service.
+     * @returns {{getSnapshot: Function, subscribe: Function}|null} snapshot source.
+     */
+    function archivedSessionSourceOf(workspaces) {
+      if (!workspaces) return null;
+      const source = workspaces.list ?? workspaces;
+      return source && typeof source.getSnapshot === 'function' && typeof source.subscribe === 'function'
+        ? source
+        : null;
+    }
+
+    /**
+     * Extract DSH's native archived session ids from one Workspace snapshot.
+     * Reusable archive-state reader: executor-level archive is never inferred.
+     * @param {any} snapshot - Workspace snapshot from `workspaces.list`.
+     * @returns {readonly string[]} archived session ids (stable when unchanged).
+     */
+    function archivedSessionIdsOf(snapshot) {
+      const ids = snapshot?.archivedSessionIds;
+      return Array.isArray(ids) ? ids : EMPTY_ARCHIVED_SESSION_IDS;
+    }
+
+    /**
+     * Whether one DSH session is natively archived.
+     * @param {string} sessionId - DSH session id.
+     * @param {readonly string[]} archivedSessionIds - current DSH archive set.
+     * @returns {boolean} true when DSH reports the session archived.
+     */
+    function isSessionArchived(sessionId, archivedSessionIds) {
+      return typeof sessionId === 'string' && sessionId !== ''
+        && Array.isArray(archivedSessionIds)
+        && archivedSessionIds.includes(sessionId);
+    }
+
+    /**
+     * Read DSH's native archived session ids directly from the optional service.
+     * @param {any} [workspaces] - service; defaults to the captured live one.
+     * @returns {readonly string[]} archived session ids.
+     */
+    function readArchivedSessionIds(workspaces = services.workspaces) {
+      const source = archivedSessionSourceOf(workspaces);
+      if (!source) return EMPTY_ARCHIVED_SESSION_IDS;
+      try {
+        return archivedSessionIdsOf(source.getSnapshot());
+      } catch {
+        return EMPTY_ARCHIVED_SESSION_IDS;
+      }
+    }
+
+    const archivedSessionsStore = createServiceSubscription({
+      resolve: () => archivedSessionSourceOf(services.workspaces),
+      fallback: EMPTY_ARCHIVED_SESSION_IDS,
+      map: archivedSessionIdsOf,
+    });
+    const subscribeArchivedSessions = archivedSessionsStore.subscribe;
+    const getArchivedSessionIdsSnapshot = archivedSessionsStore.getSnapshot;
+    const archivedSessionsServiceChanged = archivedSessionsStore.serviceChanged;
 
     /** A stable empty snapshot while the optional DSH status table is absent. */
     const EMPTY_SESSION_STATUS = new Map();
@@ -757,9 +825,13 @@ window.__ModuleLoader__.load({
       refreshTodayCardSnapshot();
     }
 
-    /** Open one DSH session through the shell's own navigation path. */
-    function openSessionById(sessionId) {
-      if (!sessionId) return false;
+    /**
+     * Open one DSH session directly through the shell's navigation path.
+     * Callers must have checked native archive state first.
+     * @param {string} sessionId - DSH session id.
+     * @returns {boolean} whether uiWorkspace.openSession ran without throwing.
+     */
+    function openSessionDirect(sessionId) {
       try {
         if (services.uiWorkspace && typeof services.uiWorkspace.openSession === 'function') {
           services.uiWorkspace.openSession(sessionId);
@@ -769,6 +841,108 @@ window.__ModuleLoader__.load({
         /* service unavailable */
       }
       return false;
+    }
+
+    /**
+     * The one protected open decision shared by every plugin entry.
+     * Not archived (or no `workspaces` service): open exactly as before.
+     * Archived: never call openSession (DSH would clear the selection to a blank
+     * session); report `archived` so the UI shows the explicit archived notice.
+     * @param {string} sessionId - DSH session id.
+     * @returns {'opened'|'archived'|'unavailable'|'ignored'} outcome.
+     */
+    function openSessionOutcome(sessionId) {
+      if (!sessionId) return 'ignored';
+      if (isSessionArchived(sessionId, getArchivedSessionIdsSnapshot())) return 'archived';
+      return openSessionDirect(sessionId) ? 'opened' : 'unavailable';
+    }
+
+    /** Open one DSH session; archived sessions are intercepted (returns false). */
+    function openSessionById(sessionId) {
+      return openSessionOutcome(sessionId) === 'opened';
+    }
+
+    /**
+     * Wait until DSH's archive snapshot no longer lists `sessionId`, using the
+     * subscribed archive store (no polling). Resolves immediately when already
+     * unarchived; rejects when the snapshot does not update in time.
+     * @param {string} sessionId - session id to wait for.
+     * @param {number} [timeoutMs] - bounded wait.
+     * @returns {Promise<void>} settles once the session leaves the archive set.
+     */
+    function waitForSessionUnarchived(sessionId, timeoutMs = ARCHIVE_UPDATE_TIMEOUT_MS) {
+      if (!isSessionArchived(sessionId, getArchivedSessionIdsSnapshot())) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let unsubscribe = null;
+        let timer = null;
+        const finish = (error) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== null) clearTimeout(timer);
+          if (typeof unsubscribe === 'function') {
+            try { unsubscribe(); } catch { /* already disposed */ }
+          }
+          if (error) reject(error); else resolve();
+        };
+        const check = () => {
+          if (!isSessionArchived(sessionId, getArchivedSessionIdsSnapshot())) finish(null);
+        };
+        timer = setTimeout(() => finish(new Error('取消归档后 DSH 归档列表没有更新，请稍后重试。')), timeoutMs);
+        unsubscribe = subscribeArchivedSessions(check);
+        // Cover a snapshot change between the first read and subscription.
+        check();
+      });
+    }
+
+    /**
+     * Unarchive one natively archived session, wait for DSH's archive snapshot
+     * to drop it, then open that same original session. Any failure throws and
+     * never calls openSession, so the UI can show a visible error without
+     * falling into a blank session.
+     * @param {string} sessionId - archived DSH session id.
+     * @param {{timeoutMs?: number}} [options] - wait bound.
+     * @returns {Promise<void>} resolves after openSession is called.
+     */
+    async function unarchiveAndOpenSession(sessionId, options = {}) {
+      const uiWorkspace = services.uiWorkspace;
+      if (!uiWorkspace || typeof uiWorkspace.unarchiveSession !== 'function') {
+        throw new Error('当前环境无法取消归档会话；会话本身没有被改动。');
+      }
+      if (typeof uiWorkspace.openSession !== 'function') {
+        throw new Error('当前环境打不开会话；会话本身没有被改动。');
+      }
+      await uiWorkspace.unarchiveSession(sessionId);
+      await waitForSessionUnarchived(sessionId, options.timeoutMs ?? ARCHIVE_UPDATE_TIMEOUT_MS);
+      if (isSessionArchived(sessionId, getArchivedSessionIdsSnapshot())) {
+        throw new Error('取消归档后 DSH 归档列表没有更新，请稍后重试。');
+      }
+      uiWorkspace.openSession(sessionId);
+    }
+
+    /**
+     * Derive the visible archived-session notice from the live archive snapshot.
+     * State and button follow `archivedSessionIds` changes without polling.
+     * @param {{sessionId: string, phase?: 'idle'|'unarchiving'|'error', error?: string|null}|null} prompt - open prompt state.
+     * @param {readonly string[]} archivedSessionIds - current DSH archive set.
+     * @returns {any|null} view model, or null when no notice is open.
+     */
+    function archivedSessionPromptView(prompt, archivedSessionIds) {
+      if (!prompt || typeof prompt.sessionId !== 'string' || prompt.sessionId === '') return null;
+      const archived = isSessionArchived(prompt.sessionId, archivedSessionIds);
+      const busy = prompt.phase === 'unarchiving';
+      return {
+        sessionId: prompt.sessionId,
+        archived,
+        busy,
+        title: archived ? '会话已归档' : '会话已取消归档',
+        message: archived
+          ? '这个会话已在 DSH 工作区中归档，暂时无法直接打开。取消归档后会打开原会话。'
+          : '这个会话已不再归档，可以直接打开。',
+        actionLabel: busy ? '正在取消归档…' : archived ? '取消归档并打开' : '打开会话',
+        actionDisabled: busy,
+        error: prompt.error ?? null,
+      };
     }
 
     /** Why a row is offered in the candidate block (HANDOFF §5.1: every candidate says why). */
@@ -1312,6 +1486,9 @@ window.__ModuleLoader__.load({
     .gg-footer{display:flex;gap:8px;justify-content:flex-end;margin-top:16px;padding-top:14px;border-top:1px solid var(--dsw-alias-border-l2)}
     /* ---- 添加执行者 ------------------------------------------------------ */
     .gg-modal.add-executor{width:660px}
+    .gg-modal.gg-archived-modal{width:460px}
+    .gg-archived-desc{margin:0 0 4px;font-size:13px;line-height:1.6;color:var(--dsw-alias-label-secondary)}
+    .gg-archived-modal .gg-tip{margin:12px 0 0;width:100%}
     .gg-add-kinds,.gg-add-modes{display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap}
     .gg-add-kinds .gg-btn:not(.primary),.gg-add-modes .gg-btn:not(.primary){background:var(--dsw-alias-bg-base);border-color:var(--dsw-alias-border-l2)}
     .gg-picker-top{display:flex;gap:8px;margin-bottom:8px;min-width:0;align-items:center}
@@ -3400,6 +3577,120 @@ window.__ModuleLoader__.load({
     }
 
     // ---------------------------------------------------------------------------
+    // DSH 原生归档会话的打开保护 (issue #55)
+    // ---------------------------------------------------------------------------
+
+    /**
+     * Shared protected "open session" gate for plugin components. Subscribes to
+     * DSH's archive snapshot, intercepts archived sessions instead of opening a
+     * blank new session, and renders the explicit 会话已归档 notice with a
+     * user-chosen 取消归档并打开 action.
+     * @returns {{open: (sessionId: string) => string, dialog: any}} open outcome + notice element.
+     */
+    function useArchivedSessionGate() {
+      const archivedSessionIds = React.useSyncExternalStore(
+        subscribeArchivedSessions,
+        getArchivedSessionIdsSnapshot,
+        getArchivedSessionIdsSnapshot,
+      );
+      const [prompt, setPrompt] = React.useState(null);
+
+      const open = React.useCallback((sessionId) => {
+        const outcome = openSessionOutcome(sessionId);
+        if (outcome === 'archived') {
+          setPrompt({ sessionId, phase: 'idle', error: null });
+        } else if (outcome === 'opened') {
+          setPrompt((current) => (current && current.sessionId === sessionId ? null : current));
+        }
+        return outcome;
+      }, []);
+
+      const dismiss = React.useCallback(() => setPrompt(null), []);
+
+      const unarchiveAndOpen = React.useCallback(async (sessionId) => {
+        setPrompt({ sessionId, phase: 'unarchiving', error: null });
+        try {
+          await unarchiveAndOpenSession(sessionId);
+          setPrompt((current) => (current && current.sessionId === sessionId ? null : current));
+        } catch (cause) {
+          const reason = cause?.message ? String(cause.message) : '请稍后重试。';
+          setPrompt({ sessionId, phase: 'error', error: `取消归档并打开失败：${reason}` });
+        }
+      }, []);
+
+      const openAfterExternalUnarchive = React.useCallback((sessionId) => {
+        const outcome = openSessionOutcome(sessionId);
+        if (outcome === 'opened') {
+          setPrompt(null);
+          return;
+        }
+        if (outcome === 'archived') {
+          setPrompt({ sessionId, phase: 'idle', error: null });
+          return;
+        }
+        setPrompt({ sessionId, phase: 'error', error: '当前环境打不开会话；会话本身没有被改动。' });
+      }, []);
+
+      const view = archivedSessionPromptView(prompt, archivedSessionIds);
+      const dialog = view ? h(ArchivedSessionDialog, {
+        view,
+        onDismiss: dismiss,
+        onPrimary: () => {
+          if (view.busy) return;
+          if (view.archived) void unarchiveAndOpen(view.sessionId);
+          else openAfterExternalUnarchive(view.sessionId);
+        },
+      }) : null;
+      return { open, dialog };
+    }
+
+    /**
+     * The explicit notice shown when a plugin entry tries to open a DSH natively
+     * archived session: says 会话已归档 and offers 取消归档并打开 (never silently
+     * unarchives on a normal open click) or 打开会话 after an external unarchive.
+     * @param {{view: any, onDismiss: Function, onPrimary: Function}} props - view model + actions.
+     * @returns {any} the dialog.
+     */
+    function ArchivedSessionDialog({ view, onDismiss, onPrimary }) {
+      React.useEffect(() => {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined;
+        const onKey = (event) => {
+          if (!event || event.key !== 'Escape' || view.busy) return;
+          if (typeof event.preventDefault === 'function') event.preventDefault();
+          if (typeof event.stopPropagation === 'function') event.stopPropagation();
+          onDismiss();
+        };
+        document.addEventListener('keydown', onKey, true);
+        return () => document.removeEventListener('keydown', onKey, true);
+      }, [view.busy, onDismiss]);
+      const state = view.busy ? 'unarchiving' : (view.archived ? 'archived' : 'ready');
+      return h('div', { className: 'gg-modal-mask', role: 'presentation' },
+        h('div', {
+          className: 'gg-modal gg-archived-modal',
+          role: 'dialog',
+          'aria-modal': true,
+          'aria-label': '会话已归档',
+          'data-testid': 'gg-archived-session',
+          'data-session-id': view.sessionId,
+          'data-state': state,
+        },
+        h('h2', null, view.title),
+        h('p', { className: 'gg-archived-desc' }, view.message),
+        view.error
+          ? h('div', { className: 'gg-tip warn', role: 'alert', 'data-testid': 'gg-archived-error' }, view.error)
+          : null,
+        h('div', { className: 'gg-footer' },
+          h('button', { type: 'button', className: 'gg-btn', disabled: view.busy, onClick: onDismiss }, '取消'),
+          h('button', {
+            type: 'button',
+            className: 'gg-btn primary',
+            'data-testid': 'gg-archived-action',
+            disabled: view.actionDisabled,
+            onClick: onPrimary,
+          }, view.actionLabel))));
+    }
+
+    // ---------------------------------------------------------------------------
     // 侧栏底部「今日任务」card (sidebar.footer.action, issue #46)
     // ---------------------------------------------------------------------------
 
@@ -3417,6 +3708,7 @@ window.__ModuleLoader__.load({
      */
     function TodayFooterCard({ wide }) {
       const isWide = wide !== false;
+      const archivedOpen = useArchivedSessionGate();
       const snapshot = React.useSyncExternalStore(subscribeTodayCard, getTodayCardSnapshot, getTodayCardSnapshot);
       const sessionStatus = React.useSyncExternalStore(subscribeSessionStatus, getSessionStatusSnapshot, getSessionStatusSnapshot);
       const sessionCatalog = React.useSyncExternalStore(subscribeSessionCatalog, getSessionCatalogSnapshot, getSessionCatalogSnapshot);
@@ -3528,7 +3820,8 @@ window.__ModuleLoader__.load({
           h(Icon, { name: 'today' }),
           alert
             ? h('span', { className: 'gg-ft-rail-dot', 'data-status': alert, 'aria-hidden': 'true' })
-            : null));
+            : null),
+        archivedOpen.dialog);
       }
 
       const openTask = openTaskId ? model.tasks.find((task) => task.taskId === openTaskId) : null;
@@ -3596,7 +3889,7 @@ window.__ModuleLoader__.load({
             'aria-label': `${row.title} · ${statusLabel}`,
             onClick: () => {
               setOpenTaskId(null);
-              openSessionById(row.sessionId);
+              archivedOpen.open(row.sessionId);
             },
           },
           h('span', { className: 'gg-ft-sess-body' },
@@ -3651,7 +3944,8 @@ window.__ModuleLoader__.load({
           h('span', { className: 'gg-ft-chev', 'aria-hidden': 'true' },
             h(Icon, { name: expanded ? 'chevronUp' : 'chevronDown', small: true }))),
           list),
-        popover);
+        popover,
+        archivedOpen.dialog);
     }
 
     // ---------------------------------------------------------------------------
@@ -3681,6 +3975,7 @@ window.__ModuleLoader__.load({
         getSessionCatalogSnapshot,
         getSessionCatalogSnapshot,
       );
+      const archivedOpen = useArchivedSessionGate();
       const [graphs, setGraphs] = React.useState([]);
       const [graphId, setGraphId] = React.useState(null);
       const [tasks, setTasks] = React.useState([]);
@@ -4747,7 +5042,12 @@ window.__ModuleLoader__.load({
 
       const openSession = (sessionId) => {
         if (!sessionId) return;
-        if (openSessionById(sessionId)) return;
+        const outcome = archivedOpen.open(sessionId);
+        if (outcome === 'archived') {
+          setError(null);
+          return;
+        }
+        if (outcome === 'opened') return;
         setError('当前环境打不开会话；会话本身没有被改动。');
       };
 
@@ -5413,6 +5713,7 @@ return h('div', { className: 'gg-page' },
           onCancel: () => setModal(null),
           onSubmit: (payload) => submitAdd(addTask, payload),
         }) : null,
+        archivedOpen.dialog,
         // `dismissToast` is stable: a fresh arrow per render would re-arm the
         // toast's countdown, so the box never closes while the page re-renders.
         toast ? h(Toast, {
@@ -5484,6 +5785,17 @@ return h('div', { className: 'gg-page' },
             sessionCatalogServiceChanged();
           };
         });
+        // DSH's native archive set (issue #55): optional, so a profile without
+        // the workspaces service keeps the old direct-open behavior.
+        ctx.inject(['workspaces'], (workspaceCtx) => {
+          const workspaces = workspaceCtx.workspaces ?? workspaceCtx.get?.('workspaces') ?? null;
+          services.workspaces = workspaces;
+          archivedSessionsServiceChanged();
+          return () => {
+            if (services.workspaces === workspaces) services.workspaces = null;
+            archivedSessionsServiceChanged();
+          };
+        });
         // DSH's own completion read/unread table: optional, so a profile without
         // the status package (or an older Web bundle) keeps the old three states.
         ctx.inject(['uiSession', 'uiSession:sessionStatus'], (statusCtx) => {
@@ -5552,6 +5864,13 @@ return h('div', { className: 'gg-page' },
         getTodayCardSnapshot,
         invalidateTodayCard,
         openSessionById,
+        openSessionOutcome,
+        unarchiveAndOpenSession,
+        waitForSessionUnarchived,
+        archivedSessionIdsOf,
+        isSessionArchived,
+        readArchivedSessionIds,
+        archivedSessionPromptView,
         TODAY_AGG_LABEL,
       },
     });
