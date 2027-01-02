@@ -2079,10 +2079,18 @@ window.__ModuleLoader__.load({
             h('input', {
               value: row.intent, placeholder: '推到：今天要推到哪一步', 'aria-label': '推到哪', 'data-testid': 'gg-day-intent',
               onChange: (event) => onIntent(task.id, event.target.value, planDay),
+              // The field is inside the row's clickable main: clicking it must
+              // edit the intent, not open the task drawer (issue #65).
+              onClick: (event) => event.stopPropagation(),
               // Clicking away (the natural gesture) flushes the debounced write
               // immediately; there is no separate "save" to forget.
               onBlur: () => onIntentCommit(task.id, planDay),
-              onKeyDown: (event) => { if (event.key === 'Enter') event.currentTarget.blur(); },
+              // Enter saves through blur; Space types a space. Neither key (nor
+              // any other typed here) may bubble to the row's open shortcut.
+              onKeyDown: (event) => {
+                event.stopPropagation();
+                if (event.key === 'Enter') event.currentTarget.blur();
+              },
             })),
           mine.length
             ? h('div', { className: 'gg-chips' }, mine.map(({ executor, state }) => executor.kind === 'human'

@@ -781,7 +781,10 @@ test('today 推到 input: blur and Enter save the typed string, debounce still a
   intentInput('今日必做').props.onChange({ target: { value: '先跑接口' } });
   page.render();
   const enter = intentInput('今日必做');
-  enter.props.onKeyDown({ key: 'Enter', currentTarget: { blur: () => intentInput('今日必做').props.onBlur() } });
+  enter.props.onKeyDown({
+    key: 'Enter', stopPropagation() {},
+    currentTarget: { blur: () => intentInput('今日必做').props.onBlur() },
+  });
   await settle();
   assert.equal(intentPosts().length, 2);
   assert.deepEqual(intentPosts()[1].body, { intent: '先跑接口' });
@@ -799,4 +802,119 @@ test('today 推到 input: blur and Enter save the typed string, debounce still a
   assert.deepEqual(intentPosts()[2].body, { intent: '再补一条' });
   assert.equal(world.todayRows.find((row) => row.taskId === 'l6').intent, '再补一条');
   assert.equal(intentInput('今日必做').props.value, '再补一条');
+});
+
+test('today 推到 input: Enter/Space/click stay in the field and never open the row', async () => {
+  const world = makeWorld();
+  const page = await mount(world);
+  const settle = async (turns = 12) => {
+    for (let turn = 0; turn < turns; turn += 1) { await tick(); page.render(); }
+  };
+  const rowOf = (title) => page.byTestId('gg-day-row').find((node) => page.text(node).includes(title));
+  const within = (root, predicate) => {
+    const found = [];
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) { stack.push(...node); continue; }
+      if (predicate(node)) found.push(node);
+      if (node.props?.children) stack.push(node.props.children);
+    }
+    return found;
+  };
+  const inputOf = (title) => within(rowOf(title), (node) => node.props?.['data-testid'] === 'gg-day-intent')[0];
+  const mainOf = (title) => within(rowOf(title), (node) => String(node.props?.className ?? '').split(/\s+/).includes('gg-day-main'))[0];
+  const intentPosts = () => world.calls.filter((call) => call.method === 'POST' && call.path === '/today/l6/intent');
+  const drawerOpen = () => page.byTestId('gg-drawer').length > 0;
+  const closeDrawer = async () => {
+    const close = page.nodes().find((node) => node.type === 'button' && node.props?.['aria-label'] === '关闭');
+    assert.ok(close, 'drawer has a close button');
+    close.props.onClick();
+    page.render();
+    await settle();
+    assert.equal(drawerOpen(), false, 'drawer closes');
+  };
+
+  // Bubble an event from the input up to the row's main handler, as the DOM
+  // does; the field is expected to stop it before it reaches the row.
+  let blurs = 0;
+  const fireFromInput = (handler, fields) => {
+    const input = inputOf('今日必做');
+    const main = mainOf('今日必做');
+    assert.ok(input, 'intent input is rendered');
+    assert.ok(main, 'row main is rendered');
+    const event = {
+      ...fields,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+    };
+    if (handler === 'onKeyDown') {
+      event.currentTarget = { blur: () => { blurs += 1; input.props.onBlur(); } };
+    }
+    input.props[handler]?.(event);
+    if (!event.propagationStopped) main.props[handler]?.(event);
+    return event;
+  };
+
+  // Enter in the field saves through blur and never opens the row.
+  inputOf('今日必做').props.onChange({ target: { value: '先跑 接口' } });
+  page.render();
+  const enter = fireFromInput('onKeyDown', { key: 'Enter' });
+  assert.equal(blurs, 1, 'Enter still blurs the field to save');
+  await settle();
+  assert.equal(intentPosts().length, 1);
+  assert.deepEqual(intentPosts()[0].body, { intent: '先跑 接口' }, 'the full text including the space is saved');
+  assert.equal(drawerOpen(), false, 'Enter in the input does not open the task drawer');
+  assert.equal(enter.propagationStopped, true, 'Enter keydown does not bubble out of the input');
+
+  // Space keydown from the field is not swallowed or prevented by the row.
+  const space = fireFromInput('onKeyDown', { key: ' ' });
+  page.render();
+  assert.equal(drawerOpen(), false, 'Space in the input does not open the task drawer');
+  assert.equal(space.defaultPrevented, false, 'the row does not preventDefault the space typed in the input');
+  assert.equal(space.propagationStopped, true, 'Space keydown does not bubble out of the input');
+  assert.equal(inputOf('今日必做').props.value, '先跑 接口', 'typing keeps its text');
+  inputOf('今日必做').props.onChange({ target: { value: '写到 第二步' } });
+  page.render();
+  inputOf('今日必做').props.onBlur();
+  await settle();
+  assert.equal(intentPosts().length, 2);
+  assert.deepEqual(intentPosts()[1].body, { intent: '写到 第二步' });
+  assert.equal(world.todayRows.find((row) => row.taskId === 'l6').intent, '写到 第二步');
+  assert.equal(drawerOpen(), false, 'blur after typing a space does not open the task drawer');
+
+  // Clicking the input itself is editing, not opening the row.
+  const inputClick = fireFromInput('onClick', {});
+  await settle();
+  assert.equal(drawerOpen(), false, 'clicking the input does not open the task drawer');
+  assert.equal(inputClick.propagationStopped, true, 'click on the input does not bubble to the row');
+
+  // Clicking the row outside the input still opens the drawer.
+  const rowClick = { propagationStopped: false, stopPropagation() { this.propagationStopped = true; } };
+  const title = within(rowOf('今日必做'), (node) => String(node.props?.className ?? '').split(/\s+/).includes('gg-day-title'))[0];
+  assert.ok(title, 'row title is rendered');
+  title.props.onClick?.(rowClick);
+  if (!rowClick.propagationStopped) mainOf('今日必做').props.onClick(rowClick);
+  await settle();
+  assert.equal(drawerOpen(), true, 'clicking the row outside the input opens the task drawer');
+  await closeDrawer();
+
+  // The row's own Enter/Space shortcut still opens the drawer.
+  for (const key of ['Enter', ' ']) {
+    const row = mainOf('今日必做');
+    const event = {
+      key,
+      defaultPrevented: false,
+      stopPropagation() { this.propagationStopped = true; },
+      preventDefault() { this.defaultPrevented = true; },
+    };
+    row.props.onKeyDown(event);
+    assert.equal(event.defaultPrevented, true, `row ${JSON.stringify(key)} prevents default`);
+    await settle();
+    assert.equal(drawerOpen(), true, `row ${JSON.stringify(key)} still opens the task drawer`);
+    await closeDrawer();
+  }
 });
