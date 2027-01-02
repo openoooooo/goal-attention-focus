@@ -119,6 +119,9 @@ python3 -m http.server 8899
   - **未读**：DSH `completionUnread === true`；同时 `completionFailed === true` 时为红色「失败」变体，仍归**未读**
   - **空闲**：以上都不是
   - 优先级：**待确认 > 进行中 > 失败 > 未读 > 空闲**
+- 已归档执行者仍留在会话栏，按真实四态入组并标「已归档」；归档只把它排除出任务级徽标聚合，不改变四态。
+- 任务级聚合状态（侧栏底部「今日任务」卡片）：任务 `done` → 「已完成」、`dropped` → 「已关闭」，终端优先且不点亮折叠侧栏提醒圆点；否则只看**活跃（未归档）**会话执行者：任意待确认 → 待确认 N；任意未读/失败 → 未读 N（失败为红色变体）；至少一个活跃会话且全部进行中 → 进行中；否则 → 待推进（全部归档/无执行者也算待推进）。
+- 已知边界：DSH 原生归档的单向传播在下一次 Host 读取/刷新时生效（启动、图/任务详情、会话栏、`/sidebar-today`、会话选择器；无定时轮询）；主线页面可能需要整页刷新才看到更新（用户已确认接受）。
 - 回执和执行者声明的 waiting / failed 不参与会话主状态：
   - 有未判断回执的会话按真实四态入组，行内保留「有回执」标记和「看结果」动作；
   - 只有回执、没有挂载会话的条目放在会话栏独立的「回执」区域，不占四态分组、不计入四态数量；
@@ -129,7 +132,7 @@ python3 -m http.server 8899
   - 有回执 → 「看结果」
   - 其余 → 「打开会话」
 - 底部：「＋ 从工作区加入会话」→ 反向挂载弹窗（§3.7）。
-- 会话主状态由 DSH 客户端 `uiSession:sessionStatus` 与会话目录数据共同驱动（标题/存在性继续用会话目录；直接子 Agent 取自 `projectionsBySession[sessionId].values.subagentCatalog`，其 running 优先用 `uiSession:sessionStatus`，缺失时回退会话目录摘要的 `running`）；插件不另存已读记录，也不新增轮询。
+- 会话主状态由 DSH 客户端 `uiSession:sessionStatus` 与会话目录数据共同驱动（标题/存在性继续用会话目录；直接子 Agent 取自 `projectionsBySession[sessionId].values.subagentCatalog`，其 running 优先用 `uiSession:sessionStatus`，缺失时回退会话目录摘要的 `running`）；Host 在启动及图/任务详情、会话栏、`/sidebar-today`、会话选择器读取时会只读 DSH 原生归档集合（`workspaceRegistry.archivedSessionIds`）做执行者归档的单向同步，不调用 DSH 归档接口；插件不另存已读记录，也不新增轮询。
 
 ### 3.3 依赖
 
@@ -167,11 +170,13 @@ python3 -m http.server 8899
 2. 标题 / 状态 / 周期 / 已推天数
 3. 目标（正文）
 4. 验收标准（逐条 ✓）
-5. 执行者列表（人 / 会话；label / 状态 / intent / 打开 / peek / 移除）
+5. 执行者列表（人 / 会话；label / 状态 / intent / 改名 / 打开或「取消归档并打开」 / 归档或恢复 / 移除）；已归档会话执行者仍按真实四态显示并标「已归档」，不计入任务级徽标；会话仍在 DSH 归档中时标「会话已归档」，不提供「恢复」或「打开」，改用「取消归档并打开」。人执行者不支持归档。
 6. 上游 / 下游
-7. 时间线（按时间倒序；含 `log` 与 AI 回执）
+7. 时间线（按时间倒序；含 `log`、AI 回执、归档/恢复事件）
 8. 回执（如果有；接受 / 打回）
 9. 底部：＋ 添加执行者 / 记一笔 / 关闭任务
+
+归档/恢复按任务挂载独立、可逆，不删挂载、不停止或修改 DSH 会话；时间线写 `archive` / `unarchive` 事件（不计入推动日）。插件级归档不阻止打开对应 DSH 会话（除非它在 DSH 原生归档，走 §3.2/issue #55 的「取消归档并打开」）。
 
 ### 3.7 四个核心动作
 
@@ -190,6 +195,8 @@ python3 -m http.server 8899
           → sessionController.create() → prompt() → 挂 executors(status=running)
           → 写 delegate + attach 事件 → 当天推动日 +1
 ```
+
+任何挂载路径（添加执行者 / 加入会话 / 委托）挂到 DSH 原生已归档会话时，执行者直接按已归档添加（并写一条 `system` 的 `archive` 事件）。
 
 上下文包模板（必须包含）：
 
@@ -307,6 +314,9 @@ type Executor = {
   sessionId: string | null
   personId: string | null
   label: string                     // 这一条挂载在干什么（不是会话标题）
+  labelSource?: 'title' | 'manual'  // 可选；title 跟随会话改名，manual 不覆盖（旧记录可缺省）
+  archived?: boolean                // 执行者归档（按任务挂载，可逆）；缺省/false = 活跃
+  archivedAt?: number | null        // 归档时间；活跃为 null
   intent: string
   state: 'running' | 'waiting' | 'failed' | 'idle'
   note: string
@@ -334,7 +344,7 @@ type Event = {
   day: string                       // 本地时区 YYYY-MM-DD
   kind:
     | 'created' | 'status' | 'close'
-    | 'attach' | 'detach' | 'delegate'
+    | 'attach' | 'detach' | 'delegate' | 'archive' | 'unarchive'
     | 'log' | 'answer' | 'accept' | 'reject'
     | 'receipt' | 'park' | 'unpark'
     | 'focus_add' | 'note'
@@ -354,6 +364,7 @@ delegate / attach / log / answer / accept / reject / receipt / focus_add
 ```
 
 - 每任务每天最多算 1 天（`count(distinct day)`）。
+- `archive` / `unarchive`（执行者归档/恢复）计入时间线，不计入推动日。
 - `tasks.touchDays` 是可重建缓存，必须能通过事件重算校验。
 
 ### 4.3 不变量
@@ -374,6 +385,7 @@ delegate / attach / log / answer / accept / reject / receipt / focus_add
 | 阻塞 | 存在 `depends` 上游且上游非 `done` |
 | 逾期 | `dueAt < 今天` 且未关闭 |
 | 待判断 | 存在 `receipt` 事件，且 `at > reviewedAt` |
+| 任务级聚合状态 | 终态 `done`/`dropped` 优先显示已完成/已关闭；否则只统计活跃（未归档）会话执行者，见 GLOSSARY |
 
 **没有"停滞 / 离轴 / 空转 / 暗推 / 综合评分"。** 不要再加。
 
@@ -418,6 +430,8 @@ ctx.sessionController.rename()
 `SessionSummary` 没有 `title`/`displayTitle` 字段，标题在 `row.projections?.values?.title`（`string | null`）；**展示名必须存在我们自己的 `executor.label`**，自动标签从该投影标题派生（手动 label 不被覆盖）。
 
 DSH 0.4 移除了 `Workspace.path`：工作区目录从 `workspaceRegistry.environments.mainDirectory(workspace.defaultEnvironmentId)` 读取；旧 Host 的 `workspace.path` 只作兜底。Cordis 关联服务键用 `:`（如 `uiSession:sessionStatus`），属性访问仍是 `ctx.uiSession.sessionStatus`。
+
+`workspaceRegistry.archivedSessionIds` 是 DSH 原生归档会话集合（只读）；插件只读取它做执行者归档的单向传播，从不调用 DSH 的归档/取消归档接口（issue #56）。
 
 ### 5.2 存储
 
@@ -554,6 +568,7 @@ ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.registe
 15. 删除任务不删会话；会话被删后挂载灰显 `orphaned`。
 16. 数据可导出 JSON 并重新导入。
 17. agent 调用工具无法关闭任务、改依赖、改今日顺序、写 done。
+18. 执行者归档/恢复按任务挂载独立、可逆、不删挂载、不停止或修改 DSH 会话；已归档仍在抽屉/弹层/会话栏显示真实四态并标「已归档」，但不参与任务徽标；任务已完成/已关闭时徽标终端优先；DSH 原生归档只单向传播，取消会话归档不自动恢复执行者，需手动恢复。
 
 ---
 
@@ -572,6 +587,7 @@ ctx.slots.inject('sidebar.workspaces.session.menu.item', () => ctx.slots.registe
 11. **原型只是交互参考。** 不要抄它的内联 CSS / 全局变量 / `document` 事件代理；生产用 React + 组件状态。
 12. **DSH 0.2.3-alpha.x 有插件 OOM 的先例**（v2 文档提到另一个插件）。第一周就要在真机上加载测试，别等做完。
 13. **性能**：树视图只读 `tasks` + `executors`，不要扫 events；`touchDays` 用缓存。
+14. **执行者归档 ≠ 会话归档。** 归档只改任务挂载行，绝不调用 DSH 归档/取消归档接口；DSH 原生归档只读同步是单向的，取消会话归档后须手动恢复执行者。
 
 ---
 

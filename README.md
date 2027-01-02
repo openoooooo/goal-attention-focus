@@ -21,13 +21,13 @@ dsh-goal-graph/
 │   ├── service.mjs       图/任务/依赖/事件的全部规则（不碰 HTTP）
 │   ├── focus.mjs         执行层：执行日（slots）/ 队列（queue_rows）/ 今日 / carry（遗留 next 只读）
 │   ├── receipts.mjs      回执与人的四个判断
-│   ├── sessionbar.mjs    会话栏插件自有数据（挂载行 + 无挂载回执行；不读 DSH 状态，不分组四态）
-│   ├── sidebar-today.mjs 今日任务侧栏快照（只返回插件自有数据；每日结转同 `/today`，不读 DSH 会话）
+│   ├── sessionbar.mjs    会话栏插件自有数据（挂载行 + 无挂载回执行；不读 DSH 会话状态，只读 DSH 原生归档集合做单向同步，不分组四态）
+│   ├── sidebar-today.mjs 今日任务侧栏快照（只返回插件自有数据、不读 DSH 会话列表/状态；每日结转同 `/today`，读取 DSH 原生归档集合用于归档单向同步）
 │   ├── delegate.mjs      上下文包 + 建会话 + 投递 + 挂载
 │   ├── park.mjs          分支暂停 / 恢复
 │   ├── tools.mjs         agent 的五个工具（默认不注册）
 │   ├── tool-registrar.mjs 注册入口 `registerTaskTools`（整机开关或绑给指定 agent）
-│   ├── executors.mjs     执行者挂载、会话选择器、会话摘要
+│   ├── executors.mjs     执行者挂载、归档/恢复与 DSH 原生归档单向同步、会话选择器、会话摘要
 │   ├── routes.mjs        JSON 路由（只解析与分发）
 │   └── util.mjs          id、本地日、lexo sortKey、ApiError
 ├── client.js             浏览器半边：侧栏入口 + 整页（原生 ModuleLoader 工厂）
@@ -47,7 +47,7 @@ dsh-goal-graph/
 | Host | `export const inject = ['storageDomain']`；`ctx.storageDomain.open()` 打开三个 domain；`ctx.inject(['webServer'])` 注册路由；`ctx.inject(['sessionController'])` / `['workspaceRegistry']` 拿会话与工作区（可选能力，缺失时只降级，不阻挡插件启动） |
 | 浏览器 | `window.__ModuleLoader__.load({ id: '@local/goal-attention-focus', factory })`，返回 `{ inject: ['slots', 'uiWorkspace'], apply }` |
 | 侧栏 | `sidebar.panellist` 注册一条，id = 主面板 key = `goal-graph` |
-| 侧栏底部 | `sidebar.footer.action` 注册可折叠「今日任务」卡片（任务级聚合状态 + 向上弹出一级关联会话）；`/sidebar-today` 只返回插件自有数据、不读 DSH 会话，但和主线 `GET /today` 一样在当天首次读取时触发每日结转（写插件自己的 slots / lastSeen），这是保留行为；会话标题与四态（待确认 / 进行中 / 未读 / 空闲）复用客户端会话目录与 `uiSession:sessionStatus` |
+| 侧栏底部 | `sidebar.footer.action` 注册可折叠「今日任务」卡片（任务级聚合状态 + 向上弹出一级关联会话）；`/sidebar-today` 只返回插件自有数据、不读 DSH 会话列表/状态，但会读取 DSH 原生归档集合（`workspaceRegistry.archivedSessionIds`）用于执行者归档的单向同步（issue #56），并和主线 `GET /today` 一样在当天首次读取时触发每日结转（写插件自己的 slots / lastSeen），这是保留行为；会话标题与四态（待确认 / 进行中 / 未读 / 空闲）复用客户端会话目录与 `uiSession:sessionStatus` |
 | 整页 | `main` keyed slot，key = `goal-graph`；四个视图：今日 / 结构树 / 依赖 / 收集箱。**今日**是工作台：中间有序列表 + 候选，右侧常驻会话栏，任务抽屉以浮层叠在右边（不切视图） |
 | UI 结构（2026-12-13 改版） | 顶栏＝品牌 + 视图 tab（计数徽标）+ 图切换器（下拉，含建图）+ `＋ 新建任务`；今日行动作 `交给 Agent / 记一笔 / ↑ 上移 / ↓ 下移 / 移出当天` 常驻；快捷键 `n` / `1–4` / `/` / `Esc`。细节见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §10 |
 | 会话菜单 | `sidebar.workspaces.session.menu.item` 注册「加入任务…」，一键预选会话并打开「添加执行者」弹窗（见 §5.2） |
@@ -77,7 +77,7 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 字段与 HANDOFF §4.1 一一对应。`tasks.touchDays` 是缓存，每次写事件后按
 `count(distinct day)` 重算。
 
-## 4. 规则落在哪（全部在 `host/service.mjs`）
+## 4. 规则落在哪（大部分在 `host/service.mjs`；执行者归档在 `host/executors.mjs`）
 
 | 不变式 | 实现 |
 |---|---|
@@ -90,7 +90,8 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 | `log` 文本必填 | 路由层拦截 + 事件层只写非空 |
 | 推动日 | `TOUCH_KINDS` 白名单，按天去重 |
 | 执行日 / 今日 | `host/focus.mjs`，唯一权威是 [`docs/EXECUTION-MODEL.md`](docs/EXECUTION-MODEL.md)：`start` 随 `startAt` 写入；`carry` 启动/打开页面扫一次；今日 = 当天 slots 按 `queue_rows.order` 降序、同序按标题；✓ 只写 `slot.pushed`；阻塞留在原位并标记。遗留下一步（`queue_rows` 的 `next` 行）数据保留只读，界面和写入接口已按 issue #24 删除 |
-| 会话不是节点 | `executors.mjs` 只写自己的行，**从不**调用 `create/rename/prompt`；测试里比对会话日志字节不变 |
+| 会话不是节点 | `executors.mjs` 只写自己的行，**从不**调用 `create/rename/prompt` 或 DSH 归档/取消归档接口；测试里比对会话日志字节不变 |
+| 执行者归档 / 恢复 | `host/executors.mjs`：按任务挂载写 `archived` / `archivedAt`，可逆，不删挂载、不触碰 DSH 会话；DSH 原生归档只读单向传播，不反向调用 DSH 归档接口；归档/恢复写 `archive` / `unarchive` 事件（不计推动日） |
 
 ## 5. 已知限制（v0.1 有意的边界）
 
@@ -119,11 +120,12 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
    `今天/明天/后天/大后天` 切换看成那天已排的列表；第 4 天以后不给选（改 `startAt`）；carry 只在
    启动/打开今日页时扫一次，页面长时间开着跨过午夜不会自己刷新；`移出当天` 的撤销写回的是当天的
    `plan` 行（不再是 `manual`）。细节与验证见 [`docs/V0.1-PROGRESS.md`](docs/V0.1-PROGRESS.md) §11。
+8. **DSH 原生归档同步边界**：单向传播只在 Host 下一次读取/刷新时生效（启动、图/任务详情、会话栏、`/sidebar-today`、会话选择器；无轮询），主线页面可能需要整页刷新才看到更新（用户已确认接受）。取消 DSH 会话归档不自动恢复执行者，需手动恢复；会话仍在 DSH 归档中时只能「取消归档并打开」，不能直接恢复执行者。
 
 ## 6. 验证
 
 ```bash
-npm test          # 168 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
+npm test          # 184 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
 node scripts/step12-interaction.mjs   # 32 条交互（今日工作台、回执判断、暂停/完成、候选、收件箱）
 
 # 执行模型：自己起的一次性实例（独立 DSH_HOME + profile 副本 + 8050/8051 端口），跑完自动停并删 profile
