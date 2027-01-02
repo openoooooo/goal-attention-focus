@@ -301,20 +301,44 @@ function fakeFetch(world) {
     const parsed = new URL(String(url), 'http://127.0.0.1:8050/');
     const path = parsed.pathname.replace(/^\/goal-graph\/api/, '');
     const method = String(init.method ?? 'GET').toUpperCase();
-    world.calls.push({ path, method, query: parsed.search });
+    world.calls.push({ path, method, query: parsed.search, ...(init.body ? { body: String(init.body) } : {}) });
     if (method === 'GET' && path === '/graphs') return respond(world.graphs);
+    const clone = (value) => JSON.parse(JSON.stringify(value));
     if (method === 'GET' && path === `/graphs/${world.graphId}/board`) {
-      return respond({ graph: world.graphs[0], tasks: world.tasks, links: world.links, executors: world.executors, events: {} });
+      return respond(clone({ graph: world.graphs[0], tasks: world.tasks, links: world.links, executors: world.executors, events: {} }));
     }
     if (method === 'GET' && path === '/today') {
-      if (parsed.searchParams.has('date')) return respond(world.dayRows?.[parsed.searchParams.get('date')] ?? []);
-      return respond(world.todayRows, { next: [], blocked: [] });
+      if (parsed.searchParams.has('date')) return respond(clone(world.dayRows?.[parsed.searchParams.get('date')] ?? []));
+      return respond(clone(world.todayRows), { next: [], blocked: [] });
     }
     if (method === 'GET' && path === '/inbox') return respond([]);
     if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
     if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
-    if (method === 'GET' && path === '/sessionbar') return respond(world.bar);
+    if (method === 'GET' && path === '/sessionbar') return respond(clone(world.bar));
     if (method === 'GET' && /^\/tasks\/[^/]+$/.test(path)) return respond({ events: [], ancestors: [], blocked: false });
+    if (method === 'PATCH' && /^\/executors\/[^/]+$/.test(path)) {
+      const id = path.split('/').pop();
+      const body = init.body ? JSON.parse(String(init.body)) : {};
+      const row = world.executors.find((item) => item.id === id);
+      if (!row) return { ok: false, status: 404, json: async () => ({ ok: false, message: '执行者不存在' }) };
+      if (body.label !== undefined) {
+        row.label = String(body.label).trim();
+        row.labelSource = 'manual';
+      }
+      if (body.archived !== undefined) {
+        row.archived = Boolean(body.archived);
+        row.archivedAt = row.archived ? Date.now() : null;
+      }
+      for (const barRow of world.bar.rows) {
+        if (barRow.id !== id) continue;
+        barRow.label = row.label;
+        barRow.displayLabel = row.label;
+        barRow.labelSource = row.labelSource;
+        barRow.archived = row.archived;
+        barRow.archivedAt = row.archivedAt;
+      }
+      return respond({ ...row });
+    }
     return respond(null);
   };
 }
@@ -342,7 +366,7 @@ function makeSessionStatus(initial) {
   };
 }
 
-async function loadPage(world, { status = null } = {}) {
+async function loadPage(world, { status = null, workspaces = null, uiWorkspace = null } = {}) {
   let entry = null;
   globalThis.window = { __ModuleLoader__: { load: (value) => { entry = value; } } };
   globalThis.localStorage = { getItem: () => null, setItem: () => {}, removeItem: () => {} };
@@ -374,10 +398,10 @@ async function loadPage(world, { status = null } = {}) {
   };
   module.apply({
     slots,
-    get: () => null,
+    get: (name) => (name === 'uiWorkspace' ? uiWorkspace : null),
     effect: (fn) => { fn(); return () => {}; },
     inject: (deps, fn) => {
-      const scope = { uiWorkspace: null, sessions: undefined };
+      const scope = { uiWorkspace, sessions: undefined, workspaces };
       if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) {
         if (!status) return () => {};
         scope.uiSession = { sessionStatus: status };
@@ -621,3 +645,124 @@ test('empty session bar names all four primary states', async () => {
   assert.ok(empty, 'empty session bar is rendered');
   assert.match(page.text(empty), /「待确认」「进行中」「未读」「空闲」四栏/);
 });
+
+
+test('drawer archive/restore and native-archived guard: archived rows stay visible with real state and 已归档', async () => {
+  const world = makeWorld();
+  const status = makeStatus();
+  const workspaces = {
+    archivedSessionIds: ['s1'],
+    getSnapshot() {
+      return { items: [], archivedSessionIds: this.archivedSessionIds, pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null };
+    },
+    subscribe() { return () => {}; },
+  };
+  // s1 (跑完未读) is natively archived in DSH; its mount was auto-archived.
+  const unreadRow = world.executors.find((row) => row.id === 'e-unread');
+  unreadRow.archived = true;
+  unreadRow.archivedAt = Date.now();
+  const barUnread = world.bar.rows.find((row) => row.id === 'e-unread');
+  barUnread.archived = true;
+  barUnread.archivedAt = unreadRow.archivedAt;
+  const opened = [];
+  const uiWorkspace = {
+    openSession: (sessionId) => opened.push(sessionId),
+    unarchiveSession: async () => {},
+  };
+  const page = await mount(world, { status, workspaces, uiWorkspace });
+
+  // Main session bar keeps the real group/state and marks the row 已归档.
+  const barUnreadRow = page.byTestId('gg-srow').find((node) => page.text(node).includes('跑完未读'));
+  assert.ok(barUnreadRow);
+  assert.equal(barUnreadRow.props['data-group'], 'unread');
+  assert.equal(barUnreadRow.props['data-state'], 'unread');
+  assert.equal(barUnreadRow.props['data-archived'], 'true');
+  assert.ok(within(barUnreadRow, (node) => node.props?.['data-testid'] === 'gg-srow-archived'));
+  assert.equal(page.text(barUnreadRow).includes('已归档'), true);
+  assert.equal(within(barUnreadRow, (node) => node.props?.['data-testid'] === 'gg-srow-archived') !== null, true);
+
+  // Today row title summary excludes the archived unread session; its chip
+  // still shows the real state and 已归档.
+  const t1Row = page.byTestId('gg-day-row').find((node) => node.props['data-task-id'] === 't1');
+  assert.equal(within(t1Row, (node) => node.props?.['data-testid'] === 'gg-day-unread'), null,
+    'archived unread does not count in the today row summary');
+  const chip = within(t1Row, (node) => node.props?.['data-testid'] === 'gg-exec-status'
+    && page.text(node).includes('跑完未读'));
+  assert.ok(chip);
+  assert.equal(chip.props['data-group'], 'unread', 'chip keeps the real DSH state');
+  assert.equal(page.text(chip), '跑完未读 · 未读');
+  assert.ok(within(t1Row, (node) => node.props?.['data-testid'] === 'gg-chip-archived'));
+
+  // Open t1's drawer.
+  within(t1Row, (node) => node.props?.className === 'gg-day-main').props.onClick();
+  await settle(page);
+  const drawerRow = (id) => page.nodes().find((node) => node.props?.['data-executor-id'] === id
+    && String(node.props?.className ?? '').split(/\s+/).includes('gg-exec-row'));
+
+  // Natively archived mount: no 恢复/打开 bypass; offers 取消归档并打开 and the archived markers.
+  const nativeRow = drawerRow('e-unread');
+  assert.ok(nativeRow);
+  assert.equal(nativeRow.props['data-archived'], 'true');
+  assert.equal(nativeRow.props['data-session-archived'], 'true');
+  assert.equal(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-status') !== null, true);
+  assert.equal(page.text(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-status')), '未读');
+  assert.ok(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-archived'));
+  assert.ok(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-session-archived'));
+  const unarchiveOpen = within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-unarchive-open');
+  assert.ok(unarchiveOpen);
+  assert.equal(page.text(unarchiveOpen), '取消归档并打开');
+  assert.equal(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-restore'), null,
+    'restore is withheld while the DSH session is still archived');
+  assert.equal(within(nativeRow, (node) => node.props?.['data-testid'] === 'gg-exec-open'), null);
+  // The action reuses the issue #55 gate: archived notice + unarchive-and-open, never a blank open.
+  unarchiveOpen.props.onClick();
+  page.render();
+  const dialog = page.byTestId('gg-archived-session')[0];
+  assert.ok(dialog);
+  assert.deepEqual(opened, [], 'archived session is never opened directly');
+  const dismiss = within(dialog, (node) => node.type === 'button' && page.text(node) === '取消');
+  assert.ok(dismiss);
+  dismiss.props.onClick();
+  page.render();
+  assert.equal(page.byTestId('gg-archived-session').length, 0);
+
+  // A normal session mount: 归档 → PATCH {archived:true}; row stays visible with real state.
+  const runRow = () => drawerRow('e-run2');
+  const archiveButton = within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-archive');
+  assert.ok(archiveButton, 'active session mounts offer 归档');
+  assert.equal(within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-restore'), null);
+  archiveButton.props.onClick();
+  await settle(page);
+  const archivePatch = world.calls.find((call) => call.method === 'PATCH' && call.path === '/executors/e-run2');
+  assert.ok(archivePatch);
+  assert.deepEqual(parseBody(archivePatch), { archived: true });
+  assert.equal(world.executors.find((row) => row.id === 'e-run2').archived, true);
+  assert.equal(runRow().props['data-archived'], 'true');
+  assert.ok(within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-archived'));
+  assert.equal(page.text(within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-status')), '进行中',
+    'archived row keeps its real DSH status');
+  const restoreButton = within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-restore');
+  assert.ok(restoreButton, 'restore is offered after a manual archive');
+  const barRunRow = page.byTestId('gg-srow').find((node) => page.text(node).includes('并行进行中'));
+  assert.equal(barRunRow.props['data-archived'], 'true');
+  assert.ok(within(barRunRow, (node) => node.props?.['data-testid'] === 'gg-srow-archived'));
+
+  // Human executors never get archive controls.
+  const humanRow = drawerRow('e-human');
+  assert.ok(humanRow);
+  assert.equal(within(humanRow, (node) => node.props?.['data-testid'] === 'gg-exec-archive'), null);
+  assert.equal(within(humanRow, (node) => node.props?.['data-testid'] === 'gg-exec-restore'), null);
+
+  // 恢复 → PATCH {archived:false}; marker disappears and the session counts again.
+  restoreButton.props.onClick();
+  await settle(page);
+  const restorePatch = world.calls.filter((call) => call.method === 'PATCH' && call.path === '/executors/e-run2').at(-1);
+  assert.deepEqual(parseBody(restorePatch), { archived: false });
+  assert.equal(runRow().props['data-archived'], undefined);
+  assert.equal(within(runRow(), (node) => node.props?.['data-testid'] === 'gg-exec-archived'), null);
+  assert.equal(page.byTestId('gg-archived-session').length, 0);
+});
+
+function parseBody(call) {
+  return JSON.parse(String(call.body ?? '{}'));
+}

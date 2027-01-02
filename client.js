@@ -228,6 +228,19 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Whether one mount row is executor-archived for its task (issue #56).
+     * Accepts either the boolean flag or the persisted archive timestamp; a
+     * row written before the field existed is active. This is a plugin fact,
+     * never inferred from DSH's native session archive.
+     * @param {any} executor - mount / bar / snapshot row.
+     * @returns {boolean} true when this mount is archived.
+     */
+    function isExecutorArchived(executor) {
+      if (!executor || typeof executor !== 'object') return false;
+      return executor.archived === true || typeof executor.archivedAt === 'number';
+    }
+
+    /**
      * Read DSH's native archived session ids directly from the optional service.
      * @param {any} [workspaces] - service; defaults to the captured live one.
      * @returns {readonly string[]} archived session ids.
@@ -563,6 +576,10 @@ window.__ModuleLoader__.load({
       for (const source of sourceRows) {
         if (!source || typeof source !== 'object') continue;
         const row = { ...source };
+        // Executor archive is per mount and never changes the row's real DSH
+        // four-state group; normalize rows that only carry archivedAt (#56).
+        row.archived = isExecutorArchived(source);
+        row.archivedAt = row.archived && typeof source.archivedAt === 'number' ? source.archivedAt : null;
         const isSession = typeof row.sessionId === 'string' && row.sessionId !== '';
         if (isSession) {
           const summary = ready ? catalogObj.byId?.[row.sessionId] : undefined;
@@ -664,29 +681,55 @@ window.__ModuleLoader__.load({
     // ---------------------------------------------------------------------------
 
     /** The task-row aggregate badge labels. */
-    const TODAY_AGG_LABEL = { pending: '待确认', unread: '未读', running: '进行中', advance: '待推进' };
+    const TODAY_AGG_LABEL = {
+      pending: '待确认', unread: '未读', running: '进行中', advance: '待推进',
+      done: '已完成', dropped: '已关闭',
+    };
+    const TODAY_AGG_TERMINAL = new Set(['done', 'dropped']);
 
     /**
-     * The outer aggregate state of one task from its session primary states.
-     * 待确认 (count) → 未读 (unread+failed count, failed flag for the red tint) →
-     * 进行中 (all sessions running, at least one, no count) → 待推进 (otherwise).
-     * @param {Array<{status?: string}|string>} sessions - task session rows.
+     * The outer aggregate state of one task (issue #46 / #56).
+     * Terminal task status wins first: `done` → 已完成, `dropped` → 已关闭,
+     * without looking at sessions. Otherwise only active (non-archived) session
+     * executors count: 待确认 (count) → 未读 (unread+failed count, failed flag
+     * for the red tint) → 进行中 (all active sessions running, at least one, no
+     * count) → 待推进 (otherwise; also when every executor is archived or none
+     * exists).
+     * @param {Array<{status?: string, archived?: boolean, archivedAt?: number|null}|string>} sessions - task session rows.
+     * @param {string|null} [taskStatus] - task.status; terminal wins over sessions.
      * @returns {{status: string, count: number|null, failed: boolean, counts: object, total: number, tooltip: string}} aggregate.
      */
-    function taskAggregateState(sessions) {
+    function taskAggregateState(sessions, taskStatus) {
       const counts = { pending: 0, running: 0, failed: 0, unread: 0, idle: 0 };
       const list = Array.isArray(sessions) ? sessions : [];
+      if (TODAY_AGG_TERMINAL.has(taskStatus)) {
+        return {
+          status: taskStatus,
+          count: null,
+          failed: false,
+          counts,
+          total: 0,
+          tooltip: taskStatus === 'done' ? '任务已完成' : '任务已关闭',
+        };
+      }
+      let archivedCount = 0;
       for (const row of list) {
+        if (typeof row !== 'string' && isExecutorArchived(row)) {
+          archivedCount += 1;
+          continue;
+        }
         const status = typeof row === 'string' ? row : row?.status;
         if (status && Object.prototype.hasOwnProperty.call(counts, status)) counts[status] += 1;
         else counts.idle += 1;
       }
-      const total = list.length;
+      const total = list.length - archivedCount;
       const parts = [];
       for (const key of SESSION_STATE_ORDER) {
         if (counts[key] > 0) parts.push(`${sessionStateLabel(key)} ${counts[key]}`);
       }
-      const tooltip = total === 0 ? '暂无会话' : parts.join(' · ');
+      const tooltip = total === 0
+        ? (archivedCount > 0 ? '会话都已归档' : '暂无会话')
+        : parts.join(' · ');
       if (counts.pending > 0) {
         return { status: 'pending', count: counts.pending, failed: false, counts, total, tooltip };
       }
@@ -742,23 +785,35 @@ window.__ModuleLoader__.load({
           const sessionId = typeof executor.sessionId === 'string' ? executor.sessionId : '';
           if (!sessionId) continue;
           const summary = byId[sessionId];
+          const archived = isExecutorArchived(executor);
           sessions.push({
             key: `${raw.taskId}:${executor.id ?? sessionId}:${sessions.length}`,
             executorId: executor.id ?? null,
             sessionId,
+            archived,
+            archivedAt: archived && typeof executor.archivedAt === 'number' ? executor.archivedAt : null,
             status: sessionPrimaryState(dshSessionStatus(sessionId, statusBySession, catalogObj, ready)),
             title: todaySessionTitle(executor, summary, sessionId),
           });
         }
+        const status = typeof raw.status === 'string' ? raw.status : null;
         tasks.push({
           taskId: raw.taskId,
           title: typeof raw.title === 'string' ? raw.title : '',
+          status,
           sessions,
-          aggregate: taskAggregateState(sessions),
+          // Archived rows stay visible in the popover but never decide or
+          // count in the task's outer badge (#56). Terminal tasks ignore them.
+          aggregate: taskAggregateState(sessions, status),
         });
       }
+      // Existing four counters stay the card's summary shape; terminal tasks
+      // (done/dropped) never light the rail dot and are simply not counted there.
       const counts = { pending: 0, unread: 0, running: 0, advance: 0 };
-      for (const task of tasks) counts[task.aggregate.status] += 1;
+      for (const task of tasks) {
+        const key = task.aggregate.status;
+        if (Object.prototype.hasOwnProperty.call(counts, key)) counts[key] += 1;
+      }
       return { tasks, count: tasks.length, counts };
     }
 
@@ -949,6 +1004,7 @@ window.__ModuleLoader__.load({
     const CAND_WHY = { carry: '昨天没做完', unlocked: '刚解锁', stale: '3 天没推' };
     const EVENT_LABEL = {
       created: '建立', status: '状态', close: '关闭', attach: '执行者', detach: '执行者', delegate: '新建会话',
+      archive: '执行者', unarchive: '执行者',
       log: '记一笔', answer: '回答', accept: '接受', reject: '打回', receipt: '回执', park: '暂停',
       unpark: '恢复', focus_add: '加入今天', note: '备注',
     };
@@ -1271,6 +1327,7 @@ window.__ModuleLoader__.load({
     .gg-tag.failed{color:var(--dsw-alias-state-error-primary);border-color:var(--dsw-alias-state-error-primary);border-style:solid;background:var(--dsw-alias-state-error-secondary);font-weight:500}
     .gg-tag.lock{color:var(--dsw-alias-label-tertiary);border-style:dashed}
     .gg-tag.combo{color:var(--dsw-alias-state-warn-label);border-color:var(--dsw-alias-state-warn-tertiary);background:var(--dsw-alias-state-warn-secondary)}
+    .gg-tag.archived{color:var(--dsw-alias-label-tertiary);border-style:dashed;background:var(--dsw-alias-bg-base)}
     .gg-tag.unlocked{color:var(--dsw-alias-state-success-primary);border-color:var(--dsw-alias-state-success-secondary);background:var(--dsw-alias-state-success-secondary)}
     .gg-tag .gg-ico{width:12px;height:12px}
     /* "deeper than the visible indent" hint, printed on phones only. */
@@ -1299,11 +1356,14 @@ window.__ModuleLoader__.load({
     .gg-card h3{margin:0 0 8px;font-size:11px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-tertiary);text-transform:none}
     .gg-kv{display:flex;gap:8px;align-items:center;margin:4px 0;color:var(--dsw-alias-label-secondary);flex-wrap:wrap;line-height:1.6}
     .gg-kv b{color:var(--dsw-alias-label-primary);font-weight:500}
-    .gg-exec-label{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;font-weight:500;font-size:12px}
-    .gg-exec-row{display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
+    .gg-exec-label{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block;font-weight:500;font-size:12px}
+    .gg-exec-row{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:8px 0;border-bottom:1px solid var(--dsw-alias-border-l1)}
     .gg-exec-row:last-of-type{border-bottom:0}
     .gg-exec-ico{display:grid;place-items:center;width:22px;height:22px;flex:none;border-radius:6px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
-    .gg-exec-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+    .gg-exec-meta{flex:1 1 140px;min-width:120px;display:flex;flex-direction:column;gap:1px}
+    .gg-exec-subline{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}
+    .gg-exec-actions{display:flex;gap:2px;flex-wrap:wrap;justify-content:flex-end;margin-left:auto;max-width:100%}
+    .gg-exec-actions .gg-btn{flex:none}
     .gg-exec-sub{font-size:11px;color:var(--dsw-alias-label-tertiary)}
     .gg-exec-rename{display:flex;flex-direction:column;gap:4px;width:100%}
     .gg-exec-rename-input{height:26px;padding:0 8px;font-size:12px}
@@ -1337,6 +1397,8 @@ window.__ModuleLoader__.load({
     .gg-chip .gg-dot.failed{box-shadow:0 0 0 2px var(--dsw-alias-state-error-secondary)}
     .gg-chip.failed{border-color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-state-error-secondary);color:var(--dsw-alias-label-primary)}
     .gg-chip.failed:hover{border-color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-state-error-secondary);color:var(--dsw-alias-label-primary)}
+    .gg-chip.archived{border-style:dashed;opacity:.82}
+    .gg-chip.archived [data-testid="gg-chip-archived"]{font-size:10px;color:var(--dsw-alias-label-tertiary)}
     .gg-exec-sub[data-group="unread"]{color:var(--dsw-alias-state-warn-label);font-weight:500}
     .gg-exec-sub[data-state="failed"]{color:var(--dsw-alias-state-error-primary);font-weight:500}
     .gg-day-side{display:flex;flex-direction:column;align-items:flex-end;gap:4px;flex:none;min-width:84px;margin-left:auto}
@@ -1475,6 +1537,7 @@ window.__ModuleLoader__.load({
     .gg-srow .gg-sm{flex:1;min-width:0}
     .gg-srow .gg-l{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;font-weight:500}
     .gg-srow .gg-t{font-size:11px;color:var(--dsw-alias-label-tertiary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .gg-srow .gg-l .gg-tag{flex:none;height:18px;padding:0 6px;font-size:10px}
     /* ---- footer (only while no drawer is open) -------------------------- */
     .gg-foot{flex:none;display:flex;gap:6px;align-items:center;padding:8px 20px;border-top:1px solid var(--dsw-alias-border-l2);color:var(--dsw-alias-label-secondary);font-size:12px;background:var(--dsw-alias-bg-base)}
     /* ---- modals --------------------------------------------------------- */
@@ -1667,6 +1730,8 @@ window.__ModuleLoader__.load({
     .gg-ft-badge[data-status="unread"].failed{color:var(--dsw-alias-state-error-primary);background:color-mix(in srgb,var(--dsw-alias-state-error-primary) 13%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary) 34%,transparent)}
     .gg-ft-badge[data-status="running"]{color:var(--dsw-alias-state-business-primary);background:var(--dsw-alias-state-business-tertiary);border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 28%,transparent)}
     .gg-ft-badge[data-status="advance"]{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l1)}
+    .gg-ft-badge[data-status="done"]{color:var(--dsw-alias-state-success-primary);background:color-mix(in srgb,var(--dsw-alias-state-success-primary) 13%,transparent);border-color:color-mix(in srgb,var(--dsw-alias-state-success-primary) 34%,transparent)}
+    .gg-ft-badge[data-status="dropped"]{color:var(--dsw-alias-label-secondary);background:var(--dsw-alias-bg-layer-2);border-color:var(--dsw-alias-border-l1)}
     .gg-ft-open{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
     .gg-ft-empty{padding:8px 10px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
     .gg-ft-pop{--gg-ft-pop-bg:var(--dsw-alias-bg-overlay,var(--dsw-alias-bg-layer-1));position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:40;display:flex;flex-direction:column;min-width:0;max-height:min(62vh,430px);border:1px solid var(--dsw-alias-border-l1);border-radius:12px;background:var(--gg-ft-pop-bg);color:var(--dsw-alias-label-primary);box-shadow:var(--dsw-elevation-prominent,0 8px 24px rgb(0 0 0 / 18%))}
@@ -1691,6 +1756,8 @@ window.__ModuleLoader__.load({
     .gg-ft-sess-status[data-status="unread"]{color:var(--dsw-alias-state-success-primary)}
     .gg-ft-sess-status[data-status="failed"]{color:var(--dsw-alias-state-error-primary)}
     .gg-ft-sess-title{font-size:13px;line-height:1.35;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+    .gg-ft-sess.archived .gg-ft-sess-title{color:var(--dsw-alias-label-secondary)}
+    .gg-ft-sess .gg-tag.archived{flex:none;height:18px;padding:0 6px;font-size:10px}
     .gg-ft-current{margin-left:auto;flex:none;display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--dsw-alias-state-business-tertiary);color:var(--dsw-alias-state-business-primary);font-size:10px;line-height:1}
     .gg-ft-sess-arrow{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
     .gg-ft-rail-wrap{flex:0 0 36px;align-self:center;display:grid;place-items:center;width:36px;height:36px;margin:4px 2px;position:relative}
@@ -1975,8 +2042,10 @@ window.__ModuleLoader__.load({
         const counts = childCounts(tasks, task.id);
         const blocked = row.blocked ?? isBlocked(links, tasks, task.id);
         const logging = logFor === task.id;
-        // A human never contributes to 待确认 / 进行中 / 未读: those describe a session.
-        const sessionsHere = mine.filter(({ executor }) => executor.kind !== 'human');
+        // A human never contributes to 待确认 / 进行中 / 未读: those describe a
+        // session; an archived mount is excluded from the task-level summary
+        // while its chip stays visible with its real DSH state (issue #56).
+        const sessionsHere = mine.filter(({ executor }) => executor.kind !== 'human' && !isExecutorArchived(executor));
         const pending = sessionsHere.some(({ state }) => sessionStateGroup(state) === 'pending');
         const running = sessionsHere.some(({ state }) => sessionStateGroup(state) === 'running');
         const unread = sessionsHere.some(({ state }) => sessionStateGroup(state) === 'unread');
@@ -2027,16 +2096,19 @@ window.__ModuleLoader__.load({
               : (() => {
                 const group = sessionStateGroup(state);
                 const label = sessionStateLabel(state);
+                const archived = isExecutorArchived(executor);
                 return h('button', {
                   key: executor.id, type: 'button',
-                  className: `gg-chip${group === 'unread' ? ' unread' : ''}${state === 'failed' ? ' failed' : ''}`,
+                  className: `gg-chip${group === 'unread' ? ' unread' : ''}${state === 'failed' ? ' failed' : ''}${archived ? ' archived' : ''}`,
                   'data-state': state,
-                  title: `${executor.label} · ${label}`,
+                  'data-archived': archived ? 'true' : undefined,
+                  title: `${executor.label} · ${label}${archived ? ' · 已归档' : ''}`,
                   onClick: (event) => { event.stopPropagation(); onOpenSession(executor.sessionId); },
                 },
                 h('span', { className: `gg-dot ${sessionStateDot(state)}` }),
                 h(Icon, { name: 'message', small: true }),
-                h('span', { 'data-testid': 'gg-exec-status', 'data-group': group, 'data-state': state }, `${executor.label || '会话'} · ${label}`));
+                h('span', { 'data-testid': 'gg-exec-status', 'data-group': group, 'data-state': state }, `${executor.label || '会话'} · ${label}`),
+                archived ? h('span', { 'data-testid': 'gg-chip-archived' }, '已归档') : null);
               })()))
             : null,
           logging ? h(DayLogForm, { task, onCancel: onCancelLog, onSaved: onSavedLog, onSubmit: (entry) => onLog(task.id, entry) }) : null),
@@ -2620,12 +2692,19 @@ window.__ModuleLoader__.load({
      * cannot be saved (the host PATCH rejects it as well). A human row has no
      * status/open action, matching its "name on the task" semantics.
      */
-    function ExecutorRow({ executor, state, onOpenSession, onDetach, onRename }) {
+    function ExecutorRow({ executor, state, onOpenSession, onDetach, onRename, onArchive }) {
       const group = sessionStateGroup(state);
+      const archivedSessionIds = React.useSyncExternalStore(
+        subscribeArchivedSessions,
+        getArchivedSessionIdsSnapshot,
+        getArchivedSessionIdsSnapshot,
+      );
       const [draft, setDraft] = React.useState(null);
       const [saving, setSaving] = React.useState(false);
       const editing = draft !== null;
       const human = executor.kind === 'human';
+      const archived = !human && isExecutorArchived(executor);
+      const sessionArchived = !human && isSessionArchived(executor.sessionId, archivedSessionIds);
       const trimmed = editing ? draft.trim() : '';
       const canSave = trimmed !== '' && !saving;
       const start = () => { setDraft(executor.label || executor.sessionId || ''); };
@@ -2645,6 +2724,8 @@ window.__ModuleLoader__.load({
         className: 'gg-exec-row',
         'data-testid': human ? 'gg-exec-row-human' : 'gg-exec-row-session',
         'data-executor-id': executor.id,
+        'data-archived': archived ? 'true' : undefined,
+        'data-session-archived': sessionArchived ? 'true' : undefined,
       },
       h('span', { className: 'gg-exec-ico', 'aria-hidden': 'true' }, human ? '👤' : h(Icon, { name: 'message', small: true })),
       h('div', { className: 'gg-exec-meta' },
@@ -2677,22 +2758,54 @@ window.__ModuleLoader__.load({
             }, '保存')))
           : h(React.Fragment, null,
             h('b', { className: 'gg-exec-label', title: executor.label }, name),
-            human
-              ? h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')
-              : h('span', {
-                className: `gg-exec-sub${state === 'failed' ? ' failed' : ''}`,
-                'data-testid': 'gg-exec-status', 'data-group': group, 'data-state': state,
-              }, sessionStateLabel(state)))),
-      !human && executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null,
+            h('span', { className: 'gg-exec-subline' },
+              human
+                ? h('span', { className: 'gg-exec-sub', title: executor.note || '' }, executor.note ? `人 · ${executor.note}` : '人')
+                : h('span', {
+                  className: `gg-exec-sub${state === 'failed' ? ' failed' : ''}`,
+                  'data-testid': 'gg-exec-status', 'data-group': group, 'data-state': state,
+                }, sessionStateLabel(state)),
+              !human && archived ? h('span', { className: 'gg-tag archived', 'data-testid': 'gg-exec-archived' }, '已归档') : null,
+              sessionArchived ? h('span', {
+                className: 'gg-tag archived', 'data-testid': 'gg-exec-session-archived',
+                title: '这个会话仍在 DSH 工作区归档中',
+              }, '会话已归档') : null,
+              !human && executor.orphaned ? h('span', { className: 'gg-tag warn' }, '会话已不在') : null))),
       !editing
-        ? h('span', { style: { display: 'flex', gap: 2, flex: 'none' } },
+        ? h('span', { className: 'gg-exec-actions' },
           h('button', {
             type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-rename',
             title: '改它在这件事上做什么的显示名（不修改 DSH 会话标题）',
             disabled: saving, onClick: start,
           }, '改名'),
           !human && executor.sessionId && !executor.orphaned
-            ? h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onOpenSession(executor.sessionId) }, '打开')
+            ? (sessionArchived
+              ? h('button', {
+                type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-unarchive-open',
+                title: '先在 DSH 取消归档，再打开原会话',
+                onClick: () => onOpenSession(executor.sessionId),
+              }, '取消归档并打开')
+              : h('button', {
+                type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-open',
+                onClick: () => onOpenSession(executor.sessionId),
+              }, '打开'))
+            : null,
+          // Archive is per mount and reversible. While its DSH session is still
+          // natively archived, 恢复 is withheld so the user cannot bypass that
+          // archive; 取消归档并打开 above is the only way forward (issue #56/#55).
+          !human && !archived
+            ? h('button', {
+              type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-archive',
+              title: '归档这条执行者：保留挂载与会话，只是不再影响任务徽标',
+              onClick: () => onArchive?.(executor, true),
+            }, '归档')
+            : null,
+          !human && archived && !sessionArchived
+            ? h('button', {
+              type: 'button', className: 'gg-btn tiny ghost', 'data-testid': 'gg-exec-restore',
+              title: '恢复这条执行者，让它重新参与任务徽标聚合',
+              onClick: () => onArchive?.(executor, false),
+            }, '恢复')
             : null,
           h('button', { type: 'button', className: 'gg-btn tiny ghost', onClick: () => onDetach(executor) }, '移除'))
         : null);
@@ -2704,7 +2817,7 @@ window.__ModuleLoader__.load({
      */
     function TaskDrawer({
       graph, tasks, task, links, executors, execStates, events, receiptEvents, onClose, onLog, onAddExecutor,
-      onRenameExecutor,
+      onRenameExecutor, onArchiveExecutor,
       onOpenSession, onDetach, onOpenTask, onPark, onUnpark, onToggleStatus,
       onSetStatus, onEdit, onUnlink, onAddLink, onJudge, onAddToday, inToday, onMoveTask,
       onSchedule, dayPlans = [],
@@ -2829,7 +2942,7 @@ window.__ModuleLoader__.load({
           mine.length === 0 ? h('div', { className: 'gg-dim' }, '还没有执行者：可以加一个人，或交给一个会话')
             : mine.map(({ executor, state }) => h(ExecutorRow, {
               key: executor.id, executor, state,
-              onOpenSession, onDetach, onRename: onRenameExecutor,
+              onOpenSession, onDetach, onRename: onRenameExecutor, onArchive: onArchiveExecutor,
             })),
           h('div', { style: { marginTop: 8, display: 'flex', gap: 4, flexWrap: 'wrap' } },
             h('button', { type: 'button', className: 'gg-btn tiny', 'data-testid': 'gg-add-executor',
@@ -2961,6 +3074,7 @@ window.__ModuleLoader__.load({
             shown[group].map((row) => {
               const state = row.sessionState ?? (group === 'unread' ? 'unread' : group);
               const failed = state === 'failed';
+              const archived = isExecutorArchived(row);
               const action = row.receipt ? 'look' : group === 'pending' ? 'answer' : 'open';
               const run = () => {
                 if (action === 'look') return onOpenTask(row.taskId);
@@ -2968,13 +3082,17 @@ window.__ModuleLoader__.load({
                 return onOpen(row.sessionId);
               };
               return h('div', {
-                key: row.id, className: `gg-srow${failed ? ' failed' : ''}`,
+                key: row.id, className: `gg-srow${failed ? ' failed' : ''}${archived ? ' archived' : ''}`,
                 'data-testid': 'gg-srow', 'data-group': group, 'data-state': state,
+                'data-archived': archived ? 'true' : undefined,
                 onClick: run,
               },
               h('span', { className: `gg-dot ${sessionStateDot(state)}` }),
               h('div', { className: 'gg-sm' },
                 h('div', { className: 'gg-l' }, row.displayLabel || row.label || row.sessionId,
+                  archived ? h('span', {
+                    className: 'gg-tag archived', 'data-testid': 'gg-srow-archived', style: { marginLeft: 6 },
+                  }, '已归档') : null,
                   failed ? h('span', { className: 'gg-tag failed', style: { marginLeft: 6 } }, '失败') : null),
                 h('div', { className: 'gg-t' }, `${row.receipt ? '有回执' : row.taskTitle} · ${fmtTime(row.lastActiveAt ?? row.createdAt)}`)),
               h('button', {
@@ -3875,18 +3993,20 @@ window.__ModuleLoader__.load({
       if (openTask) {
         const sessionRows = openTask.sessions.map((row) => {
           const statusLabel = sessionStateLabel(row.status);
+          const archived = row.archived === true;
           const isCurrent = typeof currentSessionId === 'string'
             && currentSessionId !== ''
             && currentSessionId === row.sessionId;
           return h('button', {
             key: row.key,
             type: 'button',
-            className: 'gg-ft-sess',
+            className: `gg-ft-sess${archived ? ' archived' : ''}`,
             'data-testid': 'gg-ft-session',
             'data-session-id': row.sessionId,
             'data-status': row.status,
-            title: `${row.title} · ${statusLabel}`,
-            'aria-label': `${row.title} · ${statusLabel}`,
+            'data-archived': archived ? 'true' : undefined,
+            title: `${row.title} · ${statusLabel}${archived ? ' · 已归档' : ''}`,
+            'aria-label': `${row.title} · ${statusLabel}${archived ? ' · 已归档' : ''}`,
             onClick: () => {
               setOpenTaskId(null);
               archivedOpen.open(row.sessionId);
@@ -3897,6 +4017,9 @@ window.__ModuleLoader__.load({
               h('span', { className: `gg-ft-sess-status ${row.status}`, 'data-status': row.status },
                 h('span', { className: 'gg-ft-dot', 'aria-hidden': 'true' }),
                 h('span', null, statusLabel)),
+              archived
+                ? h('span', { className: 'gg-tag archived', 'data-testid': 'gg-ft-sess-archived' }, '已归档')
+                : null,
               isCurrent
                 ? h('span', { className: 'gg-ft-current', 'data-testid': 'gg-ft-current' }, '当前')
                 : null),
@@ -5029,6 +5152,22 @@ window.__ModuleLoader__.load({
         }
       };
 
+      /**
+       * Archive or restore one session mount for its task (issue #56). The
+       * write is per mount and reversible; a failed restore (for example the
+       * session is still natively archived in DSH) surfaces the host message.
+       * @param {object} executor - the mount row.
+       * @param {boolean} archived - true to archive, false to restore.
+       * @returns {Promise<void>} resolves after the refresh.
+       */
+      const archiveExecutor = async (executor, archived) => {
+        const name = executor?.label || executor?.sessionId || '执行者';
+        await run(
+          () => call(`/executors/${executor.id}`, 'PATCH', { archived: Boolean(archived) }),
+          archived ? `已归档「${name}」` : `已恢复「${name}」`,
+        );
+      };
+
       /** Answer a waiting session from the bar (peek) without leaving 主线. */
       const answerSession = async (taskId, executorId) => {
         const task = inventory.find((candidate) => candidate.id === taskId);
@@ -5579,6 +5718,7 @@ return h('div', { className: 'gg-page' },
               onLog: (taskId, entry) => void run(() => call(`/tasks/${taskId}/events`, 'POST', { kind: 'log', ...entry }), '已记一笔'),
               onAddExecutor: (task) => openAddExecutor(task, { mode: 'existing' }),
               onRenameExecutor: renameExecutor,
+              onArchiveExecutor: archiveExecutor,
               onOpenSession: openSession,
               onDetach: (executor) => {
                 // Reload the picker after a session left this task, so reopening
@@ -5870,6 +6010,7 @@ return h('div', { className: 'gg-page' },
         archivedSessionIdsOf,
         isSessionArchived,
         readArchivedSessionIds,
+        isExecutorArchived,
         archivedSessionPromptView,
         TODAY_AGG_LABEL,
       },

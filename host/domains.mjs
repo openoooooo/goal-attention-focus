@@ -110,6 +110,13 @@ const ExecutorRecord = z.object({
    * is never overwritten. Absent on records written before this field existed.
    */
   labelSource: z.enum(['title', 'manual']).optional(),
+  /**
+   * Executor-level archive of this one mount (issue #56). Absent/false means
+   * active. Never a DSH session archive: the session itself is untouched.
+   */
+  archived: z.boolean().optional(),
+  /** When this mount was archived, or null while active. */
+  archivedAt: z.number().nullable().optional(),
   intent: z.string(),
   state: z.enum(['running', 'waiting', 'failed', 'idle']),
   note: z.string(),

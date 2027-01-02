@@ -27,6 +27,7 @@ function make(overrides = {}) {
     listSessions: overrides.listSessions ?? (async () => SESSIONS),
     listLiveSessions: overrides.listLiveSessions,
     listWorkspaces: overrides.listWorkspaces ?? (() => WORKSPACES),
+    listArchivedSessionIds: overrides.listArchivedSessionIds,
     titlesFor: overrides.titlesFor ?? (async (ids) => new Map(ids.filter((id) => TITLES.has(id)).map((id) => [id, TITLES.get(id)]))),
     titleBudgetMs: overrides.titleBudgetMs,
     titleReadChunk: overrides.titleReadChunk,
@@ -808,4 +809,167 @@ test('the picker title cache is bounded too', async () => {
   await executors.titles(['a', 'b', 'c']);
   assert.equal(executors.titleCache.size, 2);
   assert.deepEqual([...executors.titleCache.keys()], ['b', 'c']);
+});
+
+
+// ---------------------------------------------------------------------------
+// Executor mount archive lifecycle (issue #56)
+// ---------------------------------------------------------------------------
+
+test('executor archive is per mount, reversible, recorded in the timeline, and detach still works', async () => {
+  const { service, executors } = make();
+  const graph = await service.createGraph({ name: 'G' });
+  const a = await service.createTask({ graphId: graph.id, title: 'A' });
+  const b = await service.createTask({ graphId: graph.id, title: 'B' });
+  const mountA = await executors.attach(a.id, { sessionId: 's-old' });
+  const mountB = await executors.attach(b.id, { sessionId: 's-old' });
+  assert.equal(mountA.archived, false);
+  assert.equal(mountA.archivedAt, null);
+  assert.equal(mountB.archived, false);
+
+  const archived = await executors.update(mountA.id, { archived: true });
+  assert.equal(archived.archived, true);
+  assert.equal(archived.archivedAt, 1000);
+  assert.equal(service.executors.get(mountA.id).archived, true, 'persisted in the executor record');
+  assert.equal(executors.ofTask(a.id)[0].archived, true);
+  assert.equal(executors.ofTask(b.id)[0].archived, false, 'the same session mounted on another task is independent');
+  const archiveEvent = service.eventsOf(a.id).find((event) => event.kind === 'archive');
+  assert.ok(archiveEvent, 'manual archive leaves a timeline event');
+  assert.equal(archiveEvent.refId, mountA.id);
+  assert.equal(archiveEvent.actor, 'human');
+  assert.equal(archiveEvent.text, '归档「s-old」');
+  assert.equal(service.eventsOf(b.id).some((event) => event.kind === 'archive'), false);
+
+  // Editing other fields on an archived mount keeps it archived.
+  const renamed = await executors.update(mountA.id, { label: '旧分支', intent: '先归档' });
+  assert.equal(renamed.archived, true);
+  assert.equal(renamed.label, '旧分支');
+  assert.equal(renamed.intent, '先归档');
+
+  const restored = await executors.update(mountA.id, { archived: false });
+  assert.equal(restored.archived, false);
+  assert.equal(restored.archivedAt, null);
+  const unarchiveEvent = service.eventsOf(a.id).find((event) => event.kind === 'unarchive');
+  assert.ok(unarchiveEvent, 'manual restore leaves a timeline event');
+  assert.equal(unarchiveEvent.actor, 'human');
+  assert.equal(unarchiveEvent.text, '恢复「旧分支」');
+
+  // Repeating the same state writes no duplicate archive/restore events.
+  await executors.update(mountA.id, { archived: true });
+  await executors.update(mountA.id, { archived: true });
+  assert.equal(service.eventsOf(a.id).filter((event) => event.kind === 'archive').length, 2);
+
+  // 移除 still deletes the mount itself, archived or not.
+  assert.deepEqual(await executors.detach(mountA.id), { deleted: true });
+  assert.deepEqual(executors.ofTask(a.id), []);
+  assert.equal(executors.ofTask(b.id).length, 1, 'the other task mount stays');
+});
+
+test('human executors are never archived and never enter archive propagation', async () => {
+  const native = { ids: ['s-old'] };
+  const { service, executors } = make({ listArchivedSessionIds: () => native.ids });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 'T' });
+  const human = await executors.attach(task.id, { kind: 'human', label: '小王' });
+  assert.equal(human.archived, false);
+  await assert.rejects(executors.update(human.id, { archived: true }), { code: 'invalid' });
+  await executors.syncWorkspaceArchives();
+  assert.equal(executors.ofTask(task.id)[0].archived, false);
+  assert.equal(service.eventsOf(task.id).some((event) => event.kind === 'archive'), false);
+});
+
+test('DSH native archive propagates one way to every mount and new mounts start archived', async () => {
+  const native = { ids: [] };
+  let reads = 0;
+  const { service, executors } = make({
+    listArchivedSessionIds: () => {
+      reads += 1;
+      return native.ids;
+    },
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const a = await service.createTask({ graphId: graph.id, title: 'A' });
+  const b = await service.createTask({ graphId: graph.id, title: 'B' });
+  const c = await service.createTask({ graphId: graph.id, title: 'C' });
+  const mountA = await executors.attach(a.id, { sessionId: 's-old' });
+  const mountB = await executors.attach(b.id, { sessionId: 's-old' });
+  assert.equal(mountA.archived, false);
+  assert.equal(mountB.archived, false);
+
+  // DSH archives the session: the next sync archives every mount and persists it.
+  native.ids = ['s-old'];
+  assert.equal(await executors.syncWorkspaceArchives(), 2);
+  for (const [taskId, mountId] of [[a.id, mountA.id], [b.id, mountB.id]]) {
+    const stored = service.executors.get(mountId);
+    assert.equal(stored.archived, true);
+    assert.equal(stored.archivedAt, 1000);
+    assert.equal(executors.ofTask(taskId)[0].archived, true);
+    const event = service.eventsOf(taskId).find((item) => item.kind === 'archive');
+    assert.ok(event, 'auto archive leaves a timeline event');
+    assert.equal(event.actor, 'system');
+    assert.equal(event.refId, mountId);
+    assert.match(event.text, /自动归档/);
+  }
+  // Repeated syncs do not duplicate writes or events.
+  assert.equal(await executors.syncWorkspaceArchives(), 0);
+  assert.equal(service.eventsOf(a.id).filter((event) => event.kind === 'archive').length, 1);
+
+  // DSH unarchiving the session never restores the mount: one-way propagation.
+  native.ids = [];
+  assert.equal(await executors.syncWorkspaceArchives(), 0);
+  assert.equal(executors.ofTask(a.id)[0].archived, true, 'canceling DSH archive keeps the executor archived');
+
+  // A new mount on a still-natively-archived session starts archived.
+  native.ids = ['s-old'];
+  const mountC = await executors.attach(c.id, { sessionId: 's-old' });
+  assert.equal(mountC.archived, true);
+  assert.equal(mountC.archivedAt, 1000);
+  assert.equal(service.eventsOf(c.id).some((event) => event.kind === 'archive' && event.actor === 'system'), true);
+  const fresh = await executors.attach(c.id, { sessionId: 's-new' });
+  assert.equal(fresh.archived, false, 'an unarchived session mounts active');
+
+  // While DSH still reports the session archived, restore is refused (no bypass).
+  await assert.rejects(executors.update(mountC.id, { archived: false }), { code: 'session-archived' });
+  assert.equal(executors.ofTask(c.id).find((row) => row.id === mountC.id).archived, true);
+
+  // Once DSH unarchives it, the mount stays archived until a human restores it.
+  native.ids = [];
+  const restored = await executors.update(mountC.id, { archived: false });
+  assert.equal(restored.archived, false);
+  assert.equal(restored.archivedAt, null);
+  assert.ok(reads > 0, 'the DSH archive set is only read, never written');
+});
+
+test('executor reads trigger the one-way archive sync without touching the session list', async () => {
+  const native = { ids: [] };
+  const reads = { sessions: 0, live: 0, titles: 0, archived: 0 };
+  const { service, executors } = make({
+    listSessions: async () => { reads.sessions += 1; return SESSIONS; },
+    listLiveSessions: async () => { reads.live += 1; return SESSIONS; },
+    titlesFor: async () => { reads.titles += 1; return new Map(); },
+    listArchivedSessionIds: () => { reads.archived += 1; return native.ids; },
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 'T' });
+  await executors.attach(task.id, { sessionId: 's-old' });
+  reads.sessions = 0;
+  reads.live = 0;
+  reads.titles = 0;
+  reads.archived = 0;
+  native.ids = ['s-old'];
+  await executors.workspaceSessions(task.id);
+  assert.equal(executors.ofTask(task.id)[0].archived, true, 'a picker read catches up DSH archive state');
+  assert.ok(reads.archived > 0);
+  // The picker's own single session-list read stays; archive sync adds none
+  // and never folds titles or reads live sessions.
+  assert.deepEqual({ sessions: reads.sessions, live: reads.live, titles: reads.titles }, { sessions: 1, live: 0, titles: 0 });
+});
+
+test('executor archive work adds no polling timers', async () => {
+  const { readFileSync } = await import('node:fs');
+  const hostFiles = ['host/executors.mjs', 'host/sidebar-today.mjs', 'host/sessionbar.mjs', 'host/routes.mjs', 'index.mjs'];
+  for (const file of hostFiles) {
+    const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.equal(/setInterval\s*\(/.test(source), false, `${file} adds no interval polling`);
+  }
 });

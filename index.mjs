@@ -49,6 +49,9 @@ export function apply(ctx, config) {
   // back to the persisted state (issue #10) rather than claim everything is idle.
   let listLiveSessions = async () => null;
   let listWorkspaces = () => [];
+  // DSH 0.4 native archive set (`workspaceRegistry.archivedSessionIds`),
+  // read-only: this plugin never calls DSH's archive/unarchive APIs (issue #56).
+  let listArchivedSessionIds = () => [];
   /** Session title reader; the session list itself carries no title. */
   let titlesOf = async () => new Map();
   ctx.inject(['sessionController'], (sessionCtx) => {
@@ -105,8 +108,23 @@ export function apply(ctx, config) {
         return [];
       }
     };
+    listArchivedSessionIds = () => {
+      try {
+        const ids = registry.archivedSessionIds;
+        if (Array.isArray(ids)) return ids;
+        if (ids && typeof ids[Symbol.iterator] === 'function') return [...ids];
+        return [];
+      } catch {
+        return [];
+      }
+    };
+    // Startup one-way archive propagation once the storage services exist.
+    void servicesReady
+      .then((readyServices) => readyServices?.executors?.syncWorkspaceArchives?.())
+      .catch(() => {});
     return () => {
       listWorkspaces = () => [];
+      listArchivedSessionIds = () => [];
     };
   });
 
@@ -182,6 +200,7 @@ export function apply(ctx, config) {
         listSessions: () => listSessions(),
         listLiveSessions: () => listLiveSessions(),
         listWorkspaces: () => listWorkspaces(),
+        listArchivedSessionIds: () => listArchivedSessionIds(),
         titlesFor: (sessionIds, signal) => titlesFor(sessionIds, signal),
       });
       const localDay = () => {
@@ -208,6 +227,8 @@ export function apply(ctx, config) {
         /* another instance or an older context: presets can hold the object directly */
       }
       releaseServices(services);
+      // Startup sync: catch up DSH-native session archives without a timer.
+      void executors.syncWorkspaceArchives().catch(() => {});
       return services;
     })();
 
