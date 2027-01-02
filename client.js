@@ -4863,7 +4863,7 @@ window.__ModuleLoader__.load({
         const pending = intentRef.current.pending;
         const key = `${date ?? ''}:${taskId}`;
         if (!pending.has(key)) return;
-        const intent = pending.get(key);
+        const { intent } = pending.get(key);
         pending.delete(key);
         try {
           await call(`/today/${taskId}/intent`, 'POST', { intent, ...(date ? { date } : {}) });
