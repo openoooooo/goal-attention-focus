@@ -454,6 +454,26 @@ function makeCurrentSession(initialId = null) {
   };
 }
 
+function makeWorkspaces(initialArchived = []) {
+  let archived = [...initialArchived];
+  let snapshot = { items: [], archivedSessionIds: archived, pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null };
+  const listeners = new Set();
+  const publish = () => {
+    snapshot = { ...snapshot, archivedSessionIds: archived };
+    for (const fn of [...listeners]) fn();
+  };
+  return {
+    list: {
+      getSnapshot: () => snapshot,
+      subscribe(fn) { listeners.add(fn); return () => { listeners.delete(fn); }; },
+      listenerCount: () => listeners.size,
+    },
+    setArchived(ids) { archived = Array.isArray(ids) ? [...ids] : []; publish(); },
+    archive(id) { if (!archived.includes(id)) { archived = [...archived, id]; publish(); } },
+    unarchive(id) { if (archived.includes(id)) { archived = archived.filter((item) => item !== id); publish(); } },
+  };
+}
+
 const respond = (data) => ({
   ok: true,
   status: 200,
@@ -480,7 +500,7 @@ function fakeFetch(world) {
 /**
  * Load client.js with fake services and capture the footer slot registration.
  * @param {{snapshot: any, calls?: any[]}} world - mutable fetch fixture.
- * @param {{status?: any, catalog?: any, current?: any, layout?: any, openSession?: Function}} [options] - services.
+ * @param {{status?: any, catalog?: any, current?: any, layout?: any, openSession?: Function, workspaces?: any, unarchiveSession?: Function}} [options] - services.
  */
 async function loadPlugin(world, options = {}) {
   world.calls = world.calls ?? [];
@@ -509,10 +529,12 @@ async function loadPlugin(world, options = {}) {
     },
   };
   const opened = [];
+  const handlers = {};
   const layout = options.layout ?? { toggleSidebar() { layout.toggled += 1; }, toggled: 0 };
   const uiWorkspace = {
     openSession(sessionId) { opened.push(sessionId); },
     ...(options.openSession ? { openSession: options.openSession } : {}),
+    ...(options.unarchiveSession ? { unarchiveSession: options.unarchiveSession } : {}),
   };
   const scope = {};
   module.apply({
@@ -526,6 +548,10 @@ async function loadPlugin(world, options = {}) {
     inject: (deps, fn) => {
       const ctx = {};
       if (Array.isArray(deps) && deps.includes('sessions')) ctx.sessions = options.catalog;
+      if (Array.isArray(deps) && deps.includes('workspaces')) {
+        handlers.workspaces = fn;
+        ctx.workspaces = options.workspaces;
+      }
       if (Array.isArray(deps) && deps.includes('uiSession:sessionStatus')) {
         ctx.uiSession = {
           ...(options.status ? { sessionStatus: options.status } : {}),
@@ -547,6 +573,7 @@ async function loadPlugin(world, options = {}) {
     window: win,
     document: doc,
     scope,
+    handlers,
   };
 }
 
@@ -1263,4 +1290,244 @@ test('optional DSH service subscriptions handle absent, late, replaced and unsub
   card.render();
   sessionRows = card.byTestId('gg-ft-session');
   assert.deepEqual(sessionRows.map((row) => row.props['data-status']), ['idle', 'idle']);
+});
+
+
+// ---------------------------------------------------------------------------
+// DSH native archived-session open protection (issue #55)
+// ---------------------------------------------------------------------------
+
+test('archived session helpers: native archive set membership and prompt view follow changes', () => {
+  assert.deepEqual(model.archivedSessionIdsOf({ archivedSessionIds: ['s1', 's2'] }), ['s1', 's2']);
+  assert.deepEqual(model.archivedSessionIdsOf(null), []);
+  assert.equal(model.isSessionArchived('s1', ['s1']), true);
+  assert.equal(model.isSessionArchived('s1', []), false);
+  assert.equal(model.isSessionArchived('', ['']), false);
+
+  const prompt = { sessionId: 's1', phase: 'idle', error: null };
+  const archivedView = model.archivedSessionPromptView(prompt, ['s1']);
+  assert.equal(archivedView.sessionId, 's1');
+  assert.equal(archivedView.archived, true);
+  assert.equal(archivedView.title, '会话已归档');
+  assert.equal(archivedView.actionLabel, '取消归档并打开');
+  assert.equal(archivedView.actionDisabled, false);
+  assert.equal(archivedView.error, null);
+
+  const readyView = model.archivedSessionPromptView(prompt, []);
+  assert.equal(readyView.archived, false);
+  assert.equal(readyView.title, '会话已取消归档');
+  assert.equal(readyView.actionLabel, '打开会话');
+  assert.equal(readyView.actionDisabled, false);
+
+  const busyView = model.archivedSessionPromptView({ sessionId: 's1', phase: 'unarchiving', error: null }, ['s1']);
+  assert.equal(busyView.busy, true);
+  assert.equal(busyView.actionDisabled, true);
+  assert.equal(busyView.actionLabel, '正在取消归档…');
+
+  const failedView = model.archivedSessionPromptView(
+    { sessionId: 's1', phase: 'error', error: '取消归档并打开失败：boom' },
+    ['s1'],
+  );
+  assert.equal(failedView.error, '取消归档并打开失败：boom');
+  assert.equal(failedView.actionLabel, '取消归档并打开');
+  assert.equal(model.archivedSessionPromptView(null, ['s1']), null);
+});
+
+test('archived open: protected open refuses archived sessions and missing workspaces keeps old behavior', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const workspaces = makeWorkspaces(['s1']);
+  const env = await loadPlugin(world, { catalog, status, current, workspaces });
+  assert.equal(env.model.openSessionOutcome('s1'), 'archived');
+  assert.equal(env.model.openSessionById('s1'), false);
+  assert.deepEqual(env.opened, [], 'archived session never reaches uiWorkspace.openSession');
+  assert.deepEqual(env.model.readArchivedSessionIds(), ['s1']);
+  assert.equal(env.model.isSessionArchived('s1', env.model.readArchivedSessionIds()), true);
+
+  assert.equal(env.model.openSessionOutcome('s2'), 'opened');
+  assert.deepEqual(env.opened, ['s2'], 'unarchived session opens directly like before');
+  assert.equal(env.model.openSessionById('s2'), true);
+  assert.deepEqual(env.opened, ['s2', 's2']);
+  assert.equal(env.model.openSessionOutcome(''), 'ignored');
+
+  // Archive snapshot changes are read live through the reusable helper.
+  workspaces.setArchived([]);
+  assert.deepEqual(env.model.readArchivedSessionIds(), []);
+  assert.equal(env.model.openSessionById('s1'), true);
+  assert.deepEqual(env.opened, ['s2', 's2', 's1']);
+
+  // Missing service: old direct-open behavior, no throw, no archived notice.
+  const world2 = fixture();
+  const services2 = fixtureServices();
+  const env2 = await loadPlugin(world2, services2);
+  assert.equal(env2.model.readArchivedSessionIds().length, 0);
+  assert.equal(env2.model.openSessionOutcome('s1'), 'opened');
+  assert.equal(env2.model.openSessionById('s1'), true);
+  assert.deepEqual(env2.opened, ['s1', 's1']);
+  const page2 = await mountCard(env2, { wide: true });
+  page2.click(page2.byTestId('gg-ft-head')[0]);
+  page2.click(taskRows(page2)[0]);
+  page2.click(page2.byTestId('gg-ft-session')[0]);
+  assert.deepEqual(env2.opened, ['s1', 's1', 's1']);
+  assert.equal(page2.byTestId('gg-archived-session').length, 0);
+});
+
+test('archived open: late workspaces service intercepts, cleanup restores direct open', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const env = await loadPlugin(world, { catalog, status, current });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  assert.deepEqual(env.opened, ['s1'], 'without workspaces the session opens directly');
+
+  const workspaces = makeWorkspaces(['s1']);
+  const cleanup = env.handlers.workspaces({ workspaces });
+  assert.equal(workspaces.list.listenerCount(), 1, 'archive snapshot subscribed on late arrival');
+  page.render();
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  assert.deepEqual(env.opened, ['s1'], 'late archive service now intercepts the archived session');
+  assert.equal(page.byTestId('gg-archived-session').length, 1);
+
+  cleanup();
+  assert.equal(workspaces.list.listenerCount(), 0, 'archive subscription torn down with the service');
+  page.render();
+  assert.equal(page.byTestId('gg-archived-session').length, 1, 'an already open notice stays visible');
+  const dialog = page.byTestId('gg-archived-session')[0];
+  const cancel = within(dialog, (node) => node.type === 'button' && page.text(node) === '取消');
+  page.click(cancel);
+  assert.equal(page.byTestId('gg-archived-session').length, 0, 'notice can be dismissed');
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  assert.deepEqual(env.opened, ['s1', 's1'], 'after service disposal old direct-open behavior returns');
+});
+
+test('archived open: footer card intercepts archived session, unarchive then waits for snapshot then opens', async () => {
+  recordedIntervals.length = 0;
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const workspaces = makeWorkspaces(['s1']);
+  const unarchiveCalls = [];
+  let releaseUnarchive;
+  const unarchiveGate = new Promise((resolve) => { releaseUnarchive = resolve; });
+  const env = await loadPlugin(world, {
+    catalog, status, current, workspaces,
+    unarchiveSession: async (sessionId) => {
+      unarchiveCalls.push(sessionId);
+      await unarchiveGate;
+    },
+  });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+
+  assert.deepEqual(env.opened, [], 'archived click never calls openSession');
+  let dialog = page.byTestId('gg-archived-session')[0];
+  assert.ok(dialog, 'archived notice is rendered');
+  assert.equal(dialog.props['data-state'], 'archived');
+  assert.equal(page.text(dialog).includes('会话已归档'), true);
+  let action = page.byTestId('gg-archived-action')[0];
+  assert.equal(page.text(action), '取消归档并打开');
+  assert.equal(action.props.disabled, false);
+  assert.deepEqual(unarchiveCalls, [], 'ordinary open click never auto-unarchives');
+
+  page.click(action);
+  page.render();
+  assert.deepEqual(unarchiveCalls, ['s1'], 'the explicit action starts unarchive once');
+  assert.deepEqual(env.opened, [], 'open waits for unarchive to finish and the archive snapshot to update');
+  dialog = page.byTestId('gg-archived-session')[0];
+  assert.equal(dialog.props['data-state'], 'unarchiving');
+  assert.equal(page.byTestId('gg-archived-action')[0].props.disabled, true);
+  assert.equal(page.text(page.byTestId('gg-archived-action')[0]), '正在取消归档…');
+
+  // Unarchive promise settles, but DSH's archive snapshot still lists s1: keep waiting.
+  releaseUnarchive();
+  await settle(page, 3);
+  assert.deepEqual(env.opened, [], 'still waiting while archivedSessionIds contains s1');
+
+  // Archive snapshot drops s1: open the same original session and close the notice.
+  workspaces.setArchived([]);
+  await settle(page, 5);
+  assert.deepEqual(env.opened, ['s1']);
+  assert.equal(page.byTestId('gg-archived-session').length, 0);
+  assert.equal(workspaces.list.listenerCount(), 1, 'one archive subscription, no polling');
+  assert.equal(recordedIntervals.length, 0, 'no polling timer created');
+});
+
+test('archived open: unarchive failure shows a visible error and never opens a blank session', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const workspaces = makeWorkspaces(['s1']);
+  let unarchiveCalls = 0;
+  const env = await loadPlugin(world, {
+    catalog, status, current, workspaces,
+    unarchiveSession: async () => {
+      unarchiveCalls += 1;
+      throw new Error('network down');
+    },
+  });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  page.click(page.byTestId('gg-archived-action')[0]);
+  await settle(page, 4);
+
+  assert.equal(unarchiveCalls, 1);
+  assert.deepEqual(env.opened, [], 'failed unarchive must not call openSession');
+  const dialog = page.byTestId('gg-archived-session')[0];
+  assert.ok(dialog, 'archived notice stays visible');
+  assert.equal(dialog.props['data-state'], 'archived');
+  const error = page.byTestId('gg-archived-error')[0];
+  assert.ok(error, 'failure is visible in the notice');
+  assert.equal(error.props.role, 'alert');
+  assert.equal(page.text(error).includes('取消归档并打开失败'), true);
+  assert.equal(page.text(error).includes('network down'), true);
+  assert.equal(page.byTestId('gg-archived-action')[0].props.disabled, false, 'the action can be retried');
+});
+
+test('archived open: archive snapshot changes update the notice state and button without unarchiving', async () => {
+  const world = fixture();
+  const { catalog, status, current } = fixtureServices();
+  const workspaces = makeWorkspaces(['s1']);
+  let unarchiveCalls = 0;
+  const env = await loadPlugin(world, {
+    catalog, status, current, workspaces,
+    unarchiveSession: async () => { unarchiveCalls += 1; },
+  });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  assert.equal(page.byTestId('gg-archived-session')[0].props['data-state'], 'archived');
+
+  // Someone unarchives it in DSH's own workspace UI while the notice is open.
+  workspaces.setArchived([]);
+  assert.equal(page.dirty, true, 'archive subscription repaints immediately');
+  page.render();
+  let dialog = page.byTestId('gg-archived-session')[0];
+  assert.equal(dialog.props['data-state'], 'ready');
+  assert.equal(page.text(dialog).includes('会话已取消归档'), true);
+  let action = page.byTestId('gg-archived-action')[0];
+  assert.equal(page.text(action), '打开会话');
+  assert.equal(action.props.disabled, false);
+
+  page.click(action);
+  await settle(page, 2);
+  assert.equal(unarchiveCalls, 0, 'opening a no-longer-archived session does not unarchive');
+  assert.deepEqual(env.opened, ['s1']);
+  assert.equal(page.byTestId('gg-archived-session').length, 0);
+
+  // Re-archive: the next click intercepts again (no stale unarchived assumption).
+  workspaces.setArchived(['s1']);
+  page.render();
+  page.click(taskRows(page)[0]);
+  page.click(page.byTestId('gg-ft-session')[0]);
+  dialog = page.byTestId('gg-archived-session')[0];
+  assert.equal(dialog.props['data-state'], 'archived');
+  assert.equal(page.text(dialog).includes('会话已归档'), true);
+  assert.equal(page.text(page.byTestId('gg-archived-action')[0]), '取消归档并打开');
 });
