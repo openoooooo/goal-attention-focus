@@ -143,6 +143,9 @@ type Executor = {
   sessionId: string | null
   personId: string | null
   label: string                // 这条挂载在干什么（不是会话标题）
+  labelSource?: 'title' | 'manual' // 可选；title 跟随会话改名，manual 不覆盖（旧记录可缺省）
+  archived?: boolean           // 执行者归档（按任务挂载，可逆）；缺省/false = 活跃
+  archivedAt?: number | null   // 归档时间；活跃为 null
   intent: string               // 这一轮要它做什么
   state: 'running' | 'waiting' | 'failed' | 'idle'
   note: string
@@ -154,6 +157,8 @@ type Executor = {
 ```
 
 唯一约束：`(taskId, sessionId)` 唯一（同一个人也不重复挂同一任务）。
+
+`archived` / `archivedAt` 只标记当前任务这一条挂载：不删除挂载，不停止或修改 DSH 会话，同一会话挂到其它任务互不影响；人执行者不归档。已归档执行者仍按真实四态展示，但不参与任务级徽标聚合。DSH 原生归档集合（`workspaceRegistry.archivedSessionIds`）只在 Host 启动或读取图/任务详情、会话栏、`/sidebar-today`、会话选择器时单向传播到所有相关挂载（写 `archived: true` 和一条 `system` 的 `archive` 事件），取消 DSH 归档不自动恢复；新挂到已归档会话的挂载初始即已归档；会话仍在 DSH 归档中时拒绝恢复（先「取消归档并打开」）。
 
 ### 3.5 `days` —— 一天的账本（这张表是产品的心脏）
 
@@ -216,7 +221,7 @@ type Event = {
   taskId: string
   kind:
     | 'created' | 'status' | 'close'
-    | 'attach' | 'detach' | 'delegate'
+    | 'attach' | 'detach' | 'delegate' | 'archive' | 'unarchive'
     | 'log' | 'answer' | 'accept' | 'reject'
     | 'receipt' | 'park' | 'unpark'
     | 'focus_add' | 'note'
@@ -228,8 +233,10 @@ type Event = {
 ```
 
 **计入"推动日"的白名单**：`delegate / attach / log / answer / accept / reject / receipt / focus_add`。
-**不计**：`created / status / close / note / detach / park / unpark`。
+**不计**：`created / status / close / note / detach / park / unpark / archive / unarchive`。
 每任务每天最多算 1 天（`count(distinct day)`）。
+
+`archive` / `unarchive` 记录执行者挂载的归档/恢复（`refId` 为 executorId）：人工操作 `actor: 'human'`，DSH 原生归档自动同步或挂到已归档会话时 `actor: 'system'`。只进时间线，不计入推动日。
 
 > **`log` 取代了原来的一键 `touch`**：文本必填，记的是"我做了什么"，
 > 不是一个没有解释的打卡数字。`payload.logKind ∈ think|talk|read|chase|other`，
@@ -385,6 +392,7 @@ invisible(D) =
 | 收到回执 | `events(receipt)` → `pendingReceipt` 为真 |
 | 接受 / 打回 | `events(accept/reject)` + update `tasks.reviewedAt` |
 | 关闭任务 | update `status/closedAt/conclusion` + `events(close)` |
+| 归档 / 恢复执行者 | update `executors.archived/archivedAt` + `events(archive/unarchive)`；DSH 原生归档单向同步写 `archive`（`actor: 'system'`） |
 | park | update `tasks.parkedAt/...` + `events(park)` |
 | 会话事件流 | insert `session_turns`（仅 user/message）+ 更新 `executors.lastActiveAt` |
 | 会话被删除 | update `executors.orphaned = true`（不删历史轮次） |
@@ -407,6 +415,7 @@ invisible(D) =
 8. `touchDays` 必须等于 `count(distinct day where kind in TOUCH)`；提供校验任务。
 9. `session_turns` 不存正文；`chars` 为近似值。
 10. 删除任务连带删 `focus/executors/events`；**不删会话**。
+11. 执行者归档只改挂载行（可逆），不删挂载、不触发 DSH 归档/取消归档；DSH 原生归档同步是单向的，取消会话归档不自动恢复执行者。
 
 ---
 
