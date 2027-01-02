@@ -1907,7 +1907,7 @@ function archiveFixture() {
   };
 }
 
-test('footer card: archived rows stay visible with 已归档 and real state, badges ignore them, terminal labels win', async () => {
+test('footer card: archived rows are hidden from the popover and excluded from its count; badges ignore them, terminal labels win', async () => {
   recordedIntervals.length = 0;
   const world = archiveFixture();
   const catalog = makeCatalog({
@@ -1946,30 +1946,117 @@ test('footer card: archived rows stay visible with 已归档 and real state, bad
   assert.equal(page.text(bDropped), '已关闭');
   assert.equal(bDropped.props.title, '任务已关闭');
 
-  // Popover: both sessions stay listed; the archived one keeps its real DSH
-  // status and carries 已归档; clicking it still opens the session.
+  // Popover: only the active session is listed and counted; the archived row
+  // disappears along with its 已归档 tag and archived styling.
   page.click(rows[0]);
-  const pop = page.byTestId('gg-ft-pop')[0];
-  assert.match(page.text(pop), /任务会话 · 2 个会话/);
+  let pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 1 个会话/);
   let sessionRows = page.byTestId('gg-ft-session');
   assert.deepEqual(sessionRows.map((row) => [row.props['data-session-id'], row.props['data-status']]), [
-    ['s-run', 'running'], ['s-arch', 'idle'],
+    ['s-run', 'running'],
   ]);
-  assert.equal(sessionRows[1].props['data-archived'], 'true');
-  assert.ok(within(sessionRows[1], (node) => node.props?.['data-testid'] === 'gg-ft-sess-archived'));
-  assert.equal(page.text(sessionRows[1]).includes('已归档'), true);
-  assert.equal(page.text(sessionRows[1]).includes('空闲'), true, 'real DSH status stays visible');
-  page.click(sessionRows[1]);
-  assert.deepEqual(env.opened, ['s-arch'], 'plugin archive never blocks opening the session');
+  assert.equal(sessionRows[0].props['data-archived'], undefined);
+  assert.equal(page.byTestId('gg-ft-sess-archived').length, 0);
+  assert.equal(page.text(pop).includes('已归档'), false);
+  assert.equal(page.text(pop).includes('归档空闲会话'), false, 'the archived session is not rendered at all');
+  page.click(sessionRows[0]);
+  assert.deepEqual(env.opened, ['s-run'], 'active session row still opens the session');
 
-  // All-archived task popover still shows its pending session's real state.
+  // All-archived task popover: no archived rows, zero count, explicit empty state.
   page.click(taskRows(page)[1]);
-  sessionRows = page.byTestId('gg-ft-session');
-  assert.equal(sessionRows.length, 1);
-  assert.equal(sessionRows[0].props['data-status'], 'pending');
-  assert.equal(sessionRows[0].props['data-archived'], 'true');
-  assert.equal(page.byTestId('gg-ft-sess-archived').length, 1);
+  pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 0 个会话/);
+  assert.equal(page.byTestId('gg-ft-session').length, 0);
+  assert.equal(page.byTestId('gg-ft-sess-archived').length, 0);
+  assert.equal(page.text(page.byTestId('gg-ft-pop-empty')[0]), '没有未归档的关联会话');
+
+  // Task with no associated sessions keeps the original empty state.
+  page.click(taskRows(page)[3]);
+  pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 0 个会话/);
+  assert.equal(page.byTestId('gg-ft-session').length, 0);
+  assert.equal(page.text(page.byTestId('gg-ft-pop-empty')[0]), '这个任务暂时没有关联会话');
   assert.equal(recordedIntervals.length, 0, 'no timer added for archive state');
+});
+
+test('footer card popover hides both manually archived and DSH-native propagated archived sessions', async () => {
+  const native = { ids: [] };
+  const host = await makeHost('2027-01-01', { listArchivedSessionIds: () => native.ids });
+  const mixed = await host.service.createTask({ graphId: host.graph.id, title: '混合归档任务' });
+  const allArchived = await host.service.createTask({ graphId: host.graph.id, title: '全部归档任务' });
+  for (const task of [mixed, allArchived]) await host.focus.add({ taskId: task.id });
+  await host.putExecutor(mixed.id, { sessionId: 's-active', label: '活跃会话', labelSource: 'title' });
+  const mixedManual = await host.putExecutor(mixed.id, { sessionId: 's-manual', label: '手动归档会话', labelSource: 'title' });
+  await host.putExecutor(mixed.id, { sessionId: 's-native', label: '原生归档会话', labelSource: 'title' });
+  const allManualOnly = await host.putExecutor(allArchived.id, { sessionId: 's-manual-only', label: '手动归档会话', labelSource: 'title' });
+  const allManual = await host.putExecutor(allArchived.id, { sessionId: 's-manual-two', label: '另一个手动归档会话', labelSource: 'title' });
+  const allNative = await host.putExecutor(allArchived.id, { sessionId: 's-native-only', label: '原生归档会话', labelSource: 'title' });
+  // Manual archive and DSH native archive (propagated one way on snapshot read).
+  await host.executors.update(mixedManual.id, { archived: true });
+  await host.executors.update(allManualOnly.id, { archived: true });
+  await host.executors.update(allManual.id, { archived: true });
+  native.ids = ['s-native', 's-native-only'];
+  const snapshot = await host.sidebarToday.snapshot();
+  assert.equal(host.service.executors.get(mixedManual.id).archived, true, 'manual archive persisted');
+  assert.equal(host.service.executors.get(allNative.id).archived, true, 'DSH native archive propagated');
+  const mixedRows = snapshot.tasks.find((task) => task.taskId === mixed.id).executors;
+  assert.deepEqual(mixedRows.map((row) => [row.sessionId, row.archived]), [
+    ['s-active', false], ['s-manual', true], ['s-native', true],
+  ]);
+  assert.equal(snapshot.tasks.find((task) => task.taskId === allArchived.id).executors.every((row) => row.archived), true);
+
+  const world = { snapshotError: false, calls: [], snapshot };
+  const catalog = makeCatalog({
+    's-active': { title: '活跃会话' },
+    's-manual': { title: '手动归档会话' },
+    's-native': { title: '原生归档会话' },
+    's-manual-only': { title: '手动归档会话' },
+    's-manual-two': { title: '另一个手动归档会话' },
+    's-native-only': { title: '原生归档会话' },
+  });
+  const status = makeSessionStatus({
+    's-active': { running: true },
+    's-manual': { pendingInteraction: { kind: 'question' } },
+    's-native': { completionUnread: true },
+    's-manual-only': { running: false },
+    's-manual-two': { completionFailed: true, completionUnread: true },
+    's-native-only': { pendingInteraction: { kind: 'approval' } },
+  });
+  const env = await loadPlugin(world, { catalog, status, current: makeCurrentSession('s-native') });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  const rowOf = (taskId) => taskRows(page).find((row) => row.props['data-task-id'] === taskId);
+  assert.ok(rowOf(mixed.id));
+  assert.ok(rowOf(allArchived.id));
+
+  // Outer badges still ignore every archived row (including pending/unread ones).
+  assert.equal(badgeOf(page, rowOf(mixed.id)).props['data-status'], 'running');
+  assert.equal(badgeOf(page, rowOf(mixed.id)).props.title, '进行中 1');
+  assert.equal(badgeOf(page, rowOf(allArchived.id)).props['data-status'], 'advance');
+  assert.equal(badgeOf(page, rowOf(allArchived.id)).props.title, '会话都已归档');
+
+  // Mixed task popover: only the active session remains, and the count is 1.
+  page.click(rowOf(mixed.id));
+  let pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 1 个会话/);
+  let sessionRows = page.byTestId('gg-ft-session');
+  assert.deepEqual(sessionRows.map((row) => [row.props['data-session-id'], row.props['data-status']]), [
+    ['s-active', 'running'],
+  ]);
+  assert.equal(page.byTestId('gg-ft-sess-archived').length, 0);
+  assert.equal(page.text(pop).includes('已归档'), false);
+  assert.equal(page.text(pop).includes('手动归档会话'), false);
+  assert.equal(page.text(pop).includes('原生归档会话'), false);
+  page.click(sessionRows[0]);
+  assert.deepEqual(env.opened, ['s-active']);
+
+  // All-archived task (manual + native) popover: empty state, no archived rows.
+  page.click(rowOf(allArchived.id));
+  pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 0 个会话/);
+  assert.equal(page.byTestId('gg-ft-session').length, 0);
+  assert.equal(page.byTestId('gg-ft-sess-archived').length, 0);
+  assert.equal(page.text(page.byTestId('gg-ft-pop-empty')[0]), '没有未归档的关联会话');
 });
 
 test('collapsed rail: terminal or fully-archived tasks never light the reminder dot', async () => {
