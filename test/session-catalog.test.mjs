@@ -423,7 +423,9 @@ function fakeFetch(world) {
     }
     if (method === 'GET' && path === '/inbox') return respond([]);
     if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
-    if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
+    if (method === 'GET' && path === '/sessions') {
+      return respond({ sessions: world.pickerSessions ?? [], workspaces: world.pickerWorkspaces ?? [] });
+    }
     if (method === 'GET' && path === '/sessions/titles') {
       const ids = (parsed.searchParams.get('ids') ?? '').split(',').filter(Boolean);
       world.titleCalls.push(ids);
@@ -559,6 +561,28 @@ const headingsOf = (page) => {
   return headings;
 };
 const todayRowOf = (page, taskId) => page.byTestId('gg-day-row').find((node) => node.props['data-task-id'] === taskId);
+const pickerSessionRow = (sessionId, title, extra = {}) => ({
+  sessionId, title, displayTitle: title, running: false, blank: false, updatedAt: 10,
+  cwd: '/w1', workspaceId: 'w1', workspace: '工作区一', outsideWorkspaces: false,
+  workspacePath: '/w1', attachedHere: false, ...extra,
+});
+const pickerRowOf = (page, sessionId) => page.byTestId('gg-session-row')
+  .find((node) => node.props['data-session-id'] === sessionId);
+const pickerRowMeta = (page, row) => {
+  assert.ok(row, 'picker row is rendered');
+  const meta = within(row, (node) => node.props?.className === 'gg-sr-meta');
+  assert.ok(meta, 'picker row has the status/workspace meta line');
+  return page.text(meta);
+};
+async function openAddExecutorModal(page, taskId) {
+  within(todayRowOf(page, taskId), (node) => node.props?.className === 'gg-day-main').props.onClick();
+  await settle(page);
+  const add = page.byTestId('gg-add-executor')[0];
+  assert.ok(add, 'task drawer offers 添加执行者');
+  add.props.onClick();
+  await settle(page, 30);
+  assert.ok(page.byTestId('gg-add-executor-modal')[0], 'add-executor modal opens');
+}
 
 // ---------------------------------------------------------------------------
 // Tests
@@ -909,4 +933,103 @@ test('a running direct subagent shows the parent as 进行中 on bar, today, dra
   assert.equal(barRow(page, '空闲会话').props['data-group'], 'idle');
   assert.equal(statusOf(page, todayRowOf(page, 't-idle')).props['data-group'], 'idle');
   assert.equal(sessionbarCalls(world), initialCalls, 'zero host reads across live child state changes');
+});
+
+test('add-executor picker rows use the shared live primary state, including a running direct subagent', async () => {
+  const world = makeWorld();
+  world.pickerWorkspaces = [
+    { id: 'w1', title: '工作区一', path: '/w1' },
+    { id: 'w2', title: '工作区二', path: '/w2' },
+  ];
+  world.pickerSessions = [
+    pickerSessionRow('s10', '待确认候选'),
+    pickerSessionRow('s2', '自身运行候选', { running: true }),
+    pickerSessionRow('s4', '失败候选'),
+    pickerSessionRow('s1', '未读候选'),
+    pickerSessionRow('s5', '子Agent运行候选'),
+    pickerSessionRow('s8', '实时空闲候选', { running: true }),
+    pickerSessionRow('s7', '空闲候选'),
+    pickerSessionRow('host-run', '无实时数据运行候选', { running: true }),
+    pickerSessionRow('host-idle', '无实时数据空闲候选'),
+    pickerSessionRow('attached-1', '已挂载候选', {
+      workspaceId: 'w2', workspace: '工作区二', workspacePath: '/w2', attachedHere: true,
+    }),
+  ];
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+  const sessionCalls = () => world.calls.filter((call) => call.path === '/sessions').length;
+  const callsBefore = sessionCalls();
+  await openAddExecutorModal(page, 't-idle');
+  assert.equal(sessionCalls(), callsBefore + 1, 'the picker still reads /sessions once');
+
+  // Same four-state priority and labels as the main bar / today / drawer / chain.
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's10')), '待确认 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's2')), '进行中 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's4')), '失败 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's1')), '未读 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's5')), '空闲 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's8')), '空闲 · 工作区一',
+    'live catalog/status data decides the state over the host running bit');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's7')), '空闲 · 工作区一');
+  // Sessions absent from catalog and status table keep the old host fallback.
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 'host-run')), '进行中 · 工作区一');
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 'host-idle')), '空闲 · 工作区一');
+
+  // Parent idle, direct subagent running: subscribed status/catalog repaint the
+  // candidate row immediately, exactly like the bar/today chip (#54/#57).
+  status.set('sub-child', { running: true });
+  catalog.setProjection('s5', { values: { subagentCatalog: [{ id: 'sub-child' }] } });
+  assert.equal(page.dirty, true, 'the page stays subscribed to the live tables');
+  page.render();
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's5')), '进行中 · 工作区一');
+  status.set('sub-child', { running: false });
+  page.render();
+  assert.equal(pickerRowMeta(page, pickerRowOf(page, 's5')), '空闲 · 工作区一');
+  assert.equal(sessionCalls(), callsBefore + 1, 'live state changes never re-read /sessions');
+  assert.equal(sessionbarCalls(world), 1, 'no extra bar poll is introduced');
+
+  // Selection, attached marking and filters are unchanged.
+  assert.equal(pickerRowOf(page, 's10').props['aria-selected'], 'true', 'first addable session preselects as before');
+  pickerRowOf(page, 's5').props.onClick();
+  page.render();
+  assert.equal(pickerRowOf(page, 's5').props['aria-selected'], 'true');
+  assert.equal(pickerRowOf(page, 's10').props['aria-selected'], 'false');
+  const attached = pickerRowOf(page, 'attached-1');
+  assert.equal(attached.props.disabled, true);
+  assert.match(page.text(attached), /已在这件事上/);
+
+  page.byTestId('gg-session-search')[0].props.onChange({ target: { value: '子Agent' } });
+  page.render();
+  assert.deepEqual(page.byTestId('gg-session-row').map((node) => node.props['data-session-id']), ['s5']);
+  page.byTestId('gg-session-search')[0].props.onChange({ target: { value: '' } });
+  page.render();
+
+  page.byTestId('gg-session-workspace')[0].props.onChange({ target: { value: 'w2' } });
+  page.render();
+  const filteredIds = page.byTestId('gg-session-row').map((node) => node.props['data-session-id']);
+  assert.equal(filteredIds.includes('attached-1'), true, 'workspace filter keeps the matching row');
+  assert.equal(filteredIds.includes('s5'), true, 'the selected row stays pinned when filtered out');
+  assert.equal(filteredIds.includes('s7'), false, 'other workspaces are filtered out');
+});
+
+test('add-executor picker keeps the host running fallback when live DSH data is missing or not ready', async () => {
+  const world = makeWorld();
+  world.pickerSessions = [
+    pickerSessionRow('host-run', '运行候选', { running: true }),
+    pickerSessionRow('host-idle', '空闲候选'),
+  ];
+
+  // Both optional DSH services absent (a profile without status/catalog).
+  const noServices = await mount(world, { catalog: null, status: null });
+  await openAddExecutorModal(noServices, 't-idle');
+  assert.equal(pickerRowMeta(noServices, pickerRowOf(noServices, 'host-run')), '进行中 · 工作区一');
+  assert.equal(pickerRowMeta(noServices, pickerRowOf(noServices, 'host-idle')), '空闲 · 工作区一');
+
+  // Catalog present but still not ready: live data is unavailable, no throw.
+  const unreadyCatalog = makeCatalog({}, 'pending');
+  const notReady = await mount(world, { catalog: unreadyCatalog, status: null });
+  await openAddExecutorModal(notReady, 't-idle');
+  assert.equal(pickerRowMeta(notReady, pickerRowOf(notReady, 'host-run')), '进行中 · 工作区一');
+  assert.equal(pickerRowMeta(notReady, pickerRowOf(notReady, 'host-idle')), '空闲 · 工作区一');
 });

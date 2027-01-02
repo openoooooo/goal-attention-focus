@@ -643,6 +643,38 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * One add-executor candidate row's primary state (issue #64): the same
+     * shared live rule as the main session bar, today list, drawer, chain and
+     * sidebar card (`dshSessionStatus` + `sessionPrimaryState`, including a
+     * running direct subagent child) whenever DSH knows the session (catalog
+     * summary/projection or a status row). With no live DSH data — missing
+     * services, a not-ready catalog, or a session in neither the catalog nor
+     * the status table — it keeps the Host `/sessions` row's `running`
+     * fallback as 进行中 / 空闲, never inventing another state.
+     * @param {any} session - `/sessions` picker row.
+     * @param {Map<string, any>|null} statusBySession - DSH client status table.
+     * @param {object|null} catalog - DSH client session catalog snapshot.
+     * @returns {'pending'|'running'|'failed'|'unread'|'idle'} primary state.
+     */
+    function pickerSessionState(session, statusBySession, catalog) {
+      const sessionId = typeof session?.sessionId === 'string' ? session.sessionId : '';
+      const catalogObj = catalog && catalog !== EMPTY_SESSION_CATALOG ? catalog : null;
+      const ready = Boolean(catalogObj && sessionCatalogReady(catalogObj));
+      const live = sessionId ? dshSessionStatus(sessionId, statusBySession, catalogObj, ready) : null;
+      let hasLive = Boolean(live);
+      if (!hasLive && sessionId && ready) {
+        const byId = catalogObj.byId;
+        const projections = catalogObj.projectionsBySession;
+        hasLive = Boolean(
+          (byId && typeof byId === 'object' && Object.prototype.hasOwnProperty.call(byId, sessionId))
+          || (projections && typeof projections === 'object' && Object.prototype.hasOwnProperty.call(projections, sessionId)),
+        );
+      }
+      if (hasLive) return sessionPrimaryState(live);
+      return session?.running ? 'running' : 'idle';
+    }
+
+    /**
      * Executor id → primary state for every session executor (humans excluded).
      * @param {object[]} executors - display executors.
      * @param {Map<string, any>|null} statusBySession - DSH client status table.
@@ -3288,6 +3320,7 @@ window.__ModuleLoader__.load({
      */
     function AddExecutorModal({
       task, tasks = [], todayRows = [], sessions = [], workspaces = [], workspaceFilter = '',
+      sessionStatus = null, sessionCatalog = null,
       newWorkspaces = [], newWorkspacesError = null,
       initialKind = 'agent', initialMode = 'existing', initialSessionId = '',
       pack = null, packLoading = false, packError = null, sessionsLoading = false, sessionsError = null,
@@ -3463,6 +3496,7 @@ window.__ModuleLoader__.load({
       const sessionRow = (session) => {
         const attached = here(session);
         const selected = session.sessionId === sessionId;
+        const state = pickerSessionState(session, sessionStatus, sessionCatalog);
         return h('button', {
           key: session.sessionId, type: 'button', role: 'option',
           className: `gg-session-row${selected ? ' sel' : ''}`, 'data-testid': 'gg-session-row',
@@ -3473,7 +3507,7 @@ window.__ModuleLoader__.load({
         h('span', { className: 'gg-sr-main' },
           h('span', { className: 'gg-sr-name' }, rowName(session)),
           h('span', { className: 'gg-sr-meta' },
-            `${session.running ? '进行中' : '空闲'} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'}`)),
+            `${sessionStateLabel(state)} · ${session.outsideWorkspaces ? `${session.workspace || '未知路径'}（不在工作区）` : session.workspace || '未知工作区'}`)),
         attached ? h('span', { className: 'gg-tag' }, '已在这件事上') : null,
         h('span', { className: 'gg-sr-time' }, fmtAge(session.updatedAt)));
       };
@@ -5832,6 +5866,11 @@ return h('div', { className: 'gg-page' },
           tasks: inventory,
           todayRows,
           sessions,
+          // Same subscribed live state tables as the main bar and today card
+          // (issue #64): the picker rows derive their status from these, no
+          // extra host read or subscription of their own.
+          sessionStatus,
+          sessionCatalog,
           workspaces,
           // 新建会话's own registry-only list; the picker filter above stays on
           // /sessions' workspaces so the existing branch is unchanged.
