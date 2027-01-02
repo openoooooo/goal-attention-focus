@@ -285,6 +285,15 @@ function fakeFetch(world) {
       }
       return respond(null);
     }
+    if (method === 'POST' && /^\/today\/[^/]+\/intent$/.test(path)) {
+      const taskId = path.split('/')[2];
+      const row = world.todayRows.find((item) => item.taskId === taskId);
+      if (!row) return respondError('not found', 'not-found');
+      // Mirror the host: a string intent is trimmed and kept; any other JSON
+      // shape clears the row's sentence.
+      row.intent = typeof body?.intent === 'string' ? body.intent.trim() : '';
+      return respond(row);
+    }
     if (method === 'GET' && path === '/inbox') return respond([]);
     if (method === 'GET' && path === '/workspaces') return respond({ workspaces: [] });
     if (method === 'GET' && path === '/sessions') return respond({ sessions: [], workspaces: [] });
@@ -730,4 +739,64 @@ test('今日 day switch shows the chosen day\'s planned rows read from GET /toda
   await settle();
   const pushed = world.calls.find((call) => call.method === 'POST' && call.path === '/today/l5/pushed');
   assert.deepEqual(pushed?.body, { pushed: true, date: tomorrow });
+});
+
+test('today 推到 input: blur and Enter save the typed string, debounce still autosaves', async () => {
+  const world = makeWorld();
+  const page = await mount(world);
+  const settle = async (turns = 12) => {
+    for (let turn = 0; turn < turns; turn += 1) { await tick(); page.render(); }
+  };
+  const sleep = (ms) => new Promise((resolve) => rawSetTimeout(resolve, ms));
+  const rowOf = (title) => page.byTestId('gg-day-row').find((node) => page.text(node).includes(title));
+  const intentInput = (title) => {
+    const row = rowOf(title);
+    assert.ok(row, `row for ${title} is rendered`);
+    const stack = [row];
+    while (stack.length) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (Array.isArray(node)) { stack.push(...node); continue; }
+      if (node.props?.['data-testid'] === 'gg-day-intent') return node;
+      if (node.props?.children) stack.push(node.props.children);
+    }
+    return null;
+  };
+  const intentPosts = () => world.calls.filter((call) => call.method === 'POST' && call.path === '/today/l6/intent');
+
+  // Clicking away blurs the field: the full typed text is posted as a string
+  // and the row/input keep it.
+  const first = intentInput('今日必做');
+  first.props.onChange({ target: { value: '把冒烟跑一遍' } });
+  page.render();
+  assert.equal(intentInput('今日必做').props.value, '把冒烟跑一遍');
+  intentInput('今日必做').props.onBlur();
+  await settle();
+  assert.equal(intentPosts().length, 1);
+  assert.deepEqual(intentPosts()[0].body, { intent: '把冒烟跑一遍' });
+  assert.equal(world.todayRows.find((row) => row.taskId === 'l6').intent, '把冒烟跑一遍');
+  assert.equal(intentInput('今日必做').props.value, '把冒烟跑一遍', 'input keeps its text after blur');
+
+  // Enter blurs the field and saves the same way.
+  intentInput('今日必做').props.onChange({ target: { value: '先跑接口' } });
+  page.render();
+  const enter = intentInput('今日必做');
+  enter.props.onKeyDown({ key: 'Enter', currentTarget: { blur: () => intentInput('今日必做').props.onBlur() } });
+  await settle();
+  assert.equal(intentPosts().length, 2);
+  assert.deepEqual(intentPosts()[1].body, { intent: '先跑接口' });
+  assert.equal(world.todayRows.find((row) => row.taskId === 'l6').intent, '先跑接口');
+  assert.equal(intentInput('今日必做').props.value, '先跑接口');
+
+  // Debounce auto-save remains: typing without blur saves after 600 ms.
+  intentInput('今日必做').props.onChange({ target: { value: '再补一条' } });
+  page.render();
+  await settle(4);
+  assert.equal(intentPosts().length, 2, 'not posted before the debounce elapses');
+  await sleep(700);
+  await settle();
+  assert.equal(intentPosts().length, 3);
+  assert.deepEqual(intentPosts()[2].body, { intent: '再补一条' });
+  assert.equal(world.todayRows.find((row) => row.taskId === 'l6').intent, '再补一条');
+  assert.equal(intentInput('今日必做').props.value, '再补一条');
 });
