@@ -280,6 +280,13 @@ function makeCatalog(initial = {}, phase = 'ready') {
       snapshot = { ...snapshot, phase: nextPhase };
       notify();
     },
+    setProjection(parentId, projection) {
+      const next = { ...snapshot.projectionsBySession };
+      if (projection === undefined) delete next[parentId];
+      else next[parentId] = projection;
+      snapshot = { ...snapshot, projectionsBySession: next };
+      notify();
+    },
   };
 }
 
@@ -833,4 +840,73 @@ test('without the status table the client catalog still drives live running', as
   assert.equal(barRow(page, '进行中会话').props['data-group'], 'idle');
   assert.equal(headingsOf(page)[0], '进行中 · 2');
   assert.equal(sessionbarCalls(world), 1);
+});
+
+test('a running direct subagent shows the parent as 进行中 on bar, today, drawer, chain and deps', async () => {
+  const world = makeWorld();
+  const catalog = catalogSnapshot();
+  const status = statusSnapshot();
+  const page = await mount(world, { catalog, status });
+  const initialCalls = sessionbarCalls(world);
+  assert.equal(barRow(page, '空闲会话').props['data-group'], 'idle');
+  assert.equal(statusOf(page, todayRowOf(page, 't-idle')).props['data-group'], 'idle');
+
+  // Same input as DSH Workspace: parent idle, direct subagent child running.
+  status.set('sub-child', { running: true });
+  catalog.setProjection('s5', { values: { subagentCatalog: [{ id: 'sub-child' }] } });
+  assert.equal(page.dirty, true, 'status/catalog subscriptions repaint the page');
+  page.render();
+
+  assert.equal(barRow(page, '空闲会话').props['data-group'], 'running');
+  assert.equal(barRow(page, '空闲会话').props['data-state'], 'running');
+  assert.equal(headingsOf(page).some((heading) => heading === '进行中 · 3'), true);
+  assert.equal(headingsOf(page).some((heading) => heading === '空闲 · 3'), true);
+  assert.equal(page.text(statusOf(page, todayRowOf(page, 't-idle'))), '空闲会话 · 进行中');
+  assert.equal(statusOf(page, todayRowOf(page, 't-idle')).props['data-group'], 'running');
+  assert.equal(sessionbarCalls(world), initialCalls, 'a live child update never re-reads the host');
+
+  // Task drawer row uses the same shared state.
+  within(todayRowOf(page, 't-idle'), (node) => node.props?.className === 'gg-day-main').props.onClick();
+  await settle(page);
+  const drawer = page.byTestId('gg-drawer')[0];
+  assert.ok(drawer, 'drawer opens');
+  const execRow = within(drawer, (node) => node.props?.['data-executor-id'] === 'e-idle');
+  assert.ok(execRow, 'drawer renders the mounted executor');
+  const drawerStatus = within(execRow, (node) => node.props?.['data-testid'] === 'gg-exec-status');
+  assert.equal(page.text(drawerStatus), '进行中');
+  assert.equal(drawerStatus.props['data-group'], 'running');
+  page.nodes().find((node) => node.type === 'button' && node.props?.['aria-label'] === '关闭')?.props.onClick();
+  page.render();
+
+  // Dependency chain uses the same shared state.
+  const depsTab = page.clickable(/^依赖$/);
+  assert.ok(depsTab, '依赖 tab is rendered');
+  depsTab.props.onClick();
+  page.render();
+  const depItem = page.byTestId('gg-dep-item').find((node) => node.props['data-task-id'] === 't-idle');
+  assert.ok(depItem, 'dependency list renders t-idle');
+  depItem.props.onClick();
+  page.render();
+  const chainStatusFor = (name) => {
+    const kv = page.nodes().find((node) => String(node.props?.className ?? '').split(/\s+/).includes('gg-kv')
+      && page.text(node).includes(name));
+    assert.ok(kv, `deps chain row for ${name} is rendered`);
+    return within(kv, (node) => node.props?.['data-testid'] === 'gg-exec-status');
+  };
+  assert.equal(page.text(chainStatusFor('空闲会话')), '进行中');
+  assert.equal(chainStatusFor('空闲会话').props['data-group'], 'running');
+
+  // The child stops -> the chain, bar and today chip all return to 空闲 immediately.
+  status.set('sub-child', { running: false });
+  page.render();
+  assert.equal(page.text(chainStatusFor('空闲会话')), '空闲');
+  assert.equal(chainStatusFor('空闲会话').props['data-group'], 'idle');
+  const todayTab = page.nodes().find((node) => node.type === 'button' && node.props?.role === 'tab'
+    && /今日/.test(page.text(node)));
+  assert.ok(todayTab, '今日 tab is rendered');
+  todayTab.props.onClick();
+  page.render();
+  assert.equal(barRow(page, '空闲会话').props['data-group'], 'idle');
+  assert.equal(statusOf(page, todayRowOf(page, 't-idle')).props['data-group'], 'idle');
+  assert.equal(sessionbarCalls(world), initialCalls, 'zero host reads across live child state changes');
 });
