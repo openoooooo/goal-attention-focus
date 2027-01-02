@@ -408,8 +408,20 @@ function makeCatalog(initial = {}) {
       snapshot = { ...snapshot, ids: Object.keys(next), byId: next };
       publish();
     },
+    setProjection(parentId, projection) {
+      const next = { ...snapshot.projectionsBySession };
+      if (projection === undefined) delete next[parentId];
+      else next[parentId] = projection;
+      snapshot = { ...snapshot, projectionsBySession: next };
+      publish();
+    },
   };
-  return { list, set: (id, patch) => list.set(id, patch), remove: (id) => list.remove(id) };
+  return {
+    list,
+    set: (id, patch) => list.set(id, patch),
+    remove: (id) => list.remove(id),
+    setProjection: (parentId, projection) => list.setProjection(parentId, projection),
+  };
 }
 
 function makeSessionStatus(initial = {}) {
@@ -1042,6 +1054,40 @@ test('live status and catalog subscriptions repaint task badges and popover rows
   assert.equal(recordedIntervals.length, 0, 'no timer created for live updates');
 });
 
+test('a running direct subagent flips the card task badge and popover row to 进行中 live', async () => {
+  const world = fixture();
+  // t2 has one idle mounted session s4, so its outer badge starts at 待推进.
+  world.snapshot.tasks[1].executors = [
+    { id: 'e4', kind: 'session', sessionId: 's4', label: '空闲会话', labelSource: 'title' },
+  ];
+  const { catalog, status, current } = fixtureServices();
+  const env = await loadPlugin(world, { status, catalog, current });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  const rowOf = () => taskRows(page).find((row) => page.text(row).includes('未读任务'));
+  assert.ok(rowOf(), 't2 row renders');
+  assert.equal(badgeOf(page, rowOf()).props['data-status'], 'advance');
+  page.click(rowOf());
+  assert.equal(page.byTestId('gg-ft-session').length, 1);
+  assert.equal(page.byTestId('gg-ft-session')[0].props['data-status'], 'idle');
+
+  // Parent idle, direct child running -> both the task badge and session row switch to 进行中.
+  catalog.setProjection('s4', { values: { subagentCatalog: [{ id: 'child-running' }] } });
+  status.set('child-running', { running: true });
+  assert.equal(page.dirty, true);
+  page.render();
+  assert.equal(badgeOf(page, rowOf()).props['data-status'], 'running');
+  assert.equal(page.byTestId('gg-ft-session')[0].props['data-status'], 'running');
+  assert.equal(page.text(page.byTestId('gg-ft-session')[0]).includes('进行中'), true);
+
+  // Child stops -> back to 待推进 / 空闲 without reading the host snapshot again.
+  status.set('child-running', { running: false });
+  page.render();
+  assert.equal(badgeOf(page, rowOf()).props['data-status'], 'advance');
+  assert.equal(page.byTestId('gg-ft-session')[0].props['data-status'], 'idle');
+  assert.equal(cardCalls(world), 1);
+});
+
 test('snapshot refresh on focus/visibility and invalidateTodayCard, no hidden polling', async () => {
   const world = fixture();
   const { catalog, status, current } = fixtureServices();
@@ -1174,6 +1220,131 @@ test('main bar and sidebar card share the single four-state judgment and labels'
   });
   assert.equal(builtFromCatalog.tasks[0].sessions[0].status, 'running');
   assert.equal(model.sidebarPrimaryState, model.sessionPrimaryState);
+});
+
+test('direct subagent running lifts the parent to 进行中 with the Workspace tree rule', () => {
+  const stateOf = (statusBySession, catalog, sessionId = 'p') => model.sessionStateOfExecutor(
+    { id: `e-${sessionId}`, kind: 'session', sessionId, label: sessionId }, statusBySession, catalog,
+  );
+  const projectionOf = (...children) => ({ p: { values: { subagentCatalog: children.map((id) => ({ id })) } } });
+  const makeCatalog = (extra = {}) => ({
+    phase: 'ready',
+    ids: ['p', 'c', 'i', 'u', 'grandchild'],
+    byId: {
+      p: { id: 'p', running: false },
+      c: { id: 'c', running: false },
+      i: { id: 'i', running: false },
+      u: { id: 'u', running: false },
+      grandchild: { id: 'grandchild', running: true },
+    },
+    projectionsBySession: projectionOf('c'),
+    ...extra,
+  });
+
+  // Parent not running, direct child status running -> 进行中.
+  assert.equal(stateOf(new Map([['p', { running: false }], ['c', { running: true }]]), makeCatalog()), 'running');
+  // Child status row missing, catalog summary running: true -> fallback 进行中.
+  const catalogChildRunning = makeCatalog({
+    byId: { ...makeCatalog().byId, c: { id: 'c', running: true } },
+  });
+  assert.equal(stateOf(new Map([['p', { running: false }]]), catalogChildRunning), 'running');
+  // A defined status running: false wins over the catalog summary (same ?? rule as DSH).
+  assert.equal(stateOf(new Map([['p', { running: false }], ['c', { running: false }]]), catalogChildRunning), 'idle');
+
+  // Child idle, missing from the catalog, or projection missing -> keep the parent's own state.
+  const parentUnread = new Map([['p', { running: false, completionUnread: true }]]);
+  assert.equal(stateOf(parentUnread, makeCatalog()), 'unread');
+  assert.equal(stateOf(new Map([...parentUnread, ['c', { running: false }]]), makeCatalog()), 'unread');
+  assert.equal(stateOf(new Map([['p', { running: false }], ['c', { running: false }]]), makeCatalog()), 'idle');
+  assert.equal(stateOf(parentUnread, makeCatalog({ projectionsBySession: projectionOf('missing') })), 'unread');
+  assert.equal(stateOf(parentUnread, makeCatalog({ projectionsBySession: {} })), 'unread');
+  assert.equal(stateOf(parentUnread, null), 'unread');
+
+  // Parent pending outranks a running child.
+  assert.equal(stateOf(new Map([
+    ['p', { running: false, pendingInteraction: { kind: 'approval' } }],
+    ['c', { running: true }],
+  ]), makeCatalog()), 'pending');
+
+  // A child's pending/unread/failed is never lifted to the parent.
+  assert.equal(stateOf(new Map([
+    ['p', { running: false }],
+    ['c', { running: false, pendingInteraction: { kind: 'question' }, completionUnread: true, completionFailed: true }],
+  ]), makeCatalog()), 'idle');
+  assert.equal(stateOf(new Map([
+    ['p', { running: false }],
+    ['c', { pendingInteraction: { kind: 'question' }, running: undefined }],
+  ]), makeCatalog()), 'idle');
+  assert.equal(stateOf(new Map([
+    ['p', { running: false, completionUnread: true }],
+    ['c', { running: false, completionUnread: true, completionFailed: true }],
+  ]), makeCatalog()), 'unread');
+
+  // Only direct children count: a running grandchild does not lift the parent.
+  assert.equal(stateOf(new Map([
+    ['p', { running: false }],
+    ['c', { running: false }],
+    ['grandchild', { running: true }],
+  ]), makeCatalog({
+    projectionsBySession: {
+      p: { values: { subagentCatalog: [{ id: 'c' }] } },
+      c: { values: { subagentCatalog: [{ id: 'grandchild' }] } },
+    },
+  })), 'idle');
+
+  // A not-ready catalog keeps the prior behaviour.
+  assert.equal(stateOf(new Map([['p', { running: false }], ['c', { running: true }]]),
+    makeCatalog({ phase: 'pending', ids: [], byId: {} })), 'idle');
+
+  // Malformed catalog/projection/child shapes never throw and fall back.
+  const malformed = [
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: null },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: [] },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: { p: null } },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: { p: {} } },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: { p: { values: null } } },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: { p: { values: { subagentCatalog: 'nope' } } } },
+    { phase: 'ready', ids: ['p'], byId: { p: { id: 'p', running: false } }, projectionsBySession: { p: { values: { subagentCatalog: [null, 1, 'x', {}, { id: '' }] } } } },
+    { phase: 'ready', ids: ['p'], byId: null, projectionsBySession: { p: { values: { subagentCatalog: [{ id: 'c' }] } } } },
+    { phase: 'ready', ids: [], byId: { p: { id: 'p', running: false } }, get projectionsBySession() { throw new Error('boom'); } },
+  ];
+  for (const shape of malformed) {
+    const parentStatus = new Map([['p', { running: false }]]);
+    assert.doesNotThrow(() => stateOf(parentStatus, shape));
+    assert.equal(stateOf(parentStatus, shape), 'idle');
+  }
+  assert.doesNotThrow(() => stateOf('not-a-map', makeCatalog()));
+
+  // Task aggregation: the lone active session being a running child counts as 进行中;
+  // another idle session on the same task still follows the existing 待推进 rule.
+  const aggregateCatalog = makeCatalog();
+  const aggregateStatus = new Map([
+    ['p', { running: false }],
+    ['c', { running: true }],
+    ['i', { running: false }],
+    ['u', { running: false, completionUnread: true }],
+  ]);
+  const exec = (sessionId) => ({ id: `e-${sessionId}`, kind: 'session', sessionId, label: sessionId });
+  const card = model.buildTodayCardModel({
+    data: {
+      tasks: [
+        { taskId: 't-only', title: '唯一会话', executors: [exec('p')] },
+        { taskId: 't-mixed', title: '还有空闲会话', executors: [exec('p'), exec('i')] },
+        { taskId: 't-unread', title: '还有未读会话', executors: [exec('p'), exec('u')] },
+      ],
+    },
+    catalog: aggregateCatalog,
+    statusBySession: aggregateStatus,
+  });
+  const byTask = new Map(card.tasks.map((task) => [task.taskId, task]));
+  assert.deepEqual(byTask.get('t-only').sessions.map((row) => row.status), ['running']);
+  assert.equal(byTask.get('t-only').aggregate.status, 'running');
+  assert.deepEqual(byTask.get('t-mixed').sessions.map((row) => row.status), ['running', 'idle']);
+  assert.equal(byTask.get('t-mixed').aggregate.status, 'advance');
+  assert.deepEqual(byTask.get('t-unread').sessions.map((row) => row.status), ['running', 'unread']);
+  assert.equal(byTask.get('t-unread').aggregate.status, 'unread');
+  assert.equal(model.taskAggregateState(['running']).status, 'running');
+  assert.equal(model.taskAggregateState(['running', 'idle']).status, 'advance');
 });
 
 test('popover session title falls back to catalog / manual / stored label without a titleCache', () => {

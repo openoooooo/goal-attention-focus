@@ -289,9 +289,62 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Count one session's running direct subagent children with the same rule
+     * as DSH's Workspace tree: `projectionsBySession[parentId].values
+     * .subagentCatalog` names the direct children, and a child runs when its
+     * status row's `running` is true, falling back to its catalog summary's
+     * `running`. Missing, not-ready or malformed catalog/projection data is 0.
+     * @param {string} sessionId - parent DSH session id.
+     * @param {Map<string, any>|null} statusBySession - `uiSession:sessionStatus` snapshot.
+     * @param {object|null} catalog - DSH client session catalog snapshot.
+     * @param {boolean} [readyOverride] - precomputed catalog readiness.
+     * @returns {number} running direct child count.
+     */
+    function dshRunningSubagentCount(sessionId, statusBySession, catalog, readyOverride) {
+      if (typeof sessionId !== 'string' || sessionId === '') return 0;
+      const catalogObj = catalog && catalog !== EMPTY_SESSION_CATALOG ? catalog : null;
+      if (!catalogObj) return 0;
+      const ready = typeof readyOverride === 'boolean'
+        ? readyOverride
+        : Boolean(sessionCatalogReady(catalogObj));
+      if (!ready) return 0;
+      try {
+        const projections = catalogObj.projectionsBySession;
+        if (!projections || typeof projections !== 'object') return 0;
+        const projection = projections[sessionId];
+        if (!projection || typeof projection !== 'object') return 0;
+        const values = projection.values;
+        if (!values || typeof values !== 'object') return 0;
+        const children = values.subagentCatalog;
+        if (!Array.isArray(children)) return 0;
+        const byId = catalogObj.byId && typeof catalogObj.byId === 'object' ? catalogObj.byId : null;
+        let count = 0;
+        for (const child of children) {
+          if (!child || typeof child !== 'object') continue;
+          const childId = typeof child.id === 'string' && child.id !== '' ? child.id : null;
+          if (!childId) continue;
+          const childStatus = sessionStatusOf(childId, statusBySession);
+          const childSummary = byId ? byId[childId] : null;
+          const catalogRunning = childSummary && typeof childSummary === 'object'
+            ? childSummary.running
+            : undefined;
+          const running = childStatus && typeof childStatus === 'object'
+            ? (childStatus.running ?? catalogRunning)
+            : catalogRunning;
+          if (running === true) count += 1;
+        }
+        return count;
+      } catch {
+        return 0;
+      }
+    }
+
+    /**
      * The DSH status row that decides one session's primary state: the
      * subscribed `uiSession:sessionStatus` row when present, otherwise the
-     * client session catalog's running bit (the only live field it carries).
+     * client session catalog's running bit (the only live field it carries),
+     * plus any running direct subagent child (the Workspace tree rule; only
+     * the running bit is lifted, never a child's pending/unread/failed).
      * Receipts and executor-declared waiting/failed never enter this input.
      * @param {string} sessionId - DSH session id.
      * @param {Map<string, any>|null} statusBySession - `uiSession:sessionStatus` snapshot.
@@ -307,21 +360,28 @@ window.__ModuleLoader__.load({
         : Boolean(catalogObj && sessionCatalogReady(catalogObj));
       const summary = ready ? catalogObj?.byId?.[sessionId] : null;
       const status = sessionStatusOf(sessionId, statusBySession);
+      const ownRunning = status && status.running !== undefined && status.running !== null
+        ? status.running === true
+        : Boolean(summary && summary.running === true);
+      const childRunning = dshRunningSubagentCount(sessionId, statusBySession, catalogObj, ready) > 0;
+      const running = ownRunning || childRunning;
       if (status) {
         if (status.running === undefined && summary && typeof summary.running === 'boolean') {
-          return { ...status, running: summary.running };
+          return { ...status, running: summary.running === true || childRunning };
         }
+        if (running && status.running !== true) return { ...status, running: true };
         return status;
       }
-      if (summary && summary.running === true) return { running: true };
+      if (running) return { running: true };
       return null;
     }
 
     /**
      * One DSH session's primary state, the single rule shared by the main
      * session bar, today list, task drawer, dependency chain and the sidebar
-     * card: 待确认 (only approval / plan-review / question) → 进行中 (running) →
-     * 失败 (unread failure, the red variant of 未读) → 未读 → 空闲.
+     * card: 待确认 (only approval / plan-review / question) → 进行中 (the
+     * session itself or a direct subagent child is running) → 失败 (unread
+     * failure, the red variant of 未读) → 未读 → 空闲.
      * Receipts and declared waiting/failed never decide this state.
      * @param {any} status - DSH status row or absent.
      * @returns {'pending'|'running'|'failed'|'unread'|'idle'} primary state.
