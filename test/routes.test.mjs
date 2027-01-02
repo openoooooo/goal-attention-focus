@@ -310,3 +310,82 @@ test('legacy next rows stay readable through GET but have no write route', async
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+
+test('PATCH /executors/:id archives and restores one mount over HTTP, leaving detach intact', async () => {
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now: () => 1000 });
+  const executors = new ExecutorService(service, {
+    listSessions: async () => [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }],
+    listWorkspaces: () => WORKSPACES,
+    titlesFor: async () => new Map(),
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  const handler = createApiHandler(service, { executors });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/goal-graph/api`;
+  const patch = async (body) => {
+    const response = await fetch(`${base}/executors/${mount.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  try {
+    const archived = await patch({ archived: true });
+    assert.equal(archived.status, 200);
+    assert.equal(archived.body.ok, true);
+    assert.equal(archived.body.data.archived, true);
+    assert.equal(typeof archived.body.data.archivedAt, 'number');
+    assert.equal(service.executors.get(mount.id).archived, true);
+    const restored = await patch({ archived: false });
+    assert.equal(restored.status, 200);
+    assert.equal(restored.body.data.archived, false);
+    assert.equal(restored.body.data.archivedAt, null);
+    const attached = await (await fetch(`${base}/graphs/${graph.id}/board`)).json();
+    assert.equal(attached.data.executors[0].archived, false);
+    // DELETE still detaches the mount as before.
+    const removed = await fetch(`${base}/executors/${mount.id}`, { method: 'DELETE' });
+    assert.equal(removed.status, 200);
+    assert.equal((await removed.json()).data.deleted, true);
+    assert.deepEqual(executors.ofTask(task.id), []);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('board and task detail reads propagate DSH native archive to executor mounts', async () => {
+  const native = { ids: [] };
+  const domains = fakeDomains();
+  const service = new GoalGraphService({ ...domains, now: () => 1000 });
+  const executors = new ExecutorService(service, {
+    listSessions: async () => [{ sessionId: 's1', updatedAt: 1, running: false, blank: false, cwd: '/w1' }],
+    listWorkspaces: () => WORKSPACES,
+    listArchivedSessionIds: () => native.ids,
+    titlesFor: async () => new Map(),
+  });
+  const graph = await service.createGraph({ name: 'G' });
+  const task = await service.createTask({ graphId: graph.id, title: 't' });
+  const mount = await executors.attach(task.id, { sessionId: 's1' });
+  native.ids = ['s1'];
+  const handler = createApiHandler(service, { executors });
+  const server = createServer((request, response) => { void handler(request, response); });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/goal-graph/api`;
+  try {
+    const board = await (await fetch(`${base}/graphs/${graph.id}/board`)).json();
+    assert.equal(board.data.executors.find((row) => row.id === mount.id).archived, true);
+    assert.ok(board.data.events[task.id].some((event) => event.kind === 'archive' && event.actor === 'system'));
+    // Unarchiving in DSH and re-reading the task detail keeps the mount archived.
+    native.ids = [];
+    const detail = await (await fetch(`${base}/tasks/${task.id}`)).json();
+    assert.equal(detail.data.events.filter((event) => event.kind === 'archive').length, 1);
+    assert.equal(service.executors.get(mount.id).archived, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

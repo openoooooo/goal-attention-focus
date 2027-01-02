@@ -21,8 +21,9 @@ export class SessionBar {
    *   composition signature; live session reads no longer happen here.
    * @param {import('./receipts.mjs').ReceiptService} receipts - receipts.
    */
-  constructor(service, _executors, receipts) {
+  constructor(service, executors, receipts) {
     this.service = service;
+    this.executors = executors;
     this.receipts = receipts;
   }
 
@@ -37,6 +38,9 @@ export class SessionBar {
    * @returns {Promise<{rows: object[], receipts: object[]}>} the bar.
    */
   async list(filter = {}) {
+    // Executor reads also catch up one-way DSH native archive propagation
+    // (issue #56); still plugin data only, never the session list or a timer.
+    await this.executors?.syncWorkspaceArchives?.();
     const rows = [];
     for (const [, executor] of this.service.executors.entries()) {
       // A human is an executor of the task, not a conversation: the bar lists
@@ -47,6 +51,7 @@ export class SessionBar {
       if (filter.graphId && task.graphId !== filter.graphId) continue;
       const receipt = this.receipts.pendingOf(task.id);
       const label = executor.label;
+      const archived = executor.archived === true || typeof executor.archivedAt === 'number';
       rows.push({
         ...executor,
         // The stored label is the fallback; the browser derives the current
@@ -54,6 +59,10 @@ export class SessionBar {
         // bounded `/sessions/titles` read fills any title the catalog lacks.
         label,
         displayLabel: label,
+        // Archived mounts stay on the bar with their real DSH state; only the
+        // task-level badge aggregation excludes them (issue #56).
+        archived,
+        archivedAt: archived && typeof executor.archivedAt === 'number' ? executor.archivedAt : null,
         taskTitle: task.title,
         taskStatus: task.status,
         graphId: task.graphId,
@@ -92,6 +101,8 @@ export class SessionBar {
         lastActiveAt: receipt.at,
         createdAt: receipt.at,
         updatedAt: receipt.at,
+        archived: false,
+        archivedAt: null,
         taskTitle: task.title,
         taskStatus: task.status,
         graphId: task.graphId,
