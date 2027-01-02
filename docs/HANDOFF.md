@@ -115,7 +115,7 @@ python3 -m http.server 8899
 
 - 常驻 304px，按 DSH 实时四态分组：**待确认 / 进行中 / 未读 / 空闲**（失败是未读的红色变体，不新增第五栏）。
   - **待确认**：DSH `pendingInteraction.kind` ∈ {`approval`, `plan-review`, `question`}
-  - **进行中**：DSH `running === true`
+  - **进行中**：DSH 会话自身 `running === true`，或它有一个直接子 Agent 正在运行。直接子 Agent 取自该会话已加载的 `projectionsBySession[sessionId].values.subagentCatalog`；子 Agent 的 running 优先用 `uiSession:sessionStatus`，缺失时回退会话目录摘要的 `running`；只统计直接子 Agent，不把子 Agent 的待确认/未读/失败上提给父会话
   - **未读**：DSH `completionUnread === true`；同时 `completionFailed === true` 时为红色「失败」变体，仍归**未读**
   - **空闲**：以上都不是
   - 优先级：**待确认 > 进行中 > 失败 > 未读 > 空闲**
@@ -129,7 +129,7 @@ python3 -m http.server 8899
   - 有回执 → 「看结果」
   - 其余 → 「打开会话」
 - 底部：「＋ 从工作区加入会话」→ 反向挂载弹窗（§3.7）。
-- 会话主状态由 DSH 客户端 `uiSession:sessionStatus` 驱动（标题/存在性继续用会话目录）；插件不另存已读记录，也不新增轮询。
+- 会话主状态由 DSH 客户端 `uiSession:sessionStatus` 与会话目录数据共同驱动（标题/存在性继续用会话目录；直接子 Agent 取自 `projectionsBySession[sessionId].values.subagentCatalog`，其 running 优先用 `uiSession:sessionStatus`，缺失时回退会话目录摘要的 `running`）；插件不另存已读记录，也不新增轮询。
 
 ### 3.3 依赖
 
