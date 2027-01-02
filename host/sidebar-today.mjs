@@ -27,6 +27,9 @@ export class SidebarToday {
    * @returns {Promise<{date: string|null, tasks: object[]}>} snapshot.
    */
   async snapshot() {
+    // One-way DSH native archive propagation is checked on this executor read
+    // (issue #56): no timer, and it only updates plugin-owned mount rows.
+    await this.executors.syncWorkspaceArchives?.();
     // Same projection as GET /today: the carry sweep runs before today's list
     // so a fresh sitting sees yesterday's leftovers once per day.
     await this.focus.scan();
@@ -41,17 +44,22 @@ export class SidebarToday {
         // humans are names on the task, never sidebar sessions.
         if (!executor || executor.kind !== 'session') continue;
         if (typeof executor.sessionId !== 'string' || executor.sessionId === '') continue;
+        const archived = executor.archived === true || typeof executor.archivedAt === 'number';
         executors.push({
           id: executor.id,
           kind: 'session',
           sessionId: executor.sessionId,
           label: typeof executor.label === 'string' ? executor.label : '',
           labelSource: executor.labelSource ?? null,
+          archived,
+          archivedAt: archived && typeof executor.archivedAt === 'number' ? executor.archivedAt : null,
         });
       }
       tasks.push({
         taskId: task.id,
         title: typeof task.title === 'string' ? task.title : '',
+        // Task status drives the terminal badge priority on the card (issue #56).
+        status: typeof task.status === 'string' ? task.status : 'todo',
         executors,
       });
     }

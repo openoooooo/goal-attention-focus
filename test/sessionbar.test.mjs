@@ -33,7 +33,7 @@ const sessionRow = (sessionId, running, updatedAt = 1, extra = {}) => ({
  * @param {{sessions?: object[], fail?: boolean, titlesFor?: Function}} [options] - initial live list / read failure.
  * @returns {object} service, mounts, receipts, bar, live list box, calls, domains.
  */
-function make({ sessions = [], fail = false, titlesFor } = {}) {
+function make({ sessions = [], fail = false, titlesFor, listArchivedSessionIds } = {}) {
   const domains = fakeDomains();
   const service = new GoalGraphService({ ...domains, now: () => T0 });
   const live = { rows: sessions, fail };
@@ -46,6 +46,7 @@ function make({ sessions = [], fail = false, titlesFor } = {}) {
     listSessions: async () => { calls.sessions += 1; return read(); },
     listLiveSessions: async () => { calls.live += 1; return read(); },
     listWorkspaces: () => [],
+    listArchivedSessionIds,
     titlesFor: async (ids, signal) => {
       calls.titles += 1;
       return titlesFor ? titlesFor(ids, signal) : new Map();
@@ -271,4 +272,49 @@ test('a failing Host session list does not affect the plugin bar answer', async 
   assert.equal(rowOf(listed, b.id).state, 'running');
   assert.equal(rowOf(listed, a.id).liveRunning, null);
   assert.equal(rowOf(listed, b.id).liveRunning, null);
+});
+
+
+test('archived mounts stay on the bar with their real state; DSH archive propagates one way on read', async () => {
+  const native = { ids: [] };
+  const { service, executors, bar, calls } = make({
+    sessions: [sessionRow('s1', true, 5, { title: '会话一' })],
+    listArchivedSessionIds: () => native.ids,
+  });
+  const { graph, a, b } = await twoTasks(service);
+  const mountA = await executors.attach(a.id, { sessionId: 's1' });
+  const mountB = await executors.attach(b.id, { sessionId: 's1' });
+  calls.sessions = 0;
+  calls.live = 0;
+  calls.titles = 0;
+
+  // DSH natively archives s1: the next bar read propagates it to every mount
+  // and still answers plugin-only data (no session list/title read).
+  native.ids = ['s1'];
+  const listed = await bar.list({ graphId: graph.id });
+  const rowA = rowOf(listed, a.id);
+  const rowB = rowOf(listed, b.id);
+  assert.equal(rowA.archived, true);
+  assert.equal(typeof rowA.archivedAt, 'number');
+  assert.equal(rowB.archived, true);
+  assert.equal(rowA.label, '会话一', 'archived rows keep their label and stored facts');
+  assert.equal(rowA.state, 'idle');
+  assert.deepEqual(calls, { sessions: 0, live: 0, titles: 0 });
+  assert.equal(service.executors.get(mountA.id).archived, true, 'auto archive persisted');
+  assert.equal(service.executors.get(mountB.id).archived, true);
+  assert.equal(service.eventsOf(a.id).some((event) => event.kind === 'archive' && event.actor === 'system'), true);
+
+  // Canceling the DSH archive leaves mounts archived (one way).
+  native.ids = [];
+  const after = await bar.list({ graphId: graph.id });
+  assert.equal(rowOf(after, a.id).archived, true);
+  assert.equal(rowOf(after, b.id).archived, true);
+
+  // Manual restore touches only that one mount.
+  await executors.update(mountA.id, { archived: false });
+  const restored = await bar.list({ graphId: graph.id });
+  assert.equal(rowOf(restored, a.id).archived, false);
+  assert.equal(rowOf(restored, a.id).archivedAt, null);
+  assert.equal(rowOf(restored, b.id).archived, true);
+  assert.deepEqual(calls, { sessions: 0, live: 0, titles: 0 });
 });

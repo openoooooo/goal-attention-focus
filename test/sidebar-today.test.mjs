@@ -43,7 +43,7 @@ const tick = () => new Promise((resolve) => rawSetTimeout(resolve, 0));
 // Host snapshot (/sidebar-today)
 // ---------------------------------------------------------------------------
 
-async function makeHost(day = '2027-01-01') {
+async function makeHost(day = '2027-01-01', options = {}) {
   let clock = 1_800_000_000_000;
   const now = () => (clock += 1000);
   const domains = fakeDomains();
@@ -57,6 +57,7 @@ async function makeHost(day = '2027-01-01') {
     listSessions: async () => { reads.sessions += 1; throw new Error('snapshot must not read the session list'); },
     listLiveSessions: async () => { reads.live += 1; throw new Error('snapshot must not read live sessions'); },
     listWorkspaces: () => [],
+    listArchivedSessionIds: options.listArchivedSessionIds,
     titlesFor: async () => { reads.titles += 1; throw new Error('snapshot must not read titles'); },
   });
   const sidebarToday = new SidebarToday(executors, focus);
@@ -1701,4 +1702,313 @@ test('archived open: archive snapshot changes update the notice state and button
   assert.equal(dialog.props['data-state'], 'archived');
   assert.equal(page.text(dialog).includes('会话已归档'), true);
   assert.equal(page.text(page.byTestId('gg-archived-action')[0]), '取消归档并打开');
+});
+
+
+// ---------------------------------------------------------------------------
+// Executor archive and terminal-task priority (issue #56)
+// ---------------------------------------------------------------------------
+
+test('host snapshot carries task status and per-mount archive state and syncs DSH archive one way', async () => {
+  const native = { ids: [] };
+  const host = await makeHost('2027-01-01', { listArchivedSessionIds: () => native.ids });
+  const active = await host.service.createTask({ graphId: host.graph.id, title: '进行中任务' });
+  const done = await host.service.createTask({ graphId: host.graph.id, title: '已完成任务' });
+  const closed = await host.service.createTask({ graphId: host.graph.id, title: '已关闭任务' });
+  for (const task of [active, done, closed]) await host.focus.add({ taskId: task.id });
+  const eActive = await host.putExecutor(active.id, { sessionId: 's1', label: '活跃分支' });
+  const eManual = await host.putExecutor(active.id, { sessionId: 's2', label: '手动归档分支' });
+  await host.putExecutor(done.id, { sessionId: 's3', label: '完成分支' });
+  // Seed terminal statuses directly so the tasks remain in today's snapshot:
+  // normal closing removes the today slot, while the snapshot still has to
+  // carry whatever status the task record holds.
+  await host.service.tasks.put(done.id, { ...host.service.tasks.get(done.id), status: 'done' });
+  await host.service.tasks.put(closed.id, { ...host.service.tasks.get(closed.id), status: 'dropped' });
+  await host.executors.update(eManual.id, { archived: true });
+  // DSH natively archives s1: the snapshot read propagates it and persists it.
+  native.ids = ['s1'];
+  const snapshot = await host.sidebarToday.snapshot();
+  const byTask = new Map(snapshot.tasks.map((task) => [task.taskId, task]));
+  assert.equal(byTask.get(active.id).status, 'todo');
+  assert.equal(byTask.get(done.id).status, 'done');
+  assert.equal(byTask.get(closed.id).status, 'dropped');
+  const executors = byTask.get(active.id).executors;
+  assert.deepEqual(executors.map((row) => [row.id, row.archived]), [[eActive.id, true], [eManual.id, true]]);
+  assert.equal(executors.every((row) => typeof row.archivedAt === 'number'), true);
+  assert.equal(host.service.executors.get(eActive.id).archived, true, 'auto archive persisted');
+  assert.deepEqual(host.reads, { sessions: 0, live: 0, titles: 0 }, 'archive sync never reads sessions/titles');
+
+  // Canceling the DSH archive leaves the executor archived until manual restore.
+  native.ids = [];
+  const after = await host.sidebarToday.snapshot();
+  assert.equal(after.tasks.find((task) => task.taskId === active.id).executors.every((row) => row.archived), true);
+  const restored = await host.executors.update(eActive.id, { archived: false });
+  assert.equal(restored.archived, false);
+  const final = await host.sidebarToday.snapshot();
+  assert.deepEqual(
+    final.tasks.find((task) => task.taskId === active.id).executors.map((row) => [row.id, row.archived]),
+    [[eActive.id, false], [eManual.id, true]],
+    'manual archive/restore are per mount',
+  );
+});
+
+test('task aggregate: archived executors are excluded from badges, counts and tooltips', () => {
+  assert.equal(model.isExecutorArchived({ archived: true }), true);
+  assert.equal(model.isExecutorArchived({ archivedAt: 123 }), true);
+  assert.equal(model.isExecutorArchived({ archived: false, archivedAt: null }), false);
+  assert.equal(model.isExecutorArchived(null), false);
+
+  // Archived pending/unread never count, even when they outrank active sessions.
+  const pendingArchived = model.taskAggregateState([
+    { status: 'pending', archived: true },
+    { status: 'unread', archivedAt: 10 },
+    { status: 'running' },
+  ]);
+  assert.equal(pendingArchived.status, 'running');
+  assert.equal(pendingArchived.count, null);
+  assert.equal(pendingArchived.total, 1);
+  assert.equal(pendingArchived.counts.pending, 0);
+  assert.equal(pendingArchived.counts.unread, 0);
+  assert.equal(pendingArchived.tooltip, '进行中 1', 'tooltip composition excludes archived rows');
+
+  // Active pending counts only the active rows, tooltip lists active composition.
+  const mixed = model.taskAggregateState([
+    { status: 'pending' }, { status: 'pending', archived: true }, { status: 'idle' },
+  ]);
+  assert.equal(mixed.status, 'pending');
+  assert.equal(mixed.count, 1);
+  assert.equal(mixed.total, 2);
+  assert.equal(mixed.tooltip, '待确认 1 · 空闲 1');
+
+  // All archived (no active session) with a non-terminal task → 待推进.
+  const allArchived = model.taskAggregateState([
+    { status: 'pending', archived: true }, { status: 'running', archivedAt: 5 },
+  ]);
+  assert.equal(allArchived.status, 'advance');
+  assert.equal(allArchived.count, null);
+  assert.equal(allArchived.total, 0);
+  assert.equal(allArchived.tooltip, '会话都已归档');
+
+  // No executors at all → 待推进 (unchanged).
+  const none = model.taskAggregateState([], 'doing');
+  assert.equal(none.status, 'advance');
+  assert.equal(none.tooltip, '暂无会话');
+
+  // Partial running + idle (active) stays 待推进; running only when all active run.
+  assert.equal(model.taskAggregateState([{ status: 'running' }, { status: 'idle', archived: true }]).status, 'running');
+  assert.equal(model.taskAggregateState([{ status: 'running' }, { status: 'running', archived: true }]).status, 'running');
+  assert.equal(model.taskAggregateState([{ status: 'running' }, { status: 'idle' }]).status, 'advance');
+  const failedArchived = model.taskAggregateState([{ status: 'failed', archived: true }, { status: 'idle' }]);
+  assert.equal(failedArchived.status, 'advance');
+  assert.equal(failedArchived.failed, false);
+});
+
+test('task aggregate: terminal task status wins over sessions and archived rows', () => {
+  for (const [taskStatus, label, tooltip] of [['done', '已完成', '任务已完成'], ['dropped', '已关闭', '任务已关闭']]) {
+    const agg = model.taskAggregateState([{ status: 'pending' }, { status: 'unread' }], taskStatus);
+    assert.equal(agg.status, taskStatus);
+    assert.equal(agg.count, null);
+    assert.equal(agg.failed, false);
+    assert.equal(agg.total, 0);
+    assert.equal(agg.counts.pending, 0);
+    assert.equal(agg.tooltip, tooltip);
+    assert.equal(model.TODAY_AGG_LABEL[taskStatus], label);
+  }
+  assert.equal(model.TODAY_AGG_LABEL.done, '已完成');
+  assert.equal(model.TODAY_AGG_LABEL.dropped, '已关闭');
+});
+
+test('card model: archived sessions stay listed with real state while aggregate ignores them; task status wins', () => {
+  const built = model.buildTodayCardModel({
+    data: {
+      tasks: [
+        {
+          taskId: 't1', title: '活跃任务', status: 'todo',
+          executors: [
+            { id: 'e-run', kind: 'session', sessionId: 's-run', label: '跑' },
+            { id: 'e-arch', kind: 'session', sessionId: 's-arch', label: '已归档', archived: true, archivedAt: 5 },
+          ],
+        },
+        {
+          taskId: 't2', title: '全部归档', status: 'doing',
+          executors: [{ id: 'e-p', kind: 'session', sessionId: 's-pending', label: '归档待确认', archived: true }],
+        },
+        {
+          taskId: 't3', title: '完成', status: 'done',
+          executors: [{ id: 'e-done', kind: 'session', sessionId: 's-pending', label: '完成会话' }],
+        },
+        {
+          taskId: 't4', title: '关闭', status: 'dropped',
+          executors: [{ id: 'e-drop', kind: 'session', sessionId: 's-run', label: '关闭会话' }],
+        },
+      ],
+    },
+    catalog: {
+      phase: 'ready',
+      ids: ['s-run', 's-arch', 's-pending'],
+      byId: {
+        's-run': { id: 's-run', title: '运行中会话' },
+        's-arch': { id: 's-arch', title: '空闲归档会话' },
+        's-pending': { id: 's-pending', title: '待确认会话' },
+      },
+    },
+    statusBySession: new Map([
+      ['s-run', { running: true }],
+      ['s-arch', { running: false }],
+      ['s-pending', { pendingInteraction: { kind: 'question' } }],
+    ]),
+  });
+  const byId = new Map(built.tasks.map((task) => [task.taskId, task]));
+  assert.equal(byId.get('t1').status, 'todo');
+  assert.deepEqual(byId.get('t1').sessions.map((row) => [row.sessionId, row.archived, row.status]), [
+    ['s-run', false, 'running'],
+    ['s-arch', true, 'idle'],
+  ]);
+  assert.equal(byId.get('t1').aggregate.status, 'running', 'only the active running session counts');
+  assert.equal(byId.get('t1').aggregate.tooltip, '进行中 1');
+  assert.equal(byId.get('t2').sessions[0].archived, true);
+  assert.equal(byId.get('t2').sessions[0].status, 'pending', 'real DSH state stays visible');
+  assert.equal(byId.get('t2').aggregate.status, 'advance');
+  assert.equal(byId.get('t2').aggregate.tooltip, '会话都已归档');
+  assert.equal(byId.get('t3').aggregate.status, 'done');
+  assert.equal(byId.get('t4').aggregate.status, 'dropped');
+  assert.deepEqual(built.counts, { pending: 0, unread: 0, running: 1, advance: 1 });
+});
+
+function archiveFixture() {
+  return {
+    snapshotError: false,
+    calls: [],
+    snapshot: {
+      date: '2027-01-01',
+      tasks: [
+        {
+          taskId: 't-active', title: '活跃任务', status: 'todo',
+          executors: [
+            { id: 'e-run', kind: 'session', sessionId: 's-run', label: '正在跑', labelSource: 'title' },
+            { id: 'e-arch', kind: 'session', sessionId: 's-arch', label: '已归档空闲', labelSource: 'title', archived: true, archivedAt: 5 },
+          ],
+        },
+        {
+          taskId: 't-all-archived', title: '全部归档任务', status: 'doing',
+          executors: [
+            { id: 'e-pending-arch', kind: 'session', sessionId: 's-pending', label: '归档待确认', labelSource: 'title', archived: true, archivedAt: 6 },
+          ],
+        },
+        {
+          taskId: 't-done', title: '已完成任务', status: 'done',
+          executors: [{ id: 'e-done', kind: 'session', sessionId: 's-pending', label: '完成会话', labelSource: 'title' }],
+        },
+        {
+          taskId: 't-dropped', title: '已关闭任务', status: 'dropped', executors: [],
+        },
+      ],
+    },
+  };
+}
+
+test('footer card: archived rows stay visible with 已归档 and real state, badges ignore them, terminal labels win', async () => {
+  recordedIntervals.length = 0;
+  const world = archiveFixture();
+  const catalog = makeCatalog({
+    's-run': { title: '运行中会话' },
+    's-arch': { title: '归档空闲会话' },
+    's-pending': { title: '待确认会话' },
+  });
+  const status = makeSessionStatus({
+    's-run': { running: true },
+    's-arch': { running: false },
+    's-pending': { pendingInteraction: { kind: 'question' } },
+  });
+  const env = await loadPlugin(world, { catalog, status, current: makeCurrentSession('s-arch') });
+  const page = await mountCard(env, { wide: true });
+  page.click(page.byTestId('gg-ft-head')[0]);
+  const rows = taskRows(page);
+  assert.deepEqual(rows.map((row) => row.props['data-task-id']), ['t-active', 't-all-archived', 't-done', 't-dropped']);
+
+  const bActive = badgeOf(page, rows[0]);
+  assert.equal(bActive.props['data-status'], 'running', 'archived idle session no longer makes the task 待推进');
+  assert.equal(page.text(bActive), '进行中');
+  assert.equal(bActive.props.title, '进行中 1', 'archived rows are not in the tooltip composition');
+  assert.equal(bActive.props['data-count'], undefined);
+
+  const bArchived = badgeOf(page, rows[1]);
+  assert.equal(bArchived.props['data-status'], 'advance', 'all archived but task not ended → 待推进');
+  assert.equal(page.text(bArchived), '待推进');
+  assert.equal(bArchived.props.title, '会话都已归档');
+
+  const bDone = badgeOf(page, rows[2]);
+  assert.equal(bDone.props['data-status'], 'done');
+  assert.equal(page.text(bDone), '已完成');
+  assert.equal(bDone.props.title, '任务已完成');
+  const bDropped = badgeOf(page, rows[3]);
+  assert.equal(bDropped.props['data-status'], 'dropped');
+  assert.equal(page.text(bDropped), '已关闭');
+  assert.equal(bDropped.props.title, '任务已关闭');
+
+  // Popover: both sessions stay listed; the archived one keeps its real DSH
+  // status and carries 已归档; clicking it still opens the session.
+  page.click(rows[0]);
+  const pop = page.byTestId('gg-ft-pop')[0];
+  assert.match(page.text(pop), /任务会话 · 2 个会话/);
+  let sessionRows = page.byTestId('gg-ft-session');
+  assert.deepEqual(sessionRows.map((row) => [row.props['data-session-id'], row.props['data-status']]), [
+    ['s-run', 'running'], ['s-arch', 'idle'],
+  ]);
+  assert.equal(sessionRows[1].props['data-archived'], 'true');
+  assert.ok(within(sessionRows[1], (node) => node.props?.['data-testid'] === 'gg-ft-sess-archived'));
+  assert.equal(page.text(sessionRows[1]).includes('已归档'), true);
+  assert.equal(page.text(sessionRows[1]).includes('空闲'), true, 'real DSH status stays visible');
+  page.click(sessionRows[1]);
+  assert.deepEqual(env.opened, ['s-arch'], 'plugin archive never blocks opening the session');
+
+  // All-archived task popover still shows its pending session's real state.
+  page.click(taskRows(page)[1]);
+  sessionRows = page.byTestId('gg-ft-session');
+  assert.equal(sessionRows.length, 1);
+  assert.equal(sessionRows[0].props['data-status'], 'pending');
+  assert.equal(sessionRows[0].props['data-archived'], 'true');
+  assert.equal(page.byTestId('gg-ft-sess-archived').length, 1);
+  assert.equal(recordedIntervals.length, 0, 'no timer added for archive state');
+});
+
+test('collapsed rail: terminal or fully-archived tasks never light the reminder dot', async () => {
+  const world = {
+    snapshotError: false,
+    calls: [],
+    snapshot: {
+      date: '2027-01-01',
+      tasks: [
+        { taskId: 't-done', title: '完成', status: 'done', executors: [{ id: 'e1', kind: 'session', sessionId: 's1', label: 'a' }] },
+        { taskId: 't-drop', title: '关闭', status: 'dropped', executors: [] },
+        { taskId: 't-arch', title: '归档', status: 'todo', executors: [{ id: 'e2', kind: 'session', sessionId: 's2', label: 'b', archived: true }] },
+        { taskId: 't-active', title: '活跃', status: 'todo', executors: [{ id: 'e3', kind: 'session', sessionId: 's3', label: 'c' }] },
+      ],
+    },
+  };
+  const catalog = makeCatalog({ s1: { title: 'a' }, s2: { title: 'b' }, s3: { title: 'c' } });
+  const status = makeSessionStatus({
+    s1: { pendingInteraction: { kind: 'approval' } },
+    s2: { completionUnread: true },
+    s3: { running: false },
+  });
+  const env = await loadPlugin(world, { catalog, status, current: makeCurrentSession(null) });
+  const page = await mountCard(env, { wide: false });
+  const rail = page.byTestId('gg-ft-rail')[0];
+  assert.ok(rail);
+  const dot = within(rail, (node) => node.props?.className === 'gg-ft-rail-dot');
+  assert.equal(dot, null, 'terminal and fully-archived tasks do not trigger the rail reminder dot');
+
+  // An active pending session still lights it (the archived row never does).
+  status.set('s3', { pendingInteraction: { kind: 'question' } });
+  page.render();
+  const activeDot = within(page.byTestId('gg-ft-rail')[0], (node) => node.props?.className === 'gg-ft-rail-dot');
+  assert.ok(activeDot);
+  assert.equal(activeDot.props['data-status'], 'pending');
+});
+
+test('archive and card code adds no polling timer (client keeps only the existing bar refresh)', () => {
+  const intervals = clientSource.match(/setInterval\s*\(/g) ?? [];
+  assert.equal(intervals.length, 1, 'only the pre-existing session-bar refresh uses setInterval');
+  assert.equal(clientSource.includes('syncWorkspaceArchives'), false, 'client never polls the Host archive sync');
 });

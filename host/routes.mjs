@@ -116,7 +116,10 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
 
   if (head === 'tasks') {
     if (parts.length === 1 && method === 'POST') return { data: await service.createTask(body) };
-    if (parts.length === 2 && method === 'GET') return await taskDetail(service, id);
+    if (parts.length === 2 && method === 'GET') {
+      await executors?.syncWorkspaceArchives?.();
+      return await taskDetail(service, id);
+    }
     if (parts.length === 2 && method === 'PATCH') return { data: await service.updateTask(id, body) };
     if (parts.length === 2 && method === 'DELETE') return { data: await service.deleteTask(id) };
     if (parts.length === 3 && action === 'move' && method === 'POST') return { data: await service.moveTask(id, body) };
@@ -147,6 +150,7 @@ async function dispatch(service, method, path, body, url, executors, extras = {}
     // display text are derived in the browser from the subscribed DSH client
     // session catalog + status table, so opening/refreshing the page never waits
     // on a Host session-list read (issues #36 / #43).
+    await executors?.syncWorkspaceArchives?.();
     return { data: service.board(id) };
   }
 

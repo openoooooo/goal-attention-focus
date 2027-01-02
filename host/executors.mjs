@@ -149,6 +149,17 @@ function followsTitle(executor, currentTitle, inferred) {
 /** Session states a mount can carry, mirroring the record vocabulary. */
 const STATES = new Set(['running', 'waiting', 'failed', 'idle']);
 
+/**
+ * Whether one mount is executor-archived. Rows written before the fields
+ * existed (or a bare snapshot row) are active.
+ * @param {any} executor - stored or snapshot mount row.
+ * @returns {boolean} true when this mount is archived for its task.
+ */
+export function executorIsArchived(executor) {
+  if (!executor || typeof executor !== 'object') return false;
+  return executor.archived === true || typeof executor.archivedAt === 'number';
+}
+
 export class ExecutorService {
 
   /**
@@ -157,6 +168,7 @@ export class ExecutorService {
    * @param {() => Promise<any[]>} options.listSessions - session summaries from the Host.
    * @param {() => any[]} options.listWorkspaces - workspaces from the registry.
    * @param {(ids: string[], signal?: AbortSignal) => Promise<Map<string, string>>} options.titlesFor - session id → title.
+   * @param {() => Iterable<string>} [options.listArchivedSessionIds] - DSH's native archive set.
    * @param {(() => Promise<any[]|null>)} [options.listLiveSessions] - the same list,
    *   read without swallowing a failure (`null`/throw = no live truth this time).
    *   Defaults to `listSessions`, which keeps every writer in one place.
@@ -168,7 +180,7 @@ export class ExecutorService {
    * @param {() => number} [options.now] - clock (tests inject a controllable one).
    */
   constructor(service, {
-    listSessions, listWorkspaces, titlesFor, listLiveSessions,
+    listSessions, listWorkspaces, titlesFor, listArchivedSessionIds, listLiveSessions,
     titleBudgetMs = TITLE_BUDGET_MS, titleReadChunk = TITLE_READ_CHUNK, titleCacheTtlMs = TITLE_CACHE_TTL_MS,
     liveTitleCacheTtlMs = LIVE_TITLE_CACHE_TTL_MS, titleCacheMaxEntries = TITLE_CACHE_MAX_ENTRIES, now = Date.now,
   }) {
@@ -176,7 +188,10 @@ export class ExecutorService {
     this.listSessions = listSessions;
     this.listWorkspaces = listWorkspaces;
     this.titlesFor = titlesFor ?? (async () => new Map());
+    this.listArchivedSessionIds = listArchivedSessionIds ?? (() => []);
     this.listLiveSessions = listLiveSessions ?? listSessions;
+    /** Single-flight for DSH-native archive propagation (issue #56). */
+    this.archiveSyncPromise = null;
     /** Bound on one title-fill request (ids and wall clock), cache lifetime. */
     this.titleBudgetMs = titleBudgetMs;
     this.titleReadChunk = Math.max(1, titleReadChunk);
@@ -235,6 +250,79 @@ export class ExecutorService {
   }
 
   /**
+   * DSH's natively archived session ids, read from the injected Host registry.
+   * A missing or failing reader means "none known": archive state is never
+   * inferred from it, and this plugin never calls DSH's archive endpoints.
+   * @returns {Set<string>} archived session ids.
+   */
+  nativeArchivedSessionIds() {
+    try {
+      const value = this.listArchivedSessionIds?.();
+      if (value === null || value === undefined) return new Set();
+      const iterable = typeof value[Symbol.iterator] === 'function' ? value : [];
+      const ids = new Set();
+      for (const id of iterable) {
+        if (typeof id === 'string' && id !== '') ids.add(id);
+      }
+      return ids;
+    } catch {
+      return new Set();
+    }
+  }
+
+  /**
+   * Whether one DSH session is natively archived right now.
+   * @param {string} sessionId - DSH session id.
+   * @returns {boolean} true when DSH reports it archived.
+   */
+  isNativelyArchived(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return false;
+    return this.nativeArchivedSessionIds().has(sessionId);
+  }
+
+  /**
+   * One-way propagation of DSH's native session archive into this plugin:
+   * every mount of a natively archived session becomes executor-archived and
+   * is persisted (issue #56). It never unarchives a mount and never calls DSH's
+   * archive/unarchive APIs; later DSH unarchiving leaves the mount archived
+   * until a human restores it. Single-flight per call site; no timer.
+   * @returns {Promise<number>} mounts newly archived by this pass.
+   */
+  async syncWorkspaceArchives() {
+    if (this.archiveSyncPromise) return this.archiveSyncPromise;
+    this.archiveSyncPromise = this.runWorkspaceArchiveSync().finally(() => {
+      this.archiveSyncPromise = null;
+    });
+    return this.archiveSyncPromise;
+  }
+
+  /**
+   * The body of {@link syncWorkspaceArchives}.
+   * @returns {Promise<number>} mounts newly archived.
+   */
+  async runWorkspaceArchiveSync() {
+    const archived = this.nativeArchivedSessionIds();
+    if (archived.size === 0) return 0;
+    const at = this.service.now();
+    let changed = 0;
+    for (const [executorId, executor] of [...this.executors.entries()]) {
+      if (!executor || executor.kind !== 'session') continue;
+      if (!archived.has(executor.sessionId)) continue;
+      if (executorIsArchived(executor)) continue;
+      const next = { ...executor, archived: true, archivedAt: at, updatedAt: at };
+      await this.executors.put(executorId, next);
+      await this.service.appendEvent(executor.taskId, 'archive', {
+        actor: 'system',
+        at,
+        refId: executorId,
+        text: `会话已在 DSH 归档，自动归档「${executor.label}」`,
+      });
+      changed += 1;
+    }
+    return changed;
+  }
+
+  /**
    * Attach one session (or a human) to a task.
    * @param {string} taskId - task.
    * @param {{sessionId?: string, kind?: 'session'|'human', label?: string, intent?: string,
@@ -262,6 +350,9 @@ export class ExecutorService {
     const at = this.service.now();
     const summary = human ? null : await this.summarize(sessionId);
     const manualLabel = human || label !== '';
+    // A new mount on a natively archived DSH session starts archived, without
+    // ever reaching back into DSH (issue #56).
+    const archivedByWorkspace = !human && this.isNativelyArchived(sessionId);
     const record = {
       id: newId(),
       taskId,
@@ -271,6 +362,8 @@ export class ExecutorService {
       label: human ? label : (label || labelFromTitle(summary?.title) || sessionId || '未命名'),
       /** Only a label derived from the session title follows later renames. */
       labelSource: manualLabel ? 'manual' : 'title',
+      archived: archivedByWorkspace,
+      archivedAt: archivedByWorkspace ? at : null,
       intent: String(input?.intent ?? '').trim(),
       state,
       note: typeof input?.note === 'string' ? input.note : '',
@@ -286,20 +379,32 @@ export class ExecutorService {
       refId: record.id,
       text: `添加「${record.label}」`,
     });
+    if (archivedByWorkspace) {
+      await this.service.appendEvent(taskId, 'archive', {
+        actor: 'system',
+        at,
+        refId: record.id,
+        text: `会话已在 DSH 归档，添加为已归档执行者`,
+      });
+    }
     void task;
     return record;
   }
 
   /**
-   * Change one mount's label, intent, note, or state.
+   * Change one mount's label, intent, note, state, or executor archive flag.
+   * Archiving/unarchiving is per mount and reversible; it never touches DSH.
+   * A mount cannot be restored while its DSH session is still natively
+   * archived (use the 取消归档并打开 flow first; issue #56 / #55).
    * @param {string} executorId - executor row id.
-   * @param {{label?: string, intent?: string, note?: string, state?: string}} input - fields.
+   * @param {{label?: string, intent?: string, note?: string, state?: string, archived?: boolean}} input - fields.
    * @returns {Promise<object>} the updated row.
    */
   async update(executorId, input) {
     const current = this.executors.get(executorId);
     if (!current) throw new ApiError('not-found', '执行者不存在');
-    const next = { ...current, updatedAt: this.service.now() };
+    const at = this.service.now();
+    const next = { ...current, updatedAt: at };
     if (input?.label !== undefined) {
       const label = String(input.label).trim();
       if (!label) throw new ApiError('invalid', '执行者名字不能为空');
@@ -313,7 +418,33 @@ export class ExecutorService {
       if (!STATES.has(input.state)) throw new ApiError('invalid', '未知执行者状态');
       next.state = input.state;
     }
+    let archiveChange = null;
+    if (input?.archived !== undefined) {
+      if (current.kind === 'human') throw new ApiError('invalid', '人执行者不支持归档');
+      const want = Boolean(input.archived);
+      const was = executorIsArchived(current);
+      if (want !== was) {
+        if (!want && this.isNativelyArchived(current.sessionId)) {
+          throw new ApiError('session-archived', '这个会话仍在 DSH 归档中，请先「取消归档并打开」');
+        }
+        next.archived = want;
+        next.archivedAt = want ? at : null;
+        archiveChange = want;
+      } else {
+        // Normalize old rows so the stored pair matches the effective state.
+        next.archived = was;
+        next.archivedAt = typeof current.archivedAt === 'number' ? current.archivedAt : null;
+      }
+    }
     await this.executors.put(executorId, next);
+    if (archiveChange !== null) {
+      await this.service.appendEvent(current.taskId, archiveChange ? 'archive' : 'unarchive', {
+        actor: 'human',
+        at,
+        refId: executorId,
+        text: `${archiveChange ? '归档' : '恢复'}「${next.label}」`,
+      });
+    }
     return next;
   }
 
@@ -869,6 +1000,9 @@ export class ExecutorService {
    * @returns {Promise<{sessions: Array<object>, workspaces: Array<object>, titlesPending: boolean}>} picker rows, workspace list, title state.
    */
   async workspaceSessions(taskId) {
+    // Reading the picker is also an executor read: catch up one-way DSH
+    // archive propagation before the rows are built (issue #56).
+    await this.syncWorkspaceArchives();
     let sessions = [];
     try {
       sessions = await this.listSessions();
