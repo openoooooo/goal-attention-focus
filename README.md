@@ -125,7 +125,7 @@ pnpm add /home/zzz/dsh_plugin/dsh-goal-graph
 ## 6. 验证
 
 ```bash
-npm test          # 185 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
+npm test          # 188 条纯逻辑测试（含 test/execution-model.test.mjs：carry / 顺序 / ✓ / 遗留 next 只读 / 开始日 / 新库与清库脚本）
 node scripts/step12-interaction.mjs   # 32 条交互（今日工作台、回执判断、暂停/完成、候选、收件箱）
 
 # 执行模型：自己起的一次性实例（独立 DSH_HOME + profile 副本 + 8050/8051 端口），跑完自动停并删 profile
