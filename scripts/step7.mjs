@@ -59,7 +59,7 @@ try {
   await first.page.getByRole('button', { name: '建图' }).click();
   await first.page.waitForTimeout(1200);
   graphId = (await api(first.page, '/graphs')).body.data.find((g) => g.name === name)?.id;
-  check('graph created from the page', Boolean(graphId));
+  check(Boolean(graphId), 'graph created from the page');
   // v0.2 opens on 今日; the tree lives in its own view.
   await pickView(first.page, '结构树');
   await first.page.waitForTimeout(600);
@@ -85,7 +85,7 @@ try {
   const tasks = (await api(first.page, `/graphs/${graphId}/tasks`)).body.data;
   taskCount = tasks.length;
   const g3 = tasks.find((t) => t.title === '第三层');
-  check('three levels built in the page', tasks.length === 3 && g3.parentId === tasks.find((t) => t.title === '第二层').id);
+  check(tasks.length === 3 && g3.parentId === tasks.find((t) => t.title === '第二层').id, 'three levels built in the page');
 
   // Attach a session through the dialog.
   await first.page.locator('.gg-row', { hasText: '第三层' }).first().click();
@@ -100,17 +100,17 @@ try {
     await dialog.getByTestId('gg-executor-label').fill(executorLabel);
     await dialog.getByTestId('gg-executor-submit').click();
     await first.page.waitForTimeout(1200);
-    check('session attached in the page', (await first.page.locator('.gg-side').innerText()).includes(executorLabel));
+    check((await first.page.locator('.gg-side').innerText()).includes(executorLabel), 'session attached in the page');
   } else {
     // No Host session visible to this page: mount by API so the restart still proves storage.
     await dialog.getByRole('button', { name: '取消' }).click();
     await api(first.page, '/executors', 'POST', { taskId: g3.id, sessionId: 'acceptance-session', label: executorLabel });
-    check('mount recorded (no Host session available to the page)', true);
+    check(true, 'mount recorded (no Host session available to the page)');
   }
   await first.page.screenshot({ path: `${SHOTS}/70-acceptance.png` });
   await first.page.locator('.gg-row', { hasText: '第一层' }).first().getByRole('button', { name: '收起' }).click();
   await first.page.waitForTimeout(800);
-  check('collapsed before restart', (await first.page.locator('.gg-row', { hasText: '第三层' }).count()) === 0);
+  check((await first.page.locator('.gg-row', { hasText: '第三层' }).count()) === 0, 'collapsed before restart');
 } catch (error) {
   log('ERR first', error?.stack || String(error));
 } finally {
@@ -131,24 +131,24 @@ try {
     if (res?.tasks) board = res;
     else await second.page.waitForTimeout(700);
   }
-  check('board readable after restart', Boolean(board));
+  check(Boolean(board), 'board readable after restart');
   if (!board) { board = { tasks: [], executors: [] }; }
-  check('tasks survived', board.tasks.length === taskCount, `${board.tasks.length}/${taskCount}`);
+  check(board.tasks.length === taskCount, 'tasks survived', `${board.tasks.length}/${taskCount}`);
   const kept = board.tasks.find((t) => t.title === '第一层');
-  check('collapse survived', kept?.collapsed === true);
+  check(kept?.collapsed === true, 'collapse survived');
   const order = board.tasks.filter((t) => t.parentId === null).map((t) => t.title);
-  check('order survived', order[0] === '第一层', JSON.stringify(order));
-  check('executor survived', board.executors.some((e) => e.label === executorLabel), JSON.stringify(board.executors.map((e) => e.label)));
+  check(order[0] === '第一层', 'order survived', JSON.stringify(order));
+  check(board.executors.some((e) => e.label === executorLabel), 'executor survived', JSON.stringify(board.executors.map((e) => e.label)));
   const third = board.tasks.find((t) => t.title === '第三层');
   const path = third ? (await api(second.page, `/tasks/${third.id}`)).body.data.ancestors.map((t) => t.title) : [];
-  check('parent chain survived', JSON.stringify(path) === JSON.stringify(['第一层', '第二层']), JSON.stringify(path));
+  check(JSON.stringify(path) === JSON.stringify(['第一层', '第二层']), 'parent chain survived', JSON.stringify(path));
   await pickGraph(second.page, `验收 ${stamp}`);
   await pickView(second.page, '结构树');
   await second.page.waitForTimeout(1000);
   const text = await second.page.locator('.gg-main').innerText();
   const rowCount = await second.page.locator('.gg-row', { hasText: '第一层' }).count();
   const rootRow = rowCount ? await second.page.locator('.gg-row', { hasText: '第一层' }).first().innerText() : '';
-  check('page shows the graph after restart', text.includes('第一层') && rootRow.includes('0/1'),
+  check(text.includes('第一层') && rootRow.includes('0/1'), 'page shows the graph after restart',
     `rows=${rowCount} text=${text.replace(/\n/g, ' | ').slice(0, 120)}`);
   await second.page.screenshot({ path: `${SHOTS}/71-after-restart.png` });
 } catch (error) {

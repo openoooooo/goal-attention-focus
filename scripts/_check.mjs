@@ -17,6 +17,11 @@ const counters = (globalThis[KEY] ??= { passed: 0, failed: 0, seen: 0 });
  * @returns {boolean} `ok`.
  */
 export function check(ok, label, detail = '') {
+  // Reversed arguments used to make `check('label', false)` count as a pass
+  // (the label is truthy). Fail loudly instead of ever reporting a false green.
+  if (typeof ok === 'string' || typeof label !== 'string') {
+    throw new TypeError(`check() expects (ok, label, detail); got (${typeof ok}, ${typeof label})`);
+  }
   counters.seen += 1;
   const truthy = Boolean(ok);
   if (truthy) counters.passed += 1;

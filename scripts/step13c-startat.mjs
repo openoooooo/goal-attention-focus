@@ -52,34 +52,34 @@ try {
   await page.waitForTimeout(600);
 
   const found = await setStartDay(task.login.title, DAYS[1]);
-  check('1 the drawer has a 开始日 field', found);
+  check(found, '1 the drawer has a 开始日 field');
   let record = (await api(page, `/tasks/${task.login.id}`)).body.data.task;
-  check('2 开始日 is saved on the task (startAt)', typeof record.startAt === 'number', JSON.stringify(record.startAt));
+  check(typeof record.startAt === 'number', '2 开始日 is saved on the task (startAt)', JSON.stringify(record.startAt));
   let slots = await slotsOf(task.login.id);
-  check('3 startAt = 明天 writes one start slot for 明天', JSON.stringify(slots) === JSON.stringify([[DAYS[1], 'start']]), JSON.stringify(slots));
+  check(JSON.stringify(slots) === JSON.stringify([[DAYS[1], 'start']]), '3 startAt = 明天 writes one start slot for 明天', JSON.stringify(slots));
 
   await setStartDay(task.pay.title, DAYS[0]);
   slots = await slotsOf(task.pay.id);
-  check('4 startAt = 今天 puts it in today at once', JSON.stringify(slots) === JSON.stringify([[DAYS[0], 'start']]), JSON.stringify(slots));
+  check(JSON.stringify(slots) === JSON.stringify([[DAYS[0], 'start']]), '4 startAt = 今天 puts it in today at once', JSON.stringify(slots));
 
   await setStartDay(task.report.title, dayFromToday(-1));
   record = (await api(page, `/tasks/${task.report.id}`)).body.data.task;
   slots = await slotsOf(task.report.id);
-  check('5 startAt in the past writes no slot (no backfilled history)', typeof record.startAt === 'number' && slots.length === 0, JSON.stringify(slots));
+  check(typeof record.startAt === 'number' && slots.length === 0, '5 startAt in the past writes no slot (no backfilled history)', JSON.stringify(slots));
 
   await setStartDay(task.upstream.title, DAYS[4]);
   record = (await api(page, `/tasks/${task.upstream.id}`)).body.data.task;
   slots = await slotsOf(task.upstream.id);
-  check('6 startAt beyond 3 days writes no slot (the start date is only a date)', typeof record.startAt === 'number' && slots.length === 0, JSON.stringify(slots));
+  check(typeof record.startAt === 'number' && slots.length === 0, '6 startAt beyond 3 days writes no slot (the start date is only a date)', JSON.stringify(slots));
 
   // Clearing the start date takes the start slots it planted away.
   await setStartDay(task.login.title, '');
   record = (await api(page, `/tasks/${task.login.id}`)).body.data.task;
   slots = await slotsOf(task.login.id);
-  check('7 clearing 开始日 removes its start slots', record.startAt === null && slots.length === 0, JSON.stringify([record.startAt, slots]));
+  check(record.startAt === null && slots.length === 0, '7 clearing 开始日 removes its start slots', JSON.stringify([record.startAt, slots]));
 
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
-  check('8 no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  check(real.length === 0, '8 no page errors', JSON.stringify(real.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

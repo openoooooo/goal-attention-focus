@@ -170,10 +170,10 @@ try {
   // v0.2 opens on 今日; the tree lives in its own view.
   await page.getByRole('tab', { name: '结构树', exact: true }).click({ timeout: 15000 });
   await page.waitForTimeout(600);
-  check('graph visible in the page', (await page.locator('.gg-row', { hasText: 'A 需求' }).count()) === 1);
-  check('roots in order A B C', JSON.stringify(await orderUnder(page, graph.id, null)) === JSON.stringify(['A 需求', 'B 设计', 'C 实现']),
+  check((await page.locator('.gg-row', { hasText: 'A 需求' }).count()) === 1, 'graph visible in the page');
+  check(JSON.stringify(await orderUnder(page, graph.id, null)) === JSON.stringify(['A 需求', 'B 设计', 'C 实现']), 'roots in order A B C',
     JSON.stringify(await orderUnder(page, graph.id, null)));
-  check('A children in order 1 2 3', JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === JSON.stringify(['A1 访谈', 'A2 草稿', 'A3 定稿']),
+  check(JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === JSON.stringify(['A1 访谈', 'A2 草稿', 'A3 定稿']), 'A children in order 1 2 3',
     JSON.stringify(await orderUnder(page, graph.id, 'A 需求')));
 
   // -- ① sibling ↑ / ↓ ------------------------------------------------------
@@ -181,12 +181,12 @@ try {
   // an arrow in the same page task is the user path; clicking it through Playwright
   // is not possible here (see docs/V0.1-PROGRESS.md §2.5: the hit test resets).
   const first = await hoverRow(page, 'A1 访谈');
-  check('↑ and ↓ actions on the row', (await first.locator('[data-act="move-up"]').count()) === 1
-    && (await first.locator('[data-act="move-down"]').count()) === 1);
-  check('↑ disabled on first sibling', await first.locator('[data-act="move-up"]').isDisabled());
-  check('↓ enabled on first sibling', await first.locator('[data-act="move-down"]').isEnabled());
+  check((await first.locator('[data-act="move-up"]').count()) === 1
+    && (await first.locator('[data-act="move-down"]').count()) === 1, '↑ and ↓ actions on the row');
+  check(await first.locator('[data-act="move-up"]').isDisabled(), '↑ disabled on first sibling');
+  check(await first.locator('[data-act="move-down"]').isEnabled(), '↓ enabled on first sibling');
   const lastRow = await hoverRow(page, 'A3 定稿');
-  check('↓ disabled on last sibling', await lastRow.locator('[data-act="move-down"]').isDisabled());
+  check(await lastRow.locator('[data-act="move-down"]').isDisabled(), '↓ disabled on last sibling');
 
   const settle = async () => { await page.waitForTimeout(1500); };
 
@@ -237,15 +237,15 @@ try {
   const afterProbe = await api(page, `/tasks/${A1.id}/move`, 'POST', { parentId: A.id, afterTaskId: A2.id });
   const afterOrder = await paintedUnder(page, 'A 需求');
   log(`down move (afterTaskId=A2): HTTP ${afterProbe.status} → page order ${JSON.stringify(await orderUnder(page, graph.id, 'A 需求'))}`);
-  check('after-move request accepted', afterProbe.status === 200);
+  check(afterProbe.status === 200, 'after-move request accepted');
 
   // Down on A1 from the row's ↓ (prev = the row above before the move).
   const down1 = await pressArrow('A1 访谈', 'move-down');
-  check('hover shows the action strip', down1.visible, JSON.stringify(down1));
-  check('↓ pressed on the arrow', down1.pressed);
-  check('↓ toast shown', (await page.getByText('已下移一位').count()) > 0);
-  check('↓ left no error', down1.alert === '', down1.alert);
-  check('↓ result idempotent under the host keys', JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(afterOrder),
+  check(down1.visible, 'hover shows the action strip', JSON.stringify(down1));
+  check(down1.pressed, '↓ pressed on the arrow');
+  check((await page.getByText('已下移一位').count()) > 0, '↓ toast shown');
+  check(down1.alert === '', '↓ left no error', down1.alert);
+  check(JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(afterOrder), '↓ result idempotent under the host keys',
     `${JSON.stringify(afterOrder)} → ${JSON.stringify(await paintedUnder(page, 'A 需求'))}`);
 
   // ↑ from the third row: `afterTaskId` = the sibling above = the row it already
@@ -254,7 +254,7 @@ try {
   const beforeKey = JSON.stringify(await paintedUnder(page, 'A 需求'));
   await page.keyboard.press('ArrowUp');
   await settle();
-  check('ArrowUp sends the same after-slot request as ↓ surface', JSON.stringify(await paintedUnder(page, 'A 需求')) === beforeKey,
+  check(JSON.stringify(await paintedUnder(page, 'A 需求')) === beforeKey, 'ArrowUp sends the same after-slot request as ↓ surface',
     `${beforeKey} → ${JSON.stringify(await paintedUnder(page, 'A 需求'))}`);
 
   // Reordering does work end-to-end through the page when a row lands *before* a
@@ -271,27 +271,27 @@ try {
     return result;
   };
   // 3 to the front (3 1 2), then 2 to the front (2 3 1): two working reorders.
-  check('before-slot accepted (3 → front)', (await sendMove(A3.id, { parentId: A.id, beforeTaskId: A1.id })).status === 200);
-  check('before-slot accepted (2 → front)', (await sendMove(A2.id, { parentId: A.id, beforeTaskId: A3.id })).status === 200);
-  check('before-slot accepted (1 → middle)', (await sendMove(A1.id, { parentId: A.id, beforeTaskId: A2.id })).status === 200);
-  check('page repaints the new sibling order', JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']),
+  check((await sendMove(A3.id, { parentId: A.id, beforeTaskId: A1.id })).status === 200, 'before-slot accepted (3 → front)');
+  check((await sendMove(A2.id, { parentId: A.id, beforeTaskId: A3.id })).status === 200, 'before-slot accepted (2 → front)');
+  check((await sendMove(A1.id, { parentId: A.id, beforeTaskId: A2.id })).status === 200, 'before-slot accepted (1 → middle)');
+  check(JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']), 'page repaints the new sibling order',
     JSON.stringify(await paintedUnder(page, 'A 需求')));
-  check('host agrees with the page', JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']),
+  check(JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']), 'host agrees with the page',
     JSON.stringify(await orderUnder(page, graph.id, 'A 需求')));
 
   // Persisted: read from Node (no page state) and after a page reload.
   const viaNode = (await nodeApi(`/graphs/${graph.id}/tasks`)).body.data
     .filter((t) => t.parentId === A.id).sort((a, b) => (a.sortKey < b.sortKey ? -1 : 1)).map((t) => t.title);
-  check('sibling order persisted on the host (read from Node, no page state)',
-    JSON.stringify(viaNode) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']), JSON.stringify(viaNode));
+  check(JSON.stringify(viaNode) === JSON.stringify(['A2 草稿', 'A3 定稿', 'A1 访谈']),
+    'sibling order persisted on the host (read from Node, no page state)', JSON.stringify(viaNode));
 
   // Collapse A, then collapse/expand once to prove the caret still works after a move.
   await row(page, 'A 需求').getByRole('button', { name: '收起' }).click();
   await page.waitForTimeout(700);
-  check('collapse still hides moved children', (await row(page, 'A1 访谈').count()) === 0);
+  check((await row(page, 'A1 访谈').count()) === 0, 'collapse still hides moved children');
   await row(page, 'A 需求').getByRole('button', { name: '展开' }).click();
   await page.waitForTimeout(700);
-  check('expand still shows them', (await row(page, 'A1 访谈').count()) === 1);
+  check((await row(page, 'A1 访谈').count()) === 1, 'expand still shows them');
   await row(page, 'A2 草稿').click();
   await page.waitForTimeout(500);
   const indentChild = parseFloat(await row(page, 'A2 草稿').evaluate((n) => getComputedStyle(n).paddingLeft));
@@ -301,7 +301,7 @@ try {
   await openView(page, '结构树');
   await graphTab(page, name);
   const afterReload = await page.evaluate(() => [...document.querySelectorAll('.gg-row')].map((r) => r.querySelector('.gg-name')?.textContent).filter((t) => /^[ABC]\d?(\.\d)? /.test(t ?? '')));
-  check('order survives reload', JSON.stringify(afterReload) === JSON.stringify(['A 需求', 'A2 草稿', 'A3 定稿', 'A1 访谈', 'C 实现', 'B 设计']),
+  check(JSON.stringify(afterReload) === JSON.stringify(['A 需求', 'A2 草稿', 'A3 定稿', 'A1 访谈', 'C 实现', 'B 设计']), 'order survives reload',
     JSON.stringify(afterReload));
   await page.screenshot({ path: `${SHOTS}/100-move-updown.png` });
 
@@ -309,25 +309,25 @@ try {
   await row(page, 'A2 草稿').click();
   await page.waitForTimeout(400);
   // The drawer carries 移到… (the page footer is a hints strip since UI pass 2).
-  check('drawer has 移到…', (await page.locator('.gg-side').getByRole('button', { name: '移到…' }).count()) === 1);
+  check((await page.locator('.gg-side').getByRole('button', { name: '移到…' }).count()) === 1, 'drawer has 移到…');
   await page.locator('.gg-side').getByRole('button', { name: '移到…' }).click();
   const dialog = page.getByRole('dialog', { name: '移到' });
   await dialog.waitFor({ timeout: 5000 });
   const options = await dialog.getByRole('option').count();
   // 7 tasks in the graph; A2's own row is left out of its own choices → 6 + 根 = 7.
-  check('move dialog lists 7 tasks + 根 option', options === 7, `options=${options}`);
-  check('move dialog leaves out own subtree (A1.1)', (await dialog.locator(`option[value="${A11.id}"]`).count()) === 0);
+  check(options === 7, 'move dialog lists 7 tasks + 根 option', `options=${options}`);
+  check((await dialog.locator(`option[value="${A11.id}"]`).count()) === 0, 'move dialog leaves out own subtree (A1.1)');
   await page.screenshot({ path: `${SHOTS}/101-move-modal.png` });
   await dialog.getByRole('combobox').selectOption(B.id);
   await dialog.getByRole('button', { name: '移过去' }).click();
   await page.waitForTimeout(1000);
   const inB = (await taskRowByTitle(page, graph.id, 'A2 草稿')).parentId;
-  check('A2 moved under B (host)', inB === B.id, `parentId=${inB}`);
+  check(inB === B.id, 'A2 moved under B (host)', `parentId=${inB}`);
   const indentNow = parseFloat(await row(page, 'A2 草稿').evaluate((n) => getComputedStyle(n).paddingLeft));
   const indentB = parseFloat(await row(page, 'B 设计').evaluate((n) => getComputedStyle(n).paddingLeft));
-  check('A2 indented under B in the page', indentNow > indentB, `B=${indentB} → A2=${indentNow} (was root ${indentRoot})`);
+  check(indentNow > indentB, 'A2 indented under B in the page', `B=${indentB} → A2=${indentNow} (was root ${indentRoot})`);
   const selectedIds = await page.evaluate(() => [...document.querySelectorAll('.gg-row.sel')].map((node) => node.dataset.id));
-  check('selection follows the moved row', JSON.stringify(selectedIds) === JSON.stringify([A2.id]), JSON.stringify(selectedIds));
+  check(JSON.stringify(selectedIds) === JSON.stringify([A2.id]), 'selection follows the moved row', JSON.stringify(selectedIds));
 
   // Back to a root task: parentId = null, the indent shrinks to the root level.
   await page.locator('.gg-side').getByRole('button', { name: '移到…' }).click();
@@ -335,10 +335,10 @@ try {
   await page.getByRole('dialog', { name: '移到' }).getByRole('button', { name: '移过去' }).click();
   await page.waitForTimeout(1000);
   const asRoot = (await taskRowByTitle(page, graph.id, 'A2 草稿')).parentId;
-  check('A2 became a root task', asRoot === null, `parentId=${asRoot}`);
+  check(asRoot === null, 'A2 became a root task', `parentId=${asRoot}`);
   const indentRootNow = parseFloat(await row(page, 'A2 草稿').evaluate((n) => getComputedStyle(n).paddingLeft));
-  check('A2 indentation back to root level', indentRootNow === indentRoot, `${indentRoot} → ${indentRootNow}`);
-  check('A2 now last root', JSON.stringify(await orderUnder(page, graph.id, null)) === JSON.stringify(['A 需求', 'B 设计', 'C 实现', 'A2 草稿']),
+  check(indentRootNow === indentRoot, 'A2 indentation back to root level', `${indentRoot} → ${indentRootNow}`);
+  check(JSON.stringify(await orderUnder(page, graph.id, null)) === JSON.stringify(['A 需求', 'B 设计', 'C 实现', 'A2 草稿']), 'A2 now last root',
     JSON.stringify(await orderUnder(page, graph.id, null)));
 
   // Cycle, through the page: the dialog hides A's own subtree, so the refusal is
@@ -349,44 +349,44 @@ try {
   const cycleDialog = page.getByRole('dialog', { name: '移到' });
   await cycleDialog.waitFor();
   const cycleOffered = await cycleDialog.locator(`option[value="${A11.id}"]`).count();
-  check('dialog does not offer own descendant', cycleOffered === 0, `A1.1 offered=${cycleOffered}`);
+  check(cycleOffered === 0, 'dialog does not offer own descendant', `A1.1 offered=${cycleOffered}`);
   await cycleDialog.getByRole('button', { name: '取消' }).click();
   // …so the refusal itself is exercised against the API and its text rendered by
   // force-selecting is impossible; use the row drag of A under A1.1 instead.
   const refused = await api(page, `/tasks/${A.id}/move`, 'POST', { parentId: A11.id });
-  check('host refuses cycle', refused.status === 400 && refused.body.error === 'cycle', JSON.stringify(refused.body).slice(0, 200));
-  check('cycle refusal names the path', Array.isArray(refused.body.cycle) && refused.body.cycle.join('/').includes('A 需求'), JSON.stringify(refused.body.cycle));
+  check(refused.status === 400 && refused.body.error === 'cycle', 'host refuses cycle', JSON.stringify(refused.body).slice(0, 200));
+  check(Array.isArray(refused.body.cycle) && refused.body.cycle.join('/').includes('A 需求'), 'cycle refusal names the path', JSON.stringify(refused.body.cycle));
   // The page shows the same refusal through its own error strip (drag path below).
 
   // -- ③ drag and drop ------------------------------------------------------
   // Two no-drop drags first, to sample the hint the page paints.
   const hintInside = await dragHint(page, row(page, 'C 实现'), row(page, 'A 需求'), 'inside');
-  check('drag shows an inside-drop hint', hintInside.includes('dragover-into'), JSON.stringify(hintInside));
+  check(hintInside.includes('dragover-into'), 'drag shows an inside-drop hint', JSON.stringify(hintInside));
   const hintBefore = await dragHint(page, row(page, 'B 设计'), row(page, 'A1 访谈'), 'before');
-  check('top-edge drop shows the line hint', hintBefore.includes('dragover-top'), JSON.stringify(hintBefore));
+  check(hintBefore.includes('dragover-top'), 'top-edge drop shows the line hint', JSON.stringify(hintBefore));
 
   // Drop A2 (root) onto the middle of A 需求 → its last child.
   await dragTo(page, row(page, 'A2 草稿'), row(page, 'A 需求'), 'inside');
   const droppedIn = (await taskRowByTitle(page, graph.id, 'A2 草稿')).parentId;
-  check('drop inside = child of A (host)', droppedIn === A.id, `parentId=${droppedIn}`);
-  check('A2 painted as a child of A', JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A1 访谈', 'A3 定稿', 'A2 草稿']),
+  check(droppedIn === A.id, 'drop inside = child of A (host)', `parentId=${droppedIn}`);
+  check(JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A1 访谈', 'A3 定稿', 'A2 草稿']), 'A2 painted as a child of A',
     JSON.stringify(await paintedUnder(page, 'A 需求')));
 
   // Drop A2 onto the top edge of A1 → back to first child.
   await dragTo(page, row(page, 'A2 草稿'), row(page, 'A1 访谈'), 'before');
-  check('drop on top edge = before it', JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A2 草稿', 'A1 访谈', 'A3 定稿']),
+  check(JSON.stringify(await paintedUnder(page, 'A 需求')) === JSON.stringify(['A2 草稿', 'A1 访谈', 'A3 定稿']), 'drop on top edge = before it',
     JSON.stringify(await paintedUnder(page, 'A 需求')));
 
   // Drop onto itself must change nothing.
   const beforeSelf = JSON.stringify(await orderUnder(page, graph.id, 'A 需求'));
   await dragTo(page, row(page, 'A1 访谈'), row(page, 'A1 访谈'), 'inside');
-  check('drop onto itself is a no-op', JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === beforeSelf, beforeSelf);
+  check(JSON.stringify(await orderUnder(page, graph.id, 'A 需求')) === beforeSelf, 'drop onto itself is a no-op', beforeSelf);
 
   // Drop A onto its own grandchild A1.1 → the page must show the host's refusal.
   await dragTo(page, row(page, 'A 需求'), row(page, 'A1.1 提纲'), 'inside');
   const alert = await page.locator('[role="alert"]').innerText().catch(() => '');
-  check('page shows the cycle refusal after a drag', alert.includes('不能把任务移到自己的子任务下') || alert.includes('环'), alert.replace(/\n/g, ' '));
-  check('A still a root after the refusal', (await taskRowByTitle(page, graph.id, 'A 需求')).parentId === null);
+  check(alert.includes('不能把任务移到自己的子任务下') || alert.includes('环'), 'page shows the cycle refusal after a drag', alert.replace(/\n/g, ' '));
+  check((await taskRowByTitle(page, graph.id, 'A 需求')).parentId === null, 'A still a root after the refusal');
   await page.screenshot({ path: `${SHOTS}/102-move-cycle.png` });
 
   // Everything survives a reload (parents + order come from the host, the DOM is rebuilt).
@@ -398,14 +398,14 @@ try {
     return `${depth}:${r.querySelector('.gg-name')?.textContent}`;
   }));
   const expectedParents = ['A 需求', 'A2 草稿', 'A1 访谈', 'A1.1 提纲', 'A3 定稿'];
-  check('parent change survives reload', finalTree.slice(0, 5).join('|') === expectedParents.map((title, index) => `${index === 0 ? 0 : index === 3 ? 2 : 1}:${title}`).join('|')
-    && finalTree.slice(5).every((row) => row.startsWith('0:')), JSON.stringify(finalTree));
+  check(finalTree.slice(0, 5).join('|') === expectedParents.map((title, index) => `${index === 0 ? 0 : index === 3 ? 2 : 1}:${title}`).join('|')
+    && finalTree.slice(5).every((row) => row.startsWith('0:')), 'parent change survives reload', JSON.stringify(finalTree));
   await page.screenshot({ path: `${SHOTS}/104-after-drag.png` });
 
   log('note: ↓ (afterTaskId) is accepted but does not reorder — host util.between() allocates '
     + 'the key above the reference sibling; beforeTaskId/drop-into work. Reported to the host owner.');
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|ERR_CONNECTION_REFUSED/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

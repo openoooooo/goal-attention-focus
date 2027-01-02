@@ -26,11 +26,11 @@ try {
     await page.waitForTimeout(2500);
   }
   const rows = await page.locator('[data-slot="sidebar.workspaces"]').innerText();
-  check('sidebar lists the workspace sessions', (rows.match(/Session/g) || []).length + 1 >= COUNT, JSON.stringify(rows.slice(0, 200)));
+  check((rows.match(/Session/g) || []).length + 1 >= COUNT, 'sidebar lists the workspace sessions', JSON.stringify(rows.slice(0, 200)));
   await page.screenshot({ path: `${SHOTS}/42-seeded-sessions.png` });
   log('URL', page.url());
   const real = failures.filter((f) => !/favicon/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 2)));
+  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 2)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

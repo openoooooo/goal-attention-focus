@@ -27,9 +27,50 @@ export async function open({ width = 1600, height = 1000, isMobile = false, hasT
   }
   const page = await ctx.newPage();
   const failures = [];
+  const notFound = [];
   page.on('pageerror', (e) => failures.push('PAGEERR ' + String(e).slice(0, 300)));
   page.on('console', (m) => { if (m.type() === 'error') failures.push('CONSOLE ' + m.text().slice(0, 300)); });
-  return { browser, ctx, page, failures };
+  page.on('response', (response) => { if (response.status() === 404) notFound.push(response.url()); });
+  return { browser, ctx, page, failures, notFound };
+}
+
+/**
+ * Response 404s a verification page may see: dsh-usage probes a sibling plugin
+ * route that is not installed in this profile. Any other 404 — and especially
+ * anything under /goal-graph — is a real failure (issue #51).
+ */
+export const ALLOWED_EXTERNAL_404_PATHS = new Set(['/api/dsh-chatgpt-subscription/hub/overview']);
+
+/**
+ * Turn collected page failures and 404 responses into the list that should fail
+ * a verification run. A console 404 line carries no URL, so it is tolerated only
+ * when the matching response was one of the allowed external paths; PAGEERR and
+ * /goal-graph 404s are always reported.
+ * @param {string[]} failures - pageerror / console error entries from open().
+ * @param {string[]} notFound - 404 response URLs from open().
+ * @returns {string[]} problems to show in the `no page errors` check.
+ */
+export function pageProblems(failures, notFound) {
+  const noise = /favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/;
+  const pathnameOf = (url) => {
+    try { return new URL(url).pathname; } catch { return url; }
+  };
+  const allFailures = failures ?? [];
+  const pageErrors = allFailures.filter((item) => item.startsWith('PAGEERR'));
+  const consoleRelevant = allFailures.filter((item) => !item.startsWith('PAGEERR') && !noise.test(item));
+  const console404 = consoleRelevant.filter((item) => /^CONSOLE Failed to load resource: the server responded with a status of 404/.test(item));
+  const otherConsole = consoleRelevant.filter((item) => !/^CONSOLE Failed to load resource: the server responded with a status of 404/.test(item));
+  const bad404 = (notFound ?? []).filter((url) => {
+    const pathname = pathnameOf(url);
+    return pathname.startsWith('/goal-graph') || !ALLOWED_EXTERNAL_404_PATHS.has(pathname);
+  });
+  const allowed404Seen = (notFound ?? []).some((url) => ALLOWED_EXTERNAL_404_PATHS.has(pathnameOf(url)));
+  return [
+    ...pageErrors,
+    ...bad404.map((url) => `404 ${url}`),
+    ...otherConsole,
+    ...(console404.length && !allowed404Seen ? console404 : []),
+  ];
 }
 
 /** Open the shell and dismiss the first-run dialogs (Get started / workspace hint). */
