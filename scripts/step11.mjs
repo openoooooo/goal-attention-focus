@@ -1,6 +1,6 @@
 // Step 11: the v0.2 loop through the page — today, session bar, delegate,
 // receipt judging, 记一笔, park, inbox — plus a restart.
-import { open, goto, openPanel, reloadGraphs, log, SHOTS } from './_pw.mjs';
+import { open, goto, openPanel, reloadGraphs, log, SHOTS, pageProblems } from './_pw.mjs';
 import { check, summary } from './_check.mjs';
 
 /**
@@ -45,7 +45,7 @@ const api = async (page, path, method = 'GET', body) => page.evaluate(async ([p,
 }, [path, method, body]);
 
 const stamp = new Date().toISOString().slice(11, 19);
-const { browser, page, failures } = await open();
+const { browser, page, failures, notFound } = await open();
 let graphId;
 try {
   await goto(page);
@@ -76,20 +76,31 @@ try {
   await pickView(page, '今日');
   await page.waitForTimeout(900);
   const rows = page.locator('.gg-day-row');
-  check('two rows in today', (await rows.count()) === 2, String(await rows.count()));
+  check((await rows.count()) === 2, 'two rows in today', String(await rows.count()));
   // EXECUTION-MODEL §4: rows are ordered by queue_rows.order (1..n), never by a
   // 主要/次要 label; the badge is the position.
   const badges = await page.evaluate(() => [...document.querySelectorAll('.gg-day-row .gg-idx')].map((node) => node.textContent));
-  check('the two rows are numbered 1 and 2', JSON.stringify(badges) === JSON.stringify(['1', '2']), JSON.stringify(badges));
+  check(JSON.stringify(badges) === JSON.stringify(['1', '2']), 'the two rows are numbered 1 and 2', JSON.stringify(badges));
 
-  // Reorder: move the second row up.
-  const firstBefore = await rows.nth(0).innerText();
+  // Reorder: move the second row up. §4/§5: rows are ordered by queue_rows.order
+  // (descending, ties by title), and moving the second row to position 1 rewrites
+  // the queue to 1..n, so the two rows trade places.
+  const rowTitle = async (index) => (await rows.nth(index).locator('.gg-day-name').first().innerText()).trim();
+  const beforeTitles = [await rowTitle(0), await rowTitle(1)];
   // The row's own ↑ lives in the always-visible action bar (`.gg-day-acts`); it
   // is located by `data-act` because its glyph is drawn by an icon, not text.
   await rows.nth(1).locator('[data-act="day-up"]').click({ force: true });
   await page.waitForTimeout(1200);
-  const firstAfter = await rows.nth(0).innerText();
-  check('order swapped', firstAfter !== firstBefore && firstAfter.includes('冒烟'), `${firstBefore.split('\n')[1]} → ${firstAfter.split('\n')[1]}`);
+  const afterTitles = [await rowTitle(0), await rowTitle(1)];
+  const todayAfterMove = (await api(page, '/today')).body.data;
+  check(
+    beforeTitles.includes('接口') && beforeTitles.includes('冒烟')
+      && JSON.stringify(afterTitles) === JSON.stringify([beforeTitles[1], beforeTitles[0]])
+      && todayAfterMove[0]?.task?.title === beforeTitles[1] && todayAfterMove[0]?.order === 2
+      && todayAfterMove[1]?.task?.title === beforeTitles[0] && todayAfterMove[1]?.order === 1,
+    'order swapped',
+    `${beforeTitles.join(' / ')} → ${afterTitles.join(' / ')}; orders=${JSON.stringify(todayAfterMove.map((row) => [row.task.title, row.order]))}`,
+  );
 
   // Intent sentence.
   const intent = page.locator('.gg-day-row').nth(0).locator('input');
@@ -97,12 +108,12 @@ try {
   await intent.blur();
   await page.waitForTimeout(900);
   const today = (await api(page, '/today')).body.data;
-  check('intent saved', today[0].intent === '把冒烟跑一遍', JSON.stringify(today[0].intent));
+  check(today[0].intent === '把冒烟跑一遍', 'intent saved', JSON.stringify(today[0].intent));
 
   // 交给 Agent from the tree drawer: creates a session, sends the pack, mounts it.
   await page.locator('.gg-day-row').nth(0).locator('.gg-day-main').click();
   await page.waitForTimeout(600);
-  check('the row offers 移出当天', (await page.locator('[data-act="day-remove"]').count()) >= 1);
+  check((await page.locator('[data-act="day-remove"]').count()) >= 1, 'the row offers 移出当天');
   await pickView(page, '结构树');
   await page.waitForTimeout(700);
   await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
@@ -112,7 +123,7 @@ try {
   const dialog = page.getByRole('dialog', { name: '添加执行者' });
   await dialog.getByTestId('gg-add-mode-new').click();
   await page.waitForTimeout(1200);
-  check('delegate dialog carries the pack', (await dialog.getByRole('textbox').nth(1).inputValue()).includes('# 任务：冒烟'));
+  check((await dialog.getByRole('textbox').nth(1).inputValue()).includes('# 任务：冒烟'), 'delegate dialog carries the pack');
   await dialog.getByTestId('gg-executor-submit').click();
   await page.waitForTimeout(2500);
   // Live running is derived in the browser from DSH's client session catalog
@@ -120,7 +131,7 @@ try {
   await pickView(page, '今日');
   await page.waitForTimeout(500);
   const barText = await page.locator('.gg-bar-sessions').innerText();
-  check('delegated session appears in the session bar', barText.includes('冒烟') && /(待确认|进行中|未读|空闲)/.test(barText), barText);
+  check(barText.includes('冒烟') && /(待确认|进行中|未读|空闲)/.test(barText), 'delegated session appears in the session bar', barText);
 
   // A receipt arrives (written by the session's tool in real life; API here), then the human accepts it.
   const smoke = (await api(page, `/graphs/${graphId}/tasks`)).body.data.find((task) => task.title === '冒烟');
@@ -130,36 +141,36 @@ try {
   await pickView(page, '今日');
   await page.waitForTimeout(1200);
   const barReceiptText = await page.locator('.gg-bar-sessions').innerText();
-  check('session bar keeps the receipt marker in its true state',
-    barReceiptText.includes('有回执') && /(待确认|进行中|未读|空闲) · \d+/.test(barReceiptText) && !/等你|在跑|待读/.test(barReceiptText),
+  check(barReceiptText.includes('有回执') && /(待确认|进行中|未读|空闲) · \d+/.test(barReceiptText) && !/等你|在跑|待读/.test(barReceiptText),
+    'session bar keeps the receipt marker in its true state',
     barReceiptText);
-  check('receipt visible in bar', (await page.locator('.gg-bar-sessions').innerText()).includes('有回执'));
+  check((await page.locator('.gg-bar-sessions').innerText()).includes('有回执'), 'receipt visible in bar');
   await page.locator('.gg-bar-sessions .gg-srow').first().click();
   await page.waitForTimeout(900);
   await pickView(page, '结构树');
   await page.waitForTimeout(600);
   await page.locator('.gg-row', { hasText: '冒烟' }).first().click();
   await page.waitForTimeout(700);
-  check('drawer shows the receipt', (await page.locator('.gg-side').innerText()).includes('回执 · 待判断'));
+  check((await page.locator('.gg-side').innerText()).includes('回执 · 待判断'), 'drawer shows the receipt');
   await page.getByRole('button', { name: '接受', exact: true }).click();
   await page.waitForTimeout(1200);
   const after = (await api(page, `/tasks/${smoke.id}`)).body.data.task;
-  check('accept leaves status unchanged', after.status !== 'done', after.status);
+  check(after.status !== 'done', 'accept leaves status unchanged', after.status);
   const barAfter = (await api(page, '/sessionbar')).body.data;
-  check('judged receipt leaves the bar receipt marker',
-    !(barAfter.rows ?? []).some((row) => row.taskId === smoke.id && row.receipt)
+  check(!(barAfter.rows ?? []).some((row) => row.taskId === smoke.id && row.receipt)
       && !(barAfter.receipts ?? []).some((row) => row.taskId === smoke.id),
+    'judged receipt leaves the bar receipt marker',
     JSON.stringify({ rows: barAfter.rows?.length ?? 0, receipts: barAfter.receipts?.length ?? 0 }));
 
   // 记一笔 with text only; empty text refuses.
   const empty = await api(page, `/tasks/${smoke.id}/events`, 'POST', { kind: 'log', text: '  ' });
-  check('empty log refused', empty.status === 400 && empty.body.error === 'empty-log');
+  check(empty.status === 400 && empty.body.error === 'empty-log', 'empty log refused');
   await page.getByRole('textbox', { name: '记一笔（抽屉）' }).fill('看了 5 分钟日志');
   await page.getByRole('button', { name: '记下' }).click();
   await page.waitForTimeout(1200);
   await page.waitForTimeout(900);
   const sideAfterLog = await page.locator('.gg-side').innerText();
-  check('log appears in the timeline', sideAfterLog.includes('看了 5 分钟日志'), sideAfterLog.slice(0, 80).replace(/\n/g, ' | '));
+  check(sideAfterLog.includes('看了 5 分钟日志'), 'log appears in the timeline', sideAfterLog.slice(0, 80).replace(/\n/g, ' | '));
 
   // Park the branch (now with a reason, HANDOFF §6.5), then resume.
   await page.getByRole('button', { name: '暂停' }).click();
@@ -168,7 +179,7 @@ try {
   await parkDialog.getByRole('textbox', { name: '暂停理由' }).fill('这周先不碰');
   await parkDialog.getByRole('button', { name: '暂停整条分支' }).click();
   await page.waitForTimeout(1200);
-  check('parked row greys out', (await page.locator('.gg-row.parked').count()) >= 1);
+  check((await page.locator('.gg-row.parked').count()) >= 1, 'parked row greys out');
   await page.getByRole('button', { name: '恢复' }).click();
   // The write is one round trip; poll instead of guessing a delay, so an older
   // still-parked branch from another run cannot be blamed for a race.
@@ -187,7 +198,7 @@ try {
   await page.getByRole('textbox', { name: '收集一句话' }).fill(`想法 ${stamp}`);
   await page.getByRole('button', { name: '收下' }).click();
   await page.waitForTimeout(1200);
-  check('inbox captured', (await page.locator('.gg-inbox-item').count()) >= 1);
+  check((await page.locator('.gg-inbox-item').count()) >= 1, 'inbox captured');
   // Settle THIS run's item: the inbox now hides nothing, so earlier runs' captures
   // may still be listed above it.
   await page.locator('.gg-inbox-item').filter({ hasText: `想法 ${stamp}` }).first()
@@ -225,13 +236,13 @@ try {
     const rowsAfter = (await api(again.page, '/today')).body.data;
     // §7: the ✓ is stored on the day, so it survives a restart; the order too.
     const smokeAfter = rowsAfter.find((row) => row.intent === '把冒烟跑一遍');
-    check('today survives restart (order 1..n and the sentence)', Boolean(smokeAfter)
-      && rowsAfter.every((row) => Number.isInteger(row.order)), JSON.stringify(rowsAfter.map((row) => [row.order, row.intent])));
+    check(Boolean(smokeAfter)
+      && rowsAfter.every((row) => Number.isInteger(row.order)), 'today survives restart (order 1..n and the sentence)', JSON.stringify(rowsAfter.map((row) => [row.order, row.intent])));
   } finally {
     await again.browser.close();
   }
-  const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  const problems = pageProblems([...failures, ...again.failures], [...notFound, ...again.notFound]);
+  check(problems.length === 0, 'no page errors', JSON.stringify(problems.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

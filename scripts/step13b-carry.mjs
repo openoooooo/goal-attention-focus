@@ -70,12 +70,12 @@ try {
     const own = new Set(Object.values(task).map((item) => item.title));
     const oldRows = (await api(yesterday.page, '/today')).body.data.filter((row) => own.has(row.task.title))
       .map((row) => [row.task.title, row.pushed]);
-    check('0 the "yesterday" instance holds two unfinished rows (the done one left today)',
-      JSON.stringify(oldRows.map(([title]) => title).sort()) === JSON.stringify([task.login.title, task.upstream.title].sort()), JSON.stringify(oldRows));
+    check(JSON.stringify(oldRows.map(([title]) => title).sort()) === JSON.stringify([task.login.title, task.upstream.title].sort()),
+      '0 the "yesterday" instance holds two unfinished rows (the done one left today)', JSON.stringify(oldRows));
     const oldSeen = (await api(yesterday.page, '/health')).body.data.domains[2].lastSeen;
     // Ours, in the host's local-day convention (the yesterday instance's date inputs).
     const ourDay = await yesterday.page.evaluate(() => `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}-${String(new Date().getDate()).padStart(2, '0')}`);
-    check('0b its calendar day is a day before ours', oldSeen < ourDay, `${oldSeen} < ${ourDay}`);
+    check(oldSeen < ourDay, '0b its calendar day is a day before ours', `${oldSeen} < ${ourDay}`);
     await yesterday.page.screenshot({ path: `${SHOTS}/zz-em-step13-yesterday.png` });
     globalThis.__seeded = { graph, task };
   } finally {
@@ -94,12 +94,12 @@ try {
     await pickGraph(today.page, graph.name).catch(() => false);
     const rows = (await api(today.page, '/today')).body.data;
     const carried = rows.filter((row) => [task.login.id, task.upstream.id].includes(row.taskId));
-    check('1 carried rows arrive with source carry', carried.length === 2 && carried.every((row) => row.source === 'carry'),
+    check(carried.length === 2 && carried.every((row) => row.source === 'carry'), '1 carried rows arrive with source carry',
       JSON.stringify(carried.map((row) => [row.task.title, row.source])));
-    check('2 the carried row keeps its shape: not pushed, own sentence empty', carried.every((row) => row.pushed === false && row.intent === ''),
+    check(carried.every((row) => row.pushed === false && row.intent === ''), '2 the carried row keeps its shape: not pushed, own sentence empty',
       JSON.stringify(carried.map((row) => row.intent)));
-    check('3 the closed yesterday row was not carried', !rows.some((row) => row.taskId === task.report.id), JSON.stringify(rows.map((row) => row.task.title)));
-    check('4 the done task still owns its yesterday slot (the plan is a record)', (await api(today.page, `/tasks/${task.report.id}`)).body.data.task.status === 'done');
+    check(!rows.some((row) => row.taskId === task.report.id), '3 the closed yesterday row was not carried', JSON.stringify(rows.map((row) => row.task.title)));
+    check((await api(today.page, `/tasks/${task.report.id}`)).body.data.task.status === 'done', '4 the done task still owns its yesterday slot (the plan is a record)');
     await today.page.reload({ waitUntil: 'domcontentloaded' });
     await today.page.waitForTimeout(3500);
     await dismissMask(today.page);
@@ -107,11 +107,11 @@ try {
     const again = (await api(today.page, '/today')).body.data.filter((row) => [task.login.id, task.upstream.id].includes(row.taskId));
     const lastSeen = (await api(today.page, '/health')).body.data.domains[2].lastSeen;
     const carriedToday = again.filter((row) => row.source === 'carry' && row.day === lastSeen);
-    check('5 a second open does not carry twice', carriedToday.length === 2,
+    check(carriedToday.length === 2, '5 a second open does not carry twice',
       JSON.stringify(again.map((row) => [row.task.title, row.source, row.day])));
     await today.page.screenshot({ path: `${SHOTS}/zz-em-step13-carry.png` });
     const real = today.failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
-    check('6 no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+    check(real.length === 0, '6 no page errors', JSON.stringify(real.slice(0, 3)));
   } finally {
     await today.browser.close();
   }

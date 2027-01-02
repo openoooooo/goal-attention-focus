@@ -14,7 +14,7 @@
 //
 // Every check reads the API again where it can, so a green line means the write
 // really landed — not that a button happened to be visible.
-import { open, goto, openPanel, openView, reopen, reloadGraphs, dismissMask, SHOTS } from './_pw.mjs';
+import { open, goto, openPanel, openView, reopen, reloadGraphs, dismissMask, SHOTS, pageProblems } from './_pw.mjs';
 const log = (...parts) => console.log(new Date().toISOString().slice(11, 19), ...parts);
 // This script carries its own reporter on purpose: read through a second module
 // evaluation (the ESM cache plus a caller importing the same file under another
@@ -26,6 +26,11 @@ let __seen = 0;
 const __reported = [];
 const HEAD = process.argv[2] || 'all';
 function check(ok, label, detail = '') {
+  // Reversed arguments used to make `check('label', false)` count as a pass
+  // (the label is truthy). Fail loudly instead of ever reporting a false green.
+  if (typeof ok === 'string' || typeof label !== 'string') {
+    throw new TypeError(`check() expects (ok, label, detail); got (${typeof ok}, ${typeof label})`);
+  }
   __seen += 1;
   __reported.push({ ok: Boolean(ok), label, detail });
   const truthy = Boolean(ok);
@@ -93,7 +98,7 @@ const context = (promise, label) => promise.catch((cause) => {
   throw cause;
 });
 
-const { browser, page, failures } = await open({ width: 1600, height: 1000 });
+const { browser, page, failures, notFound } = await open({ width: 1600, height: 1000 });
 let graphId;
 try {
   await goto(page);
@@ -162,7 +167,7 @@ try {
   const wanted = ['day-push', 'day-delegate', 'day-log', 'day-up', 'day-remove'];
   check(wanted.every((word) => acts.includes(word)), '2 a today row carries ✓ / 交给 Agent / 记一笔 / ↑ / 移出', JSON.stringify(acts));
   const days = await page.evaluate(() => [...document.querySelectorAll('.gg-day-row [data-testid="gg-day-schedule"] button')].map((node) => node.textContent));
-  check('2b the row plans 今天 / 明天 / 后天 / 大后天', JSON.stringify(days) === JSON.stringify(['今天', '明天', '后天', '大后天']), JSON.stringify(days));
+  check(JSON.stringify(days) === JSON.stringify(['今天', '明天', '后天', '大后天']), '2b the row plans 今天 / 明天 / 后天 / 大后天', JSON.stringify(days));
 
   // -- 3: 交给 Agent opens the add-executor dialog on 新建会话 ---------------
   await page.evaluate(() => {
@@ -393,8 +398,8 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
 
-  const real = failures.filter((f) => !/favicon|400 \(Bad Request\)|remote\.mux|CONNECTION_REFUSED/.test(f));
-  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 3)));
+  const problems = pageProblems(failures, notFound);
+  check(problems.length === 0, 'no page errors', JSON.stringify(problems.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

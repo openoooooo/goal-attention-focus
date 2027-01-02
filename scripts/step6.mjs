@@ -74,7 +74,7 @@ try {
   // The picker answers `{ sessions, workspaces }`: rows for the dialog, the
   // workspace records for its filter.
   const sessions = listed.body?.data?.sessions ?? [];
-  check('picker answers with sessions and workspaces', Array.isArray(sessions) && Array.isArray(listed.body?.data?.workspaces),
+  check(Array.isArray(sessions) && Array.isArray(listed.body?.data?.workspaces), 'picker answers with sessions and workspaces',
     JSON.stringify(listed.body?.data?.workspaces ?? listed.body).slice(0, 120));
   const target = sessions.find((session) => session.title) ?? sessions[0];
   if (!target) {
@@ -104,7 +104,7 @@ try {
     await page.getByRole('dialog', { name: '添加执行者' }).waitFor({ timeout: 15000 }).catch(() => {});
     await page.waitForTimeout(1200);
     const dialog = page.getByRole('dialog', { name: '添加执行者' });
-    check('add-executor dialog opens', (await dialog.count()) === 1, JSON.stringify(await dialog.getByTestId('gg-session-row').count()));
+    check((await dialog.count()) === 1, 'add-executor dialog opens', JSON.stringify(await dialog.getByTestId('gg-session-row').count()));
     // A blank session is hidden by default (and search never matches it), so
     // reveal the blanks first, then find the target row by its id.
     const blankToggle = dialog.getByTestId('gg-session-blank');
@@ -127,26 +127,26 @@ try {
     await page.waitForTimeout(1200);
   }
   const panel = await page.locator('.gg-side').innerText();
-  check('panel lists the mount', panel.includes('跑联调'), panel.replace(/\n/g, ' | ').slice(0, 140));
+  check(panel.includes('跑联调'), 'panel lists the mount', panel.replace(/\n/g, ' | ').slice(0, 140));
   await page.screenshot({ path: `${SHOTS}/60-executor.png` });
 
   const e2 = await api(page, '/executors', 'POST', { taskId: t2.id, sessionId, label: '顺手记文档' });
-  check('same session on a second task', e2.status === 200);
+  check(e2.status === 200, 'same session on a second task');
   const dup = await api(page, '/executors', 'POST', { taskId: t1.id, sessionId });
-  check('duplicate mount refused', dup.status === 400 && dup.body.error === 'duplicate');
+  check(dup.status === 400 && dup.body.error === 'duplicate', 'duplicate mount refused');
 
   const board = (await api(page, `/graphs/${g}/board`)).body.data;
-  check('board carries both mounts', board.executors.length === 2, JSON.stringify(board.executors.map((e) => e.label)));
-  check('labels are ours', board.executors.every((e) => e.label !== target?.title));
+  check(board.executors.length === 2, 'board carries both mounts', JSON.stringify(board.executors.map((e) => e.label)));
+  check(board.executors.every((e) => e.label !== target?.title), 'labels are ours');
   const attaches = (await api(page, `/tasks/${t1.id}`)).body.data.events.filter((ev) => ev.kind === 'attach');
-  check('attach event written', attaches.length === 1, JSON.stringify(attaches[0]?.text));
-  check('touch day counted', (await api(page, `/tasks/${t1.id}`)).body.data.task.touchDays === 1);
+  check(attaches.length === 1, 'attach event written', JSON.stringify(attaches[0]?.text));
+  check((await api(page, `/tasks/${t1.id}`)).body.data.task.touchDays === 1, 'touch day counted');
 
   const e1 = board.executors.find((e) => e.taskId === t1.id);
   const st = await api(page, `/executors/${e1.id}`, 'PATCH', { state: 'running' });
-  check('state per mount', st.body.data.state === 'running');
+  check(st.body.data.state === 'running', 'state per mount');
   const after = (await api(page, `/graphs/${g}/board`)).body.data;
-  check('other mount unchanged', after.executors.find((e) => e.taskId === t2.id).state === 'idle');
+  check(after.executors.find((e) => e.taskId === t2.id).state === 'idle', 'other mount unchanged');
 
   if (target) {
     await page.getByRole('button', { name: '打开', exact: true }).first().click();
@@ -156,8 +156,8 @@ try {
       panel: document.querySelector('[data-slot="main"]')?.getAttribute('data-plugin') ?? null,
       hasComposer: Boolean(document.querySelector('[data-slot="conversation.composer"]')),
     }));
-    check('jump leaves the plugin page for the session', !opened.url.includes('goal-graph')
-      && (opened.hasComposer || !String(opened.panel).includes('goal-graph')), JSON.stringify(opened));
+    check(!opened.url.includes('goal-graph')
+      && (opened.hasComposer || !String(opened.panel).includes('goal-graph')), 'jump leaves the plugin page for the session', JSON.stringify(opened));
     await page.screenshot({ path: `${SHOTS}/61-jump.png` });
     await openPanel(page);
     await pickGraph(page, graphName);
@@ -169,12 +169,12 @@ try {
   await page.locator('.gg-side').getByRole('button', { name: '摘下' }).first().click();
   await page.waitForTimeout(1400);
   const left = (await api(page, `/graphs/${g}/board`)).body.data;
-  check('detach removes only that mount', left.executors.length === 1 && left.executors[0].taskId === t2.id);
+  check(left.executors.length === 1 && left.executors[0].taskId === t2.id, 'detach removes only that mount');
 
   const later = sessionSnapshot();
-  check('no session log bytes changed', JSON.stringify(before) === JSON.stringify(later));
+  check(JSON.stringify(before) === JSON.stringify(later), 'no session log bytes changed');
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

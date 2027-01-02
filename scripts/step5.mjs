@@ -57,7 +57,7 @@ try {
   await page.getByRole('button', { name: '建图' }).click();
   await page.waitForTimeout(1200);
   await page.locator('.gg-graph-tab', { hasText: name }).first().waitFor({ timeout: 15000 }).catch(() => {});
-  check('graph tab created via UI', (await page.getByRole('tab', { name }).count()) === 1);
+  check((await page.getByRole('tab', { name }).count()) === 1, 'graph tab created via UI');
   await pickGraph(page, name);
   await page.waitForTimeout(600);
   // v0.2 opens on 今日; the tree lives in its own view.
@@ -70,7 +70,7 @@ try {
   await page.getByRole('button', { name: '建立' }).click();
   await page.waitForTimeout(1000);
   const row = page.locator('.gg-row', { hasText: '父：登录' });
-  check('root row rendered', (await row.count()) === 1);
+  check((await row.count()) === 1, 'root row rendered');
 
   // Child via row action.
   await row.hover();
@@ -79,10 +79,10 @@ try {
   await page.getByRole('button', { name: '建立' }).click();
   await page.waitForTimeout(1000);
   const child = page.locator('.gg-row', { hasText: '子：设计' });
-  check('child row rendered', (await child.count()) === 1);
+  check((await child.count()) === 1, 'child row rendered');
   const indent = await child.evaluate((node) => getComputedStyle(node).paddingLeft);
   const rootIndent = await row.first().evaluate((node) => getComputedStyle(node).paddingLeft);
-  check('child indented', parseFloat(indent) > parseFloat(rootIndent), `${rootIndent} → ${indent}`);
+  check(parseFloat(indent) > parseFloat(rootIndent), 'child indented', `${rootIndent} → ${indent}`);
 
   // Grandchild and a second child.
   for (const title of ['孙：接口', '孙：冒烟']) {
@@ -92,11 +92,11 @@ try {
     await page.getByRole('button', { name: '建立' }).click();
     await page.waitForTimeout(800);
   }
-  check('grandchildren rendered', (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 1);
+  check((await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 1, 'grandchildren rendered');
 
   // Container progress shown on the parent: 0/3.
   const parentRow = page.locator('.gg-row', { hasText: '父：登录' }).first();
-  check('container shows progress', (await parentRow.innerText()).includes('0/2'), (await parentRow.innerText()).replace(/\n/g, ' '));
+  check((await parentRow.innerText()).includes('0/2'), 'container shows progress', (await parentRow.innerText()).replace(/\n/g, ' '));
 
   // Select the grandchild, mark done → container progress 1/3.
   await page.locator('.gg-row', { hasText: '孙：接口' }).first().click();
@@ -108,7 +108,7 @@ try {
   await page.getByRole('dialog', { name: '完成这件事' }).getByRole('button', { name: '跳过', exact: true }).click();
   await page.waitForTimeout(1000);
   const after = await page.locator('.gg-row', { hasText: '父：登录' }).first().innerText();
-  check('progress after done', after.includes('1/2'), after.replace(/\n/g, ' '));
+  check(after.includes('1/2'), 'progress after done', after.replace(/\n/g, ' '));
 
   // Locked: 孙：冒烟 waits on 孙：接口? add a real dependency 孙：冒烟 → 孙：接口 through the modal.
   // The page switched graphs during this run: ask for THIS one by name.
@@ -141,7 +141,7 @@ try {
   await page.waitForTimeout(1000);
   const smokeRow = page.locator('.gg-row', { hasText: '孙：冒烟' }).first();
   const smokeText = await smokeRow.innerText();
-  check('no lock when upstream done', !smokeText.includes('🔒'), smokeText.replace(/\n/g, ' '));
+  check(!smokeText.includes('🔒'), 'no lock when upstream done', smokeText.replace(/\n/g, ' '));
 
   // Un-finish is refused (terminal), so add a fresh pair for the lock case.
   await page.locator('.gg-row', { hasText: '孙：冒烟' }).first().hover();
@@ -154,16 +154,16 @@ try {
   await page.getByRole('button', { name: '刷新' }).click();
   await page.waitForTimeout(900);
   const logRow = page.locator('.gg-row', { hasText: '重孙：抓日志' }).first();
-  check('blocked row shows lock', (await logRow.innerText()).includes('🔒'), (await logRow.innerText()).replace(/\n/g, ' '));
+  check((await logRow.innerText()).includes('🔒'), 'blocked row shows lock', (await logRow.innerText()).replace(/\n/g, ' '));
 
   // Collapse the parent: descendants hidden, caret state changes.
   const parentFirst = page.locator('.gg-row', { hasText: '父：登录' }).first();
   await parentFirst.getByRole('button', { name: '收起' }).click();
   await page.waitForTimeout(900);
-  check('collapse hides descendants', (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0);
+  check((await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0, 'collapse hides descendants');
   await page.locator('.gg-row', { hasText: '父：登录' }).first().getByRole('button', { name: '展开' }).click();
   await page.waitForTimeout(900);
-  check('expand restores descendants', (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 1);
+  check((await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 1, 'expand restores descendants');
 
   // Collapse survives a reload (persisted flag).
   await page.locator('.gg-row', { hasText: '父：登录' }).first().getByRole('button', { name: '收起' }).click();
@@ -175,11 +175,11 @@ try {
   await page.locator('.gg-graph-tab', { hasText: name }).first().waitFor({ timeout: 15000 }).catch(() => {});
   const picked = await pickGraph(page, name);
   await page.waitForTimeout(900);
-  check('collapse persisted across reload', picked && (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0);
+  check(picked && (await page.locator('.gg-row', { hasText: '孙：接口' }).count()) === 0, 'collapse persisted across reload');
 
   await page.screenshot({ path: `${SHOTS}/31-tree.png` });
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {

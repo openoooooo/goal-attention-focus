@@ -108,7 +108,7 @@ const out = execFileSync('dsh', ['--profile', 'gg-headless', '--patch', PATCH, T
   timeout: 120_000,
   stdio: ['ignore', 'pipe', 'pipe'],
 });
-check('headless turn produced an answer', /冒烟完成/.test(out), JSON.stringify(out.trim().slice(0, 60)));
+check(/冒烟完成/.test(out), 'headless turn produced an answer', JSON.stringify(out.trim().slice(0, 60)));
 rmSync(PATCH, { force: true });
 
 // 2. Build a graph and mount that session through the dialog.
@@ -136,10 +136,10 @@ try {
   // DSH writes the session title from the conversation; this mock model echoes
   // its reply as the first user message, so look the row up by id instead.
   const createdId = sessionOfRun(MARKER);
-  check('the turn wrote a session log with this run marker', Boolean(createdId), String(createdId));
+  check(Boolean(createdId), 'the turn wrote a session log with this run marker', String(createdId));
   const listed = (await api(page, '/sessions')).body.data?.sessions ?? [];
   const hit = listed.find((row) => row.sessionId === createdId || row.sessionId === `session-${createdId}`);
-  check('the new session reaches the picker', Boolean(hit), JSON.stringify(listed.slice(0, 4).map((row) => [row.sessionId.slice(8, 16), row.title])));
+  check(Boolean(hit), 'the new session reaches the picker', JSON.stringify(listed.slice(0, 4).map((row) => [row.sessionId.slice(8, 16), row.title])));
 
   await page.getByRole('button', { name: '＋ 添加执行者' }).click();
   await page.waitForTimeout(900);
@@ -152,7 +152,7 @@ try {
     await page.waitForTimeout(400);
   }
   const target = dialog.locator(`[data-testid="gg-session-row"][data-session-id="${hit?.sessionId ?? createdId}"]`);
-  check('dialog offers the session', (await target.count()) > 0, hit?.sessionId ?? createdId);
+  check((await target.count()) > 0, 'dialog offers the session', hit?.sessionId ?? createdId);
   if (await target.count()) {
     const before = snapshot();
     const titleBefore = titleOf(createdId);
@@ -162,9 +162,9 @@ try {
     const panel = await page.locator('.gg-side').innerText();
     const row = (await api(page, `/graphs/${g.id}/board`)).body.data.executors
       .find((item) => item.sessionId === createdId || item.sessionId === `session-${createdId}`);
-    check('mounted with its own label', Boolean(row) && row.label.length > 0, JSON.stringify(row?.label));
-    check('panel shows the mount', panel.includes(row?.label ?? '\u0000'), panel.replace(/\n/g, ' | ').slice(0, 120));
-    check('not flagged orphaned', !panel.includes('会话已不在'));
+    check(Boolean(row) && row.label.length > 0, 'mounted with its own label', JSON.stringify(row?.label));
+    check(panel.includes(row?.label ?? '\u0000'), 'panel shows the mount', panel.replace(/\n/g, ' | ').slice(0, 120));
+    check(!panel.includes('会话已不在'), 'not flagged orphaned');
     await page.screenshot({ path: `${SHOTS}/93-real-session.png` });
     await page.getByRole('button', { name: '打开', exact: true }).first().click();
     await page.waitForTimeout(2000);
@@ -172,13 +172,13 @@ try {
       panel: document.querySelector('[data-slot="main"]')?.getAttribute('data-plugin') ?? null,
       hasComposer: Boolean(document.querySelector('[data-slot="conversation.composer"]')),
     }));
-    check('jump leaves the plugin for the conversation', opened.hasComposer && !String(opened.panel).includes('goal-graph'), JSON.stringify(opened));
-    check('mount left the log untouched', JSON.stringify(before) === JSON.stringify(snapshot()));
-    check('session title unchanged', titleOf(createdId) === titleBefore, `${String(titleBefore)} → ${String(titleOf(createdId))}`);
+    check(opened.hasComposer && !String(opened.panel).includes('goal-graph'), 'jump leaves the plugin for the conversation', JSON.stringify(opened));
+    check(JSON.stringify(before) === JSON.stringify(snapshot()), 'mount left the log untouched');
+    check(titleOf(createdId) === titleBefore, 'session title unchanged', `${String(titleBefore)} → ${String(titleOf(createdId))}`);
     void task; void values;
   }
   const real = failures.filter((f) => !/favicon|400 \(Bad Request\)/.test(f));
-  check('no page errors', real.length === 0, JSON.stringify(real.slice(0, 3)));
+  check(real.length === 0, 'no page errors', JSON.stringify(real.slice(0, 3)));
 } catch (error) {
   log('ERR', error?.stack || String(error));
 } finally {
