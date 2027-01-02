@@ -158,7 +158,7 @@ type Executor = {
 
 唯一约束：`(taskId, sessionId)` 唯一（同一个人也不重复挂同一任务）。
 
-`archived` / `archivedAt` 只标记当前任务这一条挂载：不删除挂载，不停止或修改 DSH 会话，同一会话挂到其它任务互不影响；人执行者不归档。已归档执行者仍按真实四态展示，但不参与任务级徽标聚合。DSH 原生归档集合（`workspaceRegistry.archivedSessionIds`）只在 Host 启动或读取图/任务详情、会话栏、`/sidebar-today`、会话选择器时单向传播到所有相关挂载（写 `archived: true` 和一条 `system` 的 `archive` 事件），取消 DSH 归档不自动恢复；新挂到已归档会话的挂载初始即已归档；会话仍在 DSH 归档中时拒绝恢复（先「取消归档并打开」）。
+`archived` / `archivedAt` 只标记当前任务这一条挂载：不删除挂载，不停止或修改 DSH 会话，同一会话挂到其它任务互不影响；人执行者不归档。已归档执行者在任务抽屉与会话栏仍按真实四态展示（任务会话弹层隐藏已归档），但不参与任务级徽标聚合。DSH 原生归档集合（`workspaceRegistry.archivedSessionIds`）只在 Host 启动或读取图/任务详情、会话栏、`/sidebar-today`、会话选择器时单向传播到所有相关挂载（写 `archived: true` 和一条 `system` 的 `archive` 事件），取消 DSH 归档不自动恢复；新挂到已归档会话的挂载初始即已归档；会话仍在 DSH 归档中时拒绝恢复（先「取消归档并打开」）。
 
 ### 3.5 `days` —— 一天的账本（这张表是产品的心脏）
 

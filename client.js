@@ -802,8 +802,9 @@ window.__ModuleLoader__.load({
           title: typeof raw.title === 'string' ? raw.title : '',
           status,
           sessions,
-          // Archived rows stay visible in the popover but never decide or
-          // count in the task's outer badge (#56). Terminal tasks ignore them.
+          // Archived rows stay in the model but never decide or count in the
+          // task's outer badge (#56); the popover hides them (#63). Terminal
+          // tasks ignore them.
           aggregate: taskAggregateState(sessions, status),
         });
       }
@@ -1756,8 +1757,6 @@ window.__ModuleLoader__.load({
     .gg-ft-sess-status[data-status="unread"]{color:var(--dsw-alias-state-success-primary)}
     .gg-ft-sess-status[data-status="failed"]{color:var(--dsw-alias-state-error-primary)}
     .gg-ft-sess-title{font-size:13px;line-height:1.35;color:var(--dsw-alias-label-primary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-    .gg-ft-sess.archived .gg-ft-sess-title{color:var(--dsw-alias-label-secondary)}
-    .gg-ft-sess .gg-tag.archived{flex:none;height:18px;padding:0 6px;font-size:10px}
     .gg-ft-current{margin-left:auto;flex:none;display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:999px;background:var(--dsw-alias-state-business-tertiary);color:var(--dsw-alias-state-business-primary);font-size:10px;line-height:1}
     .gg-ft-sess-arrow{flex:none;display:inline-flex;color:var(--dsw-alias-label-tertiary)}
     .gg-ft-rail-wrap{flex:0 0 36px;align-self:center;display:grid;place-items:center;width:36px;height:36px;margin:4px 2px;position:relative}
@@ -3991,22 +3990,24 @@ window.__ModuleLoader__.load({
 
       let popover = null;
       if (openTask) {
-        const sessionRows = openTask.sessions.map((row) => {
+        // Issue #63: the popover only shows active (non-archived) sessions;
+        // manual archive and DSH-native propagation alike are hidden here,
+        // while the task row keeps its outer badge aggregation.
+        const visibleSessions = openTask.sessions.filter((row) => !isExecutorArchived(row));
+        const sessionRows = visibleSessions.map((row) => {
           const statusLabel = sessionStateLabel(row.status);
-          const archived = row.archived === true;
           const isCurrent = typeof currentSessionId === 'string'
             && currentSessionId !== ''
             && currentSessionId === row.sessionId;
           return h('button', {
             key: row.key,
             type: 'button',
-            className: `gg-ft-sess${archived ? ' archived' : ''}`,
+            className: 'gg-ft-sess',
             'data-testid': 'gg-ft-session',
             'data-session-id': row.sessionId,
             'data-status': row.status,
-            'data-archived': archived ? 'true' : undefined,
-            title: `${row.title} · ${statusLabel}${archived ? ' · 已归档' : ''}`,
-            'aria-label': `${row.title} · ${statusLabel}${archived ? ' · 已归档' : ''}`,
+            title: `${row.title} · ${statusLabel}`,
+            'aria-label': `${row.title} · ${statusLabel}`,
             onClick: () => {
               setOpenTaskId(null);
               archivedOpen.open(row.sessionId);
@@ -4017,9 +4018,6 @@ window.__ModuleLoader__.load({
               h('span', { className: `gg-ft-sess-status ${row.status}`, 'data-status': row.status },
                 h('span', { className: 'gg-ft-dot', 'aria-hidden': 'true' }),
                 h('span', null, statusLabel)),
-              archived
-                ? h('span', { className: 'gg-tag archived', 'data-testid': 'gg-ft-sess-archived' }, '已归档')
-                : null,
               isCurrent
                 ? h('span', { className: 'gg-ft-current', 'data-testid': 'gg-ft-current' }, '当前')
                 : null),
@@ -4036,7 +4034,7 @@ window.__ModuleLoader__.load({
         },
         h('div', { className: 'gg-ft-pop-head' },
           h('div', { className: 'gg-ft-pop-titles' },
-            h('span', { className: 'gg-ft-pop-kicker' }, `任务会话 · ${openTask.sessions.length} 个会话`),
+            h('span', { className: 'gg-ft-pop-kicker' }, `任务会话 · ${visibleSessions.length} 个会话`),
             h('strong', { className: 'gg-ft-pop-title', title: openTask.title }, openTask.title)),
           h('button', {
             type: 'button',
@@ -4049,7 +4047,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'gg-ft-pop-body' },
           sessionRows.length > 0
             ? sessionRows
-            : h('div', { className: 'gg-ft-pop-empty', 'data-testid': 'gg-ft-pop-empty' }, '这个任务暂时没有关联会话')));
+            : h('div', { className: 'gg-ft-pop-empty', 'data-testid': 'gg-ft-pop-empty' },
+              openTask.sessions.length > 0 ? '没有未归档的关联会话' : '这个任务暂时没有关联会话')));
       }
 
       return h('div', { className: 'gg-ft-root', ref: rootRef, 'data-testid': 'gg-ft-card' },
